@@ -1,0 +1,258 @@
+namespace bfits.sets_tests
+
+struct Labelled { kind: str, exposure: f64, temperature: f64, more: Vec<str> }
+
+priv fn frame(kind: str, exposure: f64, temperature: f64) -> Labelled { Labelled { kind: kind.clone(), exposure, temperature, more: [] } }
+
+priv fn write(dir: std.r#test.TempDir, name: str, one: Labelled) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cards: Vec<str> = ["BAYERPAT= 'RGGB'", "IMAGETYP= '${one.kind}'", "EXPTIME = ${one.exposure}", "CCD-TEMP= ${one.temperature}"]
+    for card in one.more { cards.push(card.clone()) }
+    let path = std.path.join(dir.path(), name)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write_atomic(path, bfits.scene.file(bfits.scene.standard(4, 4, cards), Vec.filled<u16>(16, 500), true))?
+    path
+}
+
+struct Asked {
+    lights: Vec<str>
+    reference: Option<str>
+    darks: Vec<str>
+    flats: Vec<str>
+    dark_flats: Vec<str>
+    bias: Vec<str>
+    ignore_filter: bool
+}
+
+priv fn only(lights: Vec<str>) -> Asked { Asked { lights: lights.clone(), reference: .None, darks: [], flats: [], dark_flats: [], bias: [], ignore_filter: false } }
+
+priv fn night(asked: Asked) -> bfits.sets.Night needs { std.sys.Fs } fails { bfits.paths.Refusal, bfits.sets.Broken } {
+    let reference: Option<bfits.paths.Source> = .None
+    if asked.reference is .Some(path) { reference = .Some(bfits.paths.sources([path.clone()])?[0].clone()) }
+    bfits.sets.arrange(bfits.sets.Request {
+        lights: bfits.paths.sources(asked.lights)?,
+        reference,
+        darks: bfits.paths.sources(asked.darks)?,
+        flats: bfits.paths.sources(asked.flats)?,
+        dark_flats: bfits.paths.sources(asked.dark_flats)?,
+        bias: bfits.paths.sources(asked.bias)?,
+        wants: bfits.sets.Wants { darks: !asked.darks.is_empty(), flats: !asked.flats.is_empty(), dark_flats: !asked.dark_flats.is_empty(), bias: !asked.bias.is_empty() },
+        temperature_tolerance: 2.0,
+        ignore_filter: asked.ignore_filter,
+    })?
+}
+
+priv fn refusal(asked: Asked) -> str needs { std.sys.Fs } {
+    try {
+        night(asked)?
+        "accepted"
+    } catch {
+        bfits.paths.Refusal { reason } => reason
+        bfits.sets.Broken { reason } => "broken: $reason"
+    }
+}
+
+test "each light gets the darks nearest its temperature and the rest are left out" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        for i in 0..3 { write(dir, "darks/cold$i.fits", frame("Dark Frame", 60.0, -10.0))? }
+        for i in 0..2 { write(dir, "darks/warm$i.fits", frame("Dark Frame", 60.0, 7.0))? }
+        write(dir, "darks/short.fits", frame("Dark Frame", 1.66, -10.0))?
+        write(dir, "darks/flat.fits", frame("Flat Field", 60.0, -10.0))?
+        let a = write(dir, "a.fits", frame("Light Frame", 60.0, -9.5))?
+        let b = write(dir, "b.fits", frame("Light Frame", 60.0, 6.0))?
+        let c = write(dir, "c.fits", frame("Light Frame", 60.0, 0.0))?
+        let d = write(dir, "d.fits", frame("Light Frame", 120.0, -10.0))?
+        let asked = only([b.clone(), a.clone(), c.clone(), d.clone()])
+        asked.darks = [std.path.join(dir.path(), "darks")]
+        let plan = night(asked)?
+        assert plan.darks.len() == 2
+        assert plan.darks[plan.lights[0].dark ?? 9].temperature == .Some(7.0)
+        assert plan.darks[plan.lights[1].dark ?? 9].shots.len() == 3
+        assert plan.lights[2].excluded == .Some(.NoMatchingDark)
+        assert plan.lights[3].excluded == .Some(.NoMatchingDark)
+        asked.lights = [c.clone(), d.clone()]
+        assert refusal(asked).starts_with("--darks: no frame there")
+        asked.lights = [a.clone(), c.clone()]
+        asked.reference = .Some(c.clone())
+        assert refusal(asked).contains("--ref c.fits")
+        asked.lights = [a.clone()]
+        asked.reference = .None
+        asked.darks = [std.path.join(dir.path(), "darks/flat.fits")]
+        assert refusal(asked).contains("repeat it for each file")
+    }
+}
+
+test "dark-flats follow the flats' exposure and temperature, not their filter" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let light = frame("Light Frame", 60.0, -10.0)
+        light.more = ["FILTER  = 'None'"]
+        let flat = frame("Flat Field", 0.5, -10.0)
+        flat.more = ["FILTER  = 'None'"]
+        let odd = frame("Flat Field", 0.7, -10.0)
+        odd.more = ["FILTER  = 'None'"]
+        let other = frame("Flat Field", 0.5, -10.0)
+        other.more = ["FILTER  = 'Dual band'"]
+        let dark_flat = frame("Dark Frame", 0.5, -9.0)
+        dark_flat.more = ["FILTER  = 'Dual band'"]
+        let a = write(dir, "a.fits", light)?
+        for i in 0..2 { write(dir, "flats/f$i.fits", flat)? }
+        write(dir, "flats/odd.fits", odd)?
+        for i in 0..5 { write(dir, "flats/other$i.fits", other)? }
+        write(dir, "dark-flats/good.fits", dark_flat)?
+        write(dir, "dark-flats/warm.fits", frame("Dark Frame", 0.5, 14.0))?
+        write(dir, "dark-flats/long.fits", frame("Dark Frame", 60.0, -10.0))?
+        write(dir, "bias/b.fits", frame("Bias Frame", 0.0, 20.0))?
+        let asked = only([a.clone()])
+        asked.flats = [std.path.join(dir.path(), "flats")]
+        asked.dark_flats = [std.path.join(dir.path(), "dark-flats")]
+        let plan = night(asked)?
+        assert plan.flats.len() == 2
+        assert plan.offsets.len() == 1
+        assert plan.offsets[0].name == "good.fits"
+        assert plan.offset == .DarkFlats
+        assert plan.notes.len() == 1
+        asked.dark_flats = [std.path.join(dir.path(), "dark-flats/warm.fits")]
+        assert refusal(asked).starts_with("--dark-flats: no frame there")
+        asked.dark_flats = []
+        asked.bias = [std.path.join(dir.path(), "bias")]
+        assert night(asked)?.offset == .Bias
+        asked.bias = [std.path.join(dir.path(), "flats")]
+        assert refusal(asked).starts_with("--bias: no frame there")
+        asked.bias = []
+        assert night(asked)?.offset == .None
+        asked.darks = [std.path.join(dir.path(), "dark-flats")]
+        assert night(asked)?.offset == .DarkGroup(0)
+        asked.flats = [std.path.join(dir.path(), "dark-flats")]
+        assert refusal(asked).starts_with("--flats: no frame there")
+    }
+}
+
+test "lights of two targets or two filters are refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let one = frame("Light Frame", 60.0, -10.0)
+        one.more = ["OBJECT  = 'One'", "FILTER  = 'L'"]
+        let two = frame("Light Frame", 60.0, -10.0)
+        two.more = ["OBJECT  = 'Two'", "FILTER  = 'L'"]
+        let three = frame("Light Frame", 60.0, -10.0)
+        three.more = ["OBJECT  = 'One'", "FILTER  = 'H'"]
+        let a = write(dir, "a.fits", one)?
+        let b = write(dir, "b.fits", two)?
+        let c = write(dir, "c.fits", three)?
+        assert refusal(only([a.clone(), b.clone()])).contains("more than one OBJECT: One (1), Two (1)")
+        assert refusal(only([a.clone(), c.clone(), a.clone()])).contains("more than one FILTER: L (1), H (1)")
+        let asked = only([a.clone()])
+        asked.reference = .Some(b.clone())
+        assert refusal(asked).contains("more than one OBJECT")
+    }
+}
+
+priv fn carded(kind: str, exposure: f64, cards: Vec<str>) -> Labelled {
+    let one = frame(kind, exposure, -10.0)
+    one.more = cards.clone()
+    one
+}
+
+test "lights without a filter take labelled flats only when filters are ignored" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let light = write(dir, "a.fits", carded("Light Frame", 60.0, ["GAIN    = 100"]))?
+        write(dir, "none/f.fits", carded("Flat Field", 0.5, ["GAIN    = 100", "FILTER  = 'None'"]))?
+        write(dir, "dual/f.fits", carded("Flat Field", 0.5, ["GAIN    = 100", "FILTER  = 'Dual band'"]))?
+        write(dir, "loud/f.fits", carded("Flat Field", 0.5, ["GAIN    = 300", "FILTER  = 'None'"]))?
+        let wide = bfits.scene.standard(8, 4, ["BAYERPAT= 'RGGB'", "IMAGETYP= 'Flat Field'", "EXPTIME = 0.5", "CCD-TEMP= -10.0", "GAIN    = 100", "FILTER  = 'None'"])
+        std.sys.Fs.make_dir_all("$root/wide")?
+        std.sys.Fs.write_atomic("$root/wide/f.fits", bfits.scene.file(wide, Vec.filled<u16>(32, 500), true))?
+        let asked = only([light.clone()])
+        for folder in ["none", "dual"] {
+            asked.flats = ["$root/$folder"]
+            asked.ignore_filter = false
+            assert refusal(asked) == "--flats: no frame there has the lights' filter, size and gain"
+            asked.ignore_filter = true
+            let plan = night(asked)?
+            assert plan.flats.len() == 1
+            assert plan.lights[0].excluded.is_none()
+        }
+        for folder in ["loud", "wide"] {
+            asked.flats = ["$root/$folder"]
+            assert refusal(asked) == "--flats: no frame there has the lights' size and gain"
+        }
+    }
+}
+
+test "ignoring filters allows mixed lights but still one target and one flat exposure" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let a = write(dir, "a.fits", carded("Light Frame", 60.0, ["OBJECT  = 'One'"]))?
+        let b = write(dir, "b.fits", carded("Light Frame", 60.0, ["OBJECT  = 'One'", "FILTER  = 'None'"]))?
+        let c = write(dir, "c.fits", carded("Light Frame", 60.0, ["OBJECT  = 'Two'"]))?
+        for i in 0..2 { write(dir, "flats/short$i.fits", carded("Flat Field", 0.5, ["FILTER  = 'None'"]))? }
+        for i in 0..3 { write(dir, "flats/long$i.fits", carded("Flat Field", 1.66, ["FILTER  = 'Dual band'"]))? }
+        let asked = only([a.clone(), b.clone()])
+        asked.flats = [std.path.join(dir.path(), "flats")]
+        assert refusal(asked).contains("more than one FILTER: (none) (1), None (1)")
+        asked.ignore_filter = true
+        let plan = night(asked)?
+        assert (plan.lights.all { light => light.excluded.is_none() })
+        assert plan.flats.len() == 3
+        assert plan.flats[0].labels.exposure == .Some(1.66)
+        assert plan.notes[0].starts_with("flats have 2 exposures; using the 3 at")
+        asked.lights = [a.clone(), c.clone()]
+        assert refusal(asked).contains("more than one OBJECT")
+    }
+}
+
+test "lights from another setup and unreadable lights are set aside" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let plain = frame("Light Frame", 60.0, -10.0)
+        plain.more = ["GAIN    = 100"]
+        let loud = frame("Light Frame", 60.0, -10.0)
+        loud.more = ["GAIN    = 300"]
+        let a = write(dir, "a.fits", loud)?
+        let b = write(dir, "b.fits", plain)?
+        let c = write(dir, "c.fits", plain)?
+        let d = std.path.join(dir.path(), "d.fits")
+        std.sys.Fs.write_atomic(d, "SIMPLE")?
+        let plan = night(only([a.clone(), b.clone(), c.clone(), d.clone()]))?
+        assert plan.lights[0].excluded == .Some(.DifferentSetup)
+        assert plan.lights[1].excluded.is_none() && plan.lights[2].excluded.is_none()
+        assert plan.lights[3].excluded == .Some(.Unreadable)
+        let asked = only([a.clone(), b.clone(), c.clone()])
+        asked.reference = .Some(a.clone())
+        let turned = night(asked)?
+        assert turned.reference == .Some(0)
+        assert turned.lights[1].excluded == .Some(.DifferentSetup)
+        asked.darks = [d.clone()]
+        assert refusal(asked).starts_with("broken: --darks")
+    }
+}
+
+test "frames keep the order of the arguments and count once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let one = frame("Light Frame", 60.0, -10.0)
+        let c = write(dir, "in/c.fits", one)?
+        write(dir, "in/a.fit", one)?
+        write(dir, "in/b.fits", one)?
+        let folder = std.path.join(dir.path(), "in")
+        let list = std.path.join(dir.path(), "list.txt")
+        std.sys.Fs.write_atomic(list, "in/b.fits\n\n  \nin/a.fit\r\n")?
+        assert [bfits.paths.file_name(source.path) for source in bfits.paths.sources([c.clone(), folder.clone()])?] == ["c.fits", "a.fit", "b.fits"]
+        assert [bfits.paths.file_name(path) for path in bfits.paths.listed(list)?] == ["b.fits", "a.fit"]
+        let asked = only([c.clone()])
+        asked.reference = .Some(std.path.join(folder, "b.fits"))
+        let plan = night(asked)?
+        assert plan.reference == .Some(1)
+        assert !plan.lights[1].stacked
+    }
+}

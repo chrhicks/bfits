@@ -1,0 +1,63 @@
+namespace bfits_bg
+
+/// Flatten the sky background of a finished stack.
+@derive(cli.Command)
+@cli.Command(name: "bfits-bg", version: "0.4.0")
+pub struct Background {
+    @cli.Command(positional: true, help: "Finished stack: 32-bit float FITS, 1 or 3 planes")
+    input: std.path.OsPath,
+    @cli.Command(help: "Sky model: gradient is a tilted plane, uneven a smooth surface", default: "gradient")
+    mode: Mode,
+    @cli.Command(short: "o", alias: "output", help: "Write the flattened stack here", value_name: "PATH")
+    out: std.path.OsPath,
+    @cli.Command(help: "Replace output files that exist. The input is never replaced")
+    overwrite: bool,
+    @cli.Command(help: "Write settings, statistics and times as JSON here, or - for standard output", value_name: "PATH")
+    json: Option<std.path.OsPath>,
+    @cli.Command(help: "Write the fitted sky here, as a small FITS file", value_name: "PATH")
+    model: Option<std.path.OsPath>,
+    @cli.Command(help: "Write a stretched preview PNG here, right way up", value_name: "PATH")
+    preview: Option<std.path.OsPath>,
+    @cli.Command(help: "Most parallel workers", default: "8")
+    threads: u64,
+    @cli.Command(help: "Colour stacks: neutralize gives all colours one sky level, preserve keeps each colour's own", default: "neutralize", section: "Sky options")
+    sky_level: SkyLevel,
+    @cli.Command(help: "Sample boxes along the long side, 8 to 48", default: "24", section: "Sky options")
+    boxes: u64,
+    @cli.Command(help: "Box side in pixels, even, 16 to 512. Automatic if absent", section: "Sky options")
+    box_size: Option<u64>,
+    @cli.Command(help: "uneven only: ignore waves shorter than this fraction of the long side, 0.1 to 4 [default: 0.5]", section: "Sky options")
+    smoothing: Option<f64>,
+    @cli.Command(help: "How far above the sky a box may be, in units of sky scatter, above 1 to 10", default: "3", section: "Sky options")
+    tolerance: f64,
+}
+
+const BOXES_LEAST: u64 = 8
+const BOXES_MOST: u64 = 48
+const BOX_SIZE_LEAST: u64 = 16
+const BOX_SIZE_MOST: u64 = 512
+const SMOOTHING_LEAST: f64 = 0.1
+const SMOOTHING_MOST: f64 = 4.0
+const TOLERANCE_ABOVE: f64 = 1.0
+const TOLERANCE_MOST: f64 = 10.0
+
+pub fn config_from(options: Background) -> Config fails { Refusal } {
+    let defaults = Config {}
+    if options.threads == 0 { fail Refusal { reason: "--threads must be 1 or more" } }
+    if options.boxes < BOXES_LEAST || options.boxes > BOXES_MOST { fail Refusal { reason: "--boxes must be $BOXES_LEAST to $BOXES_MOST" } }
+    if options.box_size is .Some(side) && (side < BOX_SIZE_LEAST || side > BOX_SIZE_MOST || side % 2 == 1) { fail Refusal { reason: "--box-size must be an even number, $BOX_SIZE_LEAST to $BOX_SIZE_MOST" } }
+    if !(options.tolerance > TOLERANCE_ABOVE && options.tolerance <= TOLERANCE_MOST) { fail Refusal { reason: "--tolerance must be above $TOLERANCE_ABOVE and at most $TOLERANCE_MOST" } }
+    if options.smoothing is .Some(length) {
+        if options.mode is .Gradient { fail Refusal { reason: "--smoothing only works with --mode uneven" } }
+        if !(length >= SMOOTHING_LEAST && length <= SMOOTHING_MOST) { fail Refusal { reason: "--smoothing must be $SMOOTHING_LEAST to $SMOOTHING_MOST" } }
+    }
+    Config {
+        mode: options.mode,
+        sky_level: options.sky_level,
+        boxes_long_side: options.boxes,
+        box_side_pixels: options.box_size,
+        tolerance_scatter: options.tolerance,
+        smoothing_long_side: options.smoothing ?? defaults.smoothing_long_side,
+        ..defaults
+    }
+}

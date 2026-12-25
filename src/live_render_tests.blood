@@ -1,0 +1,138 @@
+namespace bfits.live_render_tests
+
+const WIDTH: u64 = 340
+const HEIGHT: u64 = 201
+const GROUND: bfits.live_render.Ground = bfits.live_render.Ground { sky: [310.0, 480.0, 290.0], pedestal: 100.0 }
+const TONE: bfits.live_render.Tone = bfits.live_render.Tone { black_sigmas: 2.8, target: 0.25 }
+
+priv fn painted(uncovered: |u64, u64| -> bool) -> bfits.live_accum.Canvas {
+    let dice = std.rand.seeded(3)
+    let canvas = bfits.live_accum.Canvas.new(WIDTH, HEIGHT, 3)
+    for i in 0..WIDTH * HEIGHT {
+        let x = i % WIDTH
+        let y = i / WIDTH
+        let at = y % bfits.plane.PART_ROWS * WIDTH + x
+        let strip = y / bfits.plane.PART_ROWS
+        if !uncovered(x, y) {
+            let weight = 1.0 + (x % 3).to_f64()
+            canvas.strips[strip].weight[at] = weight.to_f32()
+            for colour in 0u64..3 {
+                let star = if x % 40 == 7 && y % 30 == 11 { 4000.0 } else { 0.0 }
+                canvas.strips[strip].sums[colour][at] = (weight * (20.0 * dice.normal() + 0.2 * x.to_f64() + star)).to_f32()
+            }
+        }
+    }
+    canvas
+}
+
+priv fn shown(canvas: bfits.live_accum.Canvas, bin: u64, bottom_up: bool, threads: u64) -> bfits.live_render.Shown from { canvas } {
+    bfits.live_render.Shown { canvas, ground: GROUND, tone: TONE, bin, bottom_up, threads }
+}
+
+priv fn wanted_curves(canvas: bfits.live_accum.Canvas, cell: u64) -> Vec<bfits.picture.Curve> {
+    let curves: Vec<bfits.picture.Curve> = []
+    for colour in 0u64..3 {
+        let values: Vec<f64> = []
+        for top in 0..canvas.height / cell {
+            for left in 0..canvas.width / cell {
+                let mean = mean(canvas, colour, left, top, cell)
+                if mean is .Some(value) { values.push(value) }
+            }
+        }
+        let median = middle(values)
+        let sigma = 1.4826 * middle([(value - median).abs() for value in values])
+        let level = bfits.plane.Level { median: (median + GROUND.lift(colour)) / 65535.0, sigma: sigma / 65535.0 }
+        curves.push(bfits.picture.Curve.toned(level, TONE.black_sigmas, TONE.target))
+    }
+    curves
+}
+
+priv fn middle(values: Vec<f64>) -> f64 {
+    let all = values.clone()
+    std.slice.sort_f64(mut all)
+    (all[(all.len() - 1) / 2] + all[all.len() / 2]) / 2.0
+}
+
+priv fn mean(canvas: bfits.live_accum.Canvas, colour: u64, left: u64, top: u64, cell: u64) -> Option<f64> {
+    let sum: f64 = 0.0
+    let weight: f64 = 0.0
+    for y in top * cell..(top + 1) * cell {
+        for x in left * cell..(left + 1) * cell {
+            sum += canvas.sums(colour, y)[x].to_f64()
+            weight += canvas.weights(y)[x].to_f64()
+        }
+    }
+    if weight > 0.0 { .Some(sum / weight) } else { .None }
+}
+
+priv fn agrees(got: image.Image, x: u64, y: u64, want: Option<f64>, curve: bfits.picture.Curve, colour: u64) -> bool {
+    let byte = got.pixels[(y * got.w.to_u64() + x) * 4 + colour].to_i64()
+    let .Some(value) = want else { return byte == 0 }
+    let level = curve.at((value + GROUND.lift(colour)) / 65535.0).to_i64()
+    (byte - level).abs() <= 1
+}
+
+test "picture and crop use one stretch, measured on covered pixels only, and match an independent painting" {
+    provide { std.tasks.PoolTasks } {
+        let canvas = painted() { x, y => x < 90 || y > 180 && x > 200 }
+        let curves = wanted_curves(canvas, 4)
+        for bottom_up in [false, true] {
+            let view = bfits.live_render.View.new()
+            let shown = shown(canvas, 1, bottom_up, 3)
+            let area = bfits.live_render.Box { x: 61, y: 33, width: 211, height: 167 }
+            let crop = view.crop(shown, area)
+            let small = view.picture(shown, 4)
+            let half = view.picture(shown, 2)
+            let full = view.picture(shown, 1)
+            assert crop.w == 211 && crop.h == 167 && small.w == 85 && small.h == 50 && half.w == 170 && full.w == 340 && full.h == 201
+            for colour in 0u64..3 {
+                for y in 0..area.height {
+                    for x in 0..area.width {
+                        let row = if bottom_up { HEIGHT - 1 - (area.y + y) } else { area.y + y }
+                        assert agrees(crop, x, y, mean(canvas, colour, area.x + x, row, 1), curves[colour], colour)
+                        assert crop.pixels[(y * 211 + x) * 4 + colour] == full.pixels[((area.y + y) * WIDTH + area.x + x) * 4 + colour]
+                    }
+                }
+                for y in 0u64..50 {
+                    let row = if bottom_up { 49 - y } else { y }
+                    for x in 0u64..85 { assert agrees(small, x, y, mean(canvas, colour, x, row, 4), curves[colour], colour) }
+                }
+            }
+        }
+    }
+}
+
+test "the stretch is kept until it is forgotten" {
+    provide { std.tasks.PoolTasks } {
+        let view = bfits.live_render.View.new()
+        let area = bfits.live_render.Box { x: 0, y: 0, width: 50, height: 50 }
+        let dim = painted() { _, _ => false }
+        let first = view.crop(shown(dim, 4, false, 2), area)
+        let bright = painted() { _, _ => false }
+        for strip in mut bright.strips {
+            for sums in mut strip.sums { for sum in mut sums { sum = sum * 3.0 } }
+        }
+        let kept = view.crop(shown(bright, 4, false, 2), area)
+        view.forget()
+        let anew = view.crop(shown(bright, 4, false, 2), area)
+        assert kept.pixels != first.pixels
+        assert anew.pixels != kept.pixels
+    }
+}
+
+test "a picture's size follows the raw camera pixels" {
+    assert bfits.live_render.cell_of(1, 1) == .Some(2)
+    assert bfits.live_render.cell_of(2, 1) == .Some(4)
+    assert bfits.live_render.cell_of(8, 1) == .Some(16)
+    assert bfits.live_render.cell_of(1, 4) == .Some(1)
+    assert bfits.live_render.cell_of(2, 4) == .Some(1)
+    assert bfits.live_render.cell_of(4, 4) == .Some(2)
+    assert bfits.live_render.cell_of(3, 4) == .None
+}
+
+test "a crop must lie inside the stack" {
+    let inside = [[0u64, 0, 340, 201], [339, 200, 1, 1]]
+    for box in inside { assert bfits.live_render.Box { x: box[0], y: box[1], width: box[2], height: box[3] }.objection(WIDTH, HEIGHT).is_none() }
+    let outside = [[0u64, 0, 341, 201], [340, 0, 1, 1], [0, 0, 0, 5], [5, 5, 5, 0], [std.u64.MAX, 0, 2, 2], [1, 1, std.u64.MAX, 1]]
+    for box in outside { assert bfits.live_render.Box { x: box[0], y: box[1], width: box[2], height: box[3] }.objection(WIDTH, HEIGHT).is_some() }
+}

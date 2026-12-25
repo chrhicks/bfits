@@ -1,0 +1,553 @@
+namespace bfits.live_serve_tests
+
+const WIDTH: u64 = bfits.night_sky.WIDTH
+const HEIGHT: u64 = bfits.night_sky.HEIGHT
+
+const TRAILED: u64 = 3
+
+struct Talk { code: u8, lines: Vec<str> }
+
+priv fn talk(options: Vec<str>, commands: Vec<str>) -> Talk needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        for command in commands { std.sys.Stdio.Capture.feed_text("$command\n") }
+        let words: Vec<str> = ["livestack", "serve"]
+        for option in options { words.push(option.clone()) }
+        let code = bfits.run(words)
+        let lines: Vec<str> = []
+        for line in std.sys.Stdio.Capture.stdout_text()?.split("\n") { if !line.is_empty() { lines.push(line.clone()) } }
+        Talk { code, lines }
+    }
+}
+
+priv fn value(line: str, name: str) -> str {
+    try {
+        let whole = std.json.Cursor.new(std.bytes.of_str(line))
+        while whole.next_field()? is .Some(field) {
+            if field.key_str()? == name { return std.text.from_utf8_slice(field.value.raw()?)? }
+        }
+        "missing"
+    } catch { std.json.Bad { .. } | std.Malformed { .. } => "not JSON" }
+}
+
+priv fn number(line: str, name: str) -> f64 { bfits.night_sky.number(value(line, name)) }
+
+priv fn add(path: str) -> str { "{\"cmd\":\"add\",\"path\":\"$path\"}" }
+
+priv fn same(a: str, b: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(a)? == std.sys.Fs.read(b)? }
+
+priv fn sound(picture: bfits.night_sky.Picture) -> bool {
+    for plane in picture.planes { for value in plane { if !value.is_finite() { return false } } }
+    true
+}
+
+priv fn stray(dir: std.r#test.TempDir) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let other = bfits.night_sky.exposed(bfits.night_sky.seen(bfits.night_sky.stars(99), bfits.night_sky.turned(0.0, 0.0, 0.0)), 1.0)
+    bfits.night.write(dir, "other/wrong.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, bfits.night.shaken(other, 8.0, 77))?
+}
+
+priv fn usual_shade() -> f64 {
+    let shades = [bfits.night_sky.dimming(i) for i in 0..WIDTH * HEIGHT]
+    std.slice.sort_f64(mut shades)
+    shades[shades.len() / 2]
+}
+
+priv fn faults(picture: bfits.night_sky.Picture, shade: |u64| -> f64) -> str {
+    let faults = ""
+    let stars = bfits.night_sky.stars(5)
+    let light = bfits.night_sky.seen(stars, bfits.night_sky.turned(0.0, 0.0, 0.0))
+    for colour in 0u64..3 {
+        let offs: Vec<f64> = []
+        for y in 40..HEIGHT - 40 {
+            for x in 40..WIDTH - 40 {
+                let at = y * WIDTH + x
+                if light[at] < 0.01 { offs.push(picture.planes[colour][at] - shade(at) * bfits.night_sky.SKY[colour]) }
+            }
+        }
+        std.slice.sort_f64(mut offs)
+        let usual = offs[offs.len() / 2]
+        let few = offs.len() / 500
+        let high = offs[offs.len() - few] - usual
+        let low = usual - offs[few]
+        if high > 25.0 || low > 25.0 { faults = "$faults sky $colour: -$low +$high;" }
+        for star in stars {
+            if star.x > 40.0 && star.x < 600.0 && star.y > 40.0 && star.y < 470.0 && star.height > 1500.0 {
+                let whole: f64 = 0.0
+                let wanted: f64 = 0.0
+                for i in 0u64..289 {
+                    let at = (star.y.to_u64() + i / 17 - 8) * WIDTH + star.x.to_u64() + i % 17 - 8
+                    whole += picture.planes[colour][at] - shade(at) * bfits.night_sky.SKY[colour] - usual
+                    wanted += shade(at) * light[at]
+                }
+                if (whole / wanted - 1.0).abs() > 0.05 { faults = "$faults star $colour at ${star.x.round()}, ${star.y.round()}: ${whole / wanted};" }
+            }
+        }
+    }
+    faults
+}
+
+test "shifts, turns and flips land on the first frame, without and with calibration" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = bfits.stack_tests.night(dir, 8)?
+        let root = night.root.clone()
+        let chosen = [k for k in 0u64..8 if k != TRAILED]
+        let commands = [add(night.lights[k]) for k in chosen]
+        commands.push("{\"cmd\":\"save\",\"out\":\"$root/plain.fits\"}")
+        let plain = talk([], commands)?
+        assert plain.code == 0
+        assert plain.lines.len() == 8
+        for i in 0..chosen.len() {
+            let k = chosen[i]
+            let line = plain.lines[i]
+            let pose = bfits.stack_tests.POSES[k]
+            assert value(line, "status") == "\"accepted\""
+            assert value(line, "frames") == "${i + 1}"
+            assert number(line, "hotPixels") > 100.0
+            let turn = (number(line, "rotationDegrees") - pose[0]).abs()
+            assert std.f64.min(turn, 360.0 - turn) < 0.02
+            assert number(line, "rmsPixels") < 0.2
+            assert (number(line, "gain") - (if k == 6 { 1.25 } else { 1.0 })).abs() < 0.02
+            assert value(line, "darkGroup") == "null"
+        }
+        let picture = bfits.night_sky.read("$root/plain.fits")?
+        assert sound(picture)
+        assert !(faults(picture) { at => bfits.night_sky.dimming(at) }).contains("sky")
+        commands.clear()
+        for k in chosen {
+            let pose = bfits.stack_tests.POSES[k]
+            let light = bfits.night_sky.seen(bfits.night_sky.stars(5), bfits.night_sky.turned(pose[0], pose[1], pose[2]))
+            let levels = bfits.night_sky.heated(bfits.night_sky.exposed(light, 1.0))
+            commands.push(add(bfits.night.write(dir, "quiet/$k.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, bfits.night.shaken(levels, bfits.night_sky.NOISE, 90 + k))?))
+        }
+        commands.push("{\"cmd\":\"save\",\"out\":\"$root/clean.fits\"}")
+        let quiet = talk([], commands)?
+        assert value(quiet.lines[7], "ok") == "true"
+        assert value(quiet.lines[0], "hotPixels") == "2"
+        assert (faults(bfits.night_sky.read("$root/clean.fits")?) { at => bfits.night_sky.dimming(at) }) == ""
+        let clean = talk(night.calibration, commands)?
+        assert clean.code == 0
+        assert value(clean.lines[3], "darkGroup") == "0"
+        assert value(clean.lines[7], "ok") == "true"
+        let calibrated = bfits.night_sky.read("$root/clean.fits")?
+        assert sound(calibrated)
+        let even = usual_shade()
+        assert (faults(calibrated) { _ => even }) == ""
+    }
+}
+
+test "serve and run write the same bytes, whatever the threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = bfits.stack_tests.night(dir, 5)?
+        night.lights.push(stray(dir)?)
+        let root = night.root.clone()
+        for bin in ["1", "4"] {
+            let (picture, x, y, width, height) = if bin == "1" { ("2", "300", "200", "201", "77") } else { ("4", "50", "40", "100", "80") }
+            for threads in ["1", "4", "8"] {
+                let words: Vec<str> = ["livestack", "run"]
+                for light in night.lights { words.push(light.clone()) }
+                for word in ["--accumulate-bin", "$bin", "--threads", "$threads", "--bin", "$picture", "--out-png", "$root/r$threads.png", "--crop", "$x,$y,$width,$height:$root/rc$threads.png", "--out-fits", "$root/r$threads.fits", "--json", "$root/r$threads.json", "--benchmark"] { words.push(word.clone()) }
+                assert bfits.run(words) == 0
+                let commands = [add(light) for light in night.lights]
+                commands.push("{\"cmd\":\"picture\",\"bin\":$picture,\"out\":\"$root/s.png\"}")
+                commands.push("{\"cmd\":\"crop\",\"x\":$x,\"y\":$y,\"width\":$width,\"height\":$height,\"out\":\"$root/sc.png\"}")
+                commands.push("{\"cmd\":\"save\",\"out\":\"$root/s.fits\"}")
+                assert talk(["--accumulate-bin", bin.clone(), "--threads", threads.clone()], commands)?.code == 0
+                assert same("$root/s.png", "$root/r$threads.png")?
+                assert same("$root/sc.png", "$root/rc$threads.png")?
+                assert same("$root/s.fits", "$root/r$threads.fits")?
+                assert same("$root/r$threads.png", "$root/r1.png")?
+                assert same("$root/rc$threads.png", "$root/rc1.png")?
+                assert same("$root/r$threads.fits", "$root/r1.fits")?
+                assert same("$root/r$threads.json", "$root/r1.json")?
+            }
+        }
+        assert std.sys.Fs.list(root)?.len() == 20
+        let saved = bfits.night_sky.read("$root/r1.fits")?
+        assert saved.value("PROGRAM").starts_with("'bfits 0.3.0")
+        assert saved.value("STACKCNT") == "5"
+        assert saved.value("XBINNING").starts_with("4")
+        assert bfits.night_sky.number(saved.value("LIVETIME")) == 300.0
+        assert bfits.night_sky.number(saved.value("EXPTIME")) == 60.0
+        for card in saved.cards {
+            for name in ["DATE", "SITE", "OBSERVER", "RA ", "DEC", "TELESCOP"] { assert !card.starts_with(name) }
+        }
+    }
+}
+
+test "the protocol answers each line, and refusals leave the stack alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = bfits.stack_tests.night(dir, 2)?
+        let root = night.root.clone()
+        let first = night.lights[0].clone()
+        let wrong = stray(dir)?
+        std.sys.Fs.write_atomic("$root/broken.fits", "not a FITS file")?
+        let before = std.sys.Fs.list(root)?.len()
+        let said = talk([], [
+            "{\"cmd\":\"status\"}",
+            "{\"cmd\":\"picture\",\"out\":\"$root/none.png\"}",
+            add("$root/darks/d0.fits"),
+            add(first),
+            "{\"cmd\":\"save\",\"out\":\"$root/one.fits\"}",
+            "",
+            add(first),
+            add("$root/lights/../lights/l10.fits"),
+            add(wrong),
+            add("$root/broken.fits"),
+            add("$root/absent.fits"),
+            "{\"cmd\":\"crop\",\"x\":600,\"y\":0,\"width\":41,\"height\":10,\"out\":\"$root/none.png\"}",
+            "{\"cmd\":\"crop\",\"x\":600,\"y\":0,\"width\":0,\"height\":10,\"out\":\"$root/none.png\"}",
+            "{\"cmd\":\"picture\",\"bin\":9,\"out\":\"$root/none.png\"}",
+            "{\"cmd\":\"picture\",\"out\":\"$first.png\"}",
+            "{\"cmd\":\"save\",\"out\":\"$first\"}",
+            "{\"cmd\":\"save\",\"out\":\"$root/broken.fits\"}",
+            "{\"cmd\":\"picture\",\"out\":\"$root/nowhere/none.png\"}",
+            "{\"cmd\":\"dance\"}",
+            "{\"path\":\"x\"}",
+            "{\"cmd\":\"picture\"}",
+            "{\"cmd\":\"status\",\"out\":\"x\"}",
+            "{\"cmd\":\"picture\",\"out\":5}",
+            "{\"cmd\":\"picture\",\"out\":\"$root/none.png\",\"bin\":-2}",
+            "[1,2]",
+            "{\"cmd\":\"status\"",
+            "{\"cmd\":\"status\"} more",
+            "{\"cmd\":\"save\",\"out\":\"$root/two.fits\"}",
+            "{\"cmd\":\"status\"}",
+            add(night.lights[1]),
+            "{\"cmd\":\"quit\"}",
+            "{\"cmd\":\"status\"}",
+        ])?
+        assert said.code == 0
+        let wanted = [
+            "missing", "\"empty\"", "\"not-a-light\"", "null", "missing", "\"already-added\"", "\"already-added\"", "\"no-match\"", "\"unreadable\"", "\"unreadable\"",
+            "\"out-of-bounds\"", "\"out-of-bounds\"", "\"bad-field\"", "\"refused-path\"", "\"refused-path\"", "\"refused-path\"", "\"refused-path\"",
+            "\"unknown-command\"", "\"bad-json\"", "\"bad-field\"", "\"unknown-field\"", "\"bad-field\"", "\"bad-field\"", "\"bad-json\"", "\"bad-json\"", "\"bad-json\"",
+            "missing", "missing", "null", "missing",
+        ]
+        assert said.lines.len() == wanted.len()
+        for i in 0..wanted.len() {
+            let line = said.lines[i]
+            let refused = value(line, "ok") == "false"
+            assert value(line, if refused { "error" } else { "reason" }) == wanted[i]
+            assert refused == (value(line, "message") != "missing")
+        }
+        assert value(said.lines[2], "leftOut") == "0"
+        assert value(said.lines[2], "status") == "\"skipped\""
+        assert value(said.lines[6], "leftOut") == "0"
+        assert value(said.lines[7], "status") == "\"excluded\""
+        assert value(said.lines[7], "leftOut") == "1"
+        assert value(said.lines[27], "leftOut") == "3"
+        assert value(said.lines[27], "frames") == "1"
+        assert value(said.lines[27], "reference") == "\"l10.fits\""
+        assert value(said.lines[27], "accumulatorBytes") == "${WIDTH * HEIGHT * 16}"
+        assert value(said.lines[28], "frames") == "2"
+        assert value(said.lines[29], "cmd") == "\"quit\""
+        assert same("$root/one.fits", "$root/two.fits")?
+        assert std.sys.Fs.read_text("$root/broken.fits")? == "not a FITS file"
+        assert std.sys.Fs.list(root)?.len() == before + 2
+    }
+}
+
+test "reset starts over in the same process and keeps the files safe" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = bfits.stack_tests.night(dir, 3)?
+        let root = night.root.clone()
+        let said = talk(["--accumulate-bin", "2"], [
+            add(night.lights[2]),
+            add(night.lights[1]),
+            "{\"cmd\":\"picture\",\"out\":\"$root/old.png\"}",
+            "{\"cmd\":\"reset\"}",
+            "{\"cmd\":\"status\"}",
+            "{\"cmd\":\"picture\",\"out\":\"$root/none.png\"}",
+            "{\"cmd\":\"picture\",\"out\":\"${night.lights[2]}.png\"}",
+            add(night.lights[0]),
+            add(night.lights[1]),
+            "{\"cmd\":\"picture\",\"out\":\"$root/again.png\"}",
+            "{\"cmd\":\"save\",\"out\":\"$root/again.fits\"}",
+            "{\"cmd\":\"save\",\"out\":\"${night.lights[2]}\"}",
+        ])?
+        assert said.code == 0
+        assert value(said.lines[3], "ok") == "true"
+        assert value(said.lines[4], "frames") == "0"
+        assert value(said.lines[4], "reference") == "null"
+        assert value(said.lines[4], "accumulatorBytes") == "${WIDTH * HEIGHT * 4}"
+        assert value(said.lines[5], "error") == "\"empty\""
+        assert value(said.lines[8], "status") == "\"accepted\""
+        assert value(said.lines[11], "error") == "\"refused-path\""
+        let anew = talk(["--accumulate-bin", "2"], [
+            add(night.lights[0]),
+            add(night.lights[1]),
+            "{\"cmd\":\"picture\",\"out\":\"$root/fresh.png\"}",
+            "{\"cmd\":\"save\",\"out\":\"$root/fresh.fits\"}",
+        ])?
+        assert anew.code == 0
+        assert same("$root/again.png", "$root/fresh.png")?
+        assert same("$root/again.fits", "$root/fresh.fits")?
+        assert !same("$root/old.png", "$root/fresh.png")?
+    }
+}
+
+test "a light without a matching dark, of another object or filter is left out" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let calibration = bfits.night_sky.calibrate(dir)?
+        let root = dir.path()
+        let levels = bfits.night.shaken(bfits.night_sky.exposed(bfits.night_sky.seen(bfits.night_sky.stars(5), bfits.night_sky.turned(0.0, 0.0, 0.0)), 1.0), 8.0, 1)
+        let lights: Vec<str> = []
+        for k in 0u64..6 {
+            let how = bfits.night.taken("Light Frame", if k == 1 { 90.0 } else { 60.0 })
+            how.more.push("OBJECT  = '${if k == 2 { "M 1" } else { "M 2" }}'")
+            how.more.push("FILTER  = '${if k == 3 { "Red" } else { "Clear" }}'")
+            if k == 4 { how.more.push("GAIN    = 7") }
+            lights.push(bfits.night.write(dir, "lights/$k.fits", how, WIDTH, levels)?)
+        }
+        let commands = [add(light) for light in lights]
+        let said = talk([calibration[0].clone(), calibration[1].clone(), "--ignore-filter"], commands)?
+        let reasons = ["null", "\"no-matching-dark\"", "\"different-target\"", "null", "\"different-setup\"", "null"]
+        let left = ["0", "1", "2", "2", "3", "3"]
+        for k in 0u64..6 {
+            assert value(said.lines[k], "reason") == reasons[k]
+            assert value(said.lines[k], "leftOut") == left[k]
+        }
+        assert value(talk([], commands)?.lines[3], "reason") == "\"different-filter\""
+        assert std.sys.Fs.exists("$root/lights/0.fits")?
+    }
+}
+
+test "a bottom-up camera is shown and saved the right way up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let levels = bfits.night.shaken(bfits.night_sky.exposed(bfits.night_sky.seen(bfits.night_sky.stars(5), bfits.night_sky.turned(0.0, 0.0, 0.0)), 1.0), 8.0, 1)
+        for order in ["TOP-DOWN", "BOTTOM-UP"] {
+            let how = bfits.night.taken("Light Frame", 60.0)
+            how.more.push("ROWORDER= '$order'")
+            let light = bfits.night.write(dir, "$order.fits", how, WIDTH, levels)?
+            assert talk([], [add(light), "{\"cmd\":\"save\",\"out\":\"$root/$order.fit\"}", "{\"cmd\":\"crop\",\"x\":0,\"y\":${if order == "TOP-DOWN" { 100 } else { HEIGHT - 150 }},\"width\":$WIDTH,\"height\":50,\"out\":\"$root/$order.png\"}"])?.code == 0
+        }
+        let down = bfits.night_sky.read("$root/TOP-DOWN.fit")?
+        let up = bfits.night_sky.read("$root/BOTTOM-UP.fit")?
+        assert up.value("ROWORDER").starts_with("'TOP-DOWN")
+        let near: u64 = 0
+        for i in 0..WIDTH * HEIGHT {
+            if (down.planes[1][i] - up.planes[1][(HEIGHT - 1 - i / WIDTH) * WIDTH + i % WIDTH]).abs() < 60.0 { near += 1 }
+        }
+        assert near > WIDTH * HEIGHT * 95 / 100
+        let a = image.decode(std.sys.Fs.read("$root/TOP-DOWN.png")?, image.Caps {})?
+        let b = image.decode(std.sys.Fs.read("$root/BOTTOM-UP.png")?, image.Caps {})?
+        assert a.w == b.w && a.h == 50 && b.h == 50
+        let alike: u64 = 0
+        for i in 0..WIDTH * 50 {
+            if (a.pixels[i * 4 + 1].to_i64() - b.pixels[((49 - i / WIDTH) * WIDTH + i % WIDTH) * 4 + 1].to_i64()).abs() < 60 { alike += 1 }
+        }
+        assert alike > WIDTH * 50 * 9 / 10
+    }
+}
+
+test "serving ends with an error when a line is too long or nobody reads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let long = talk([], ["x".repeat(1100000)])?
+        assert long.code == 1
+        assert long.lines.is_empty()
+        assert talk([], [])?.code == 0
+    }
+}
+
+test "at bin 4 every way of drawing the whole stack gives the same bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = bfits.stack_tests.night(dir, 2)?
+        let root = night.root.clone()
+        let said = talk(["--accumulate-bin", "4"], [
+            add(night.lights[0]),
+            add(night.lights[1]),
+            "{\"cmd\":\"picture\",\"bin\":1,\"out\":\"$root/one.png\"}",
+            "{\"cmd\":\"picture\",\"bin\":2,\"out\":\"$root/two.png\"}",
+            "{\"cmd\":\"crop\",\"x\":0,\"y\":0,\"width\":${WIDTH / 4},\"height\":${HEIGHT / 4},\"out\":\"$root/crop.png\"}",
+        ])?
+        assert said.code == 0
+        assert value(said.lines[4], "ok") == "true"
+        assert same("$root/one.png", "$root/two.png")?
+        assert same("$root/one.png", "$root/crop.png")?
+    }
+}
+
+test "a file sent before it was complete, or a first light without stars, does no harm" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = bfits.stack_tests.night(dir, 2)?
+        let root = night.root.clone()
+        let empty = bfits.night_sky.exposed(bfits.night_sky.seen([], bfits.night_sky.turned(0.0, 0.0, 0.0)), 1.0)
+        let starless = bfits.night.write(dir, "other/starless.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, bfits.night.shaken(empty, 8.0, 5))?
+        let whole = std.sys.Fs.read(night.lights[1])?
+        std.sys.Fs.write_atomic("$root/cut.fits", whole[0..whole.len() / 2])?
+        let said = talk([], [add(starless), add("$root/cut.fits"), add(night.lights[0]), add(night.lights[1])])?
+        let reasons = ["\"few-stars\"", "\"unreadable\"", "null", "null"]
+        for i in 0u64..4 { assert value(said.lines[i], "reason") == reasons[i] }
+        assert value(said.lines[2], "rotationDegrees").starts_with("0")
+        assert value(said.lines[3], "frames") == "2"
+        assert value(said.lines[3], "leftOut") == "2"
+    }
+}
+
+test "after a reset, masters of another setup are not used" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = bfits.stack_tests.night(dir, 2)?
+        let levels = bfits.night.shaken(bfits.night_sky.exposed(bfits.night_sky.seen(bfits.night_sky.stars(5), bfits.night_sky.turned(0.0, 0.0, 0.0)), 1.0), 8.0, 1)
+        let how = bfits.night.taken("Light Frame", 60.0)
+        how.more.push("GAIN    = 7")
+        let other = bfits.night.write(dir, "other/gain.fits", how, WIDTH, levels)?
+        let said = talk(night.calibration, [add(night.lights[0]), "{\"cmd\":\"reset\"}", add(other), "{\"cmd\":\"status\"}", add(night.lights[1])])?
+        assert value(said.lines[0], "darkGroup") == "0"
+        assert value(said.lines[2], "status") != "\"accepted\""
+        assert value(said.lines[3], "frames") == "0"
+        assert value(said.lines[4], "status") == "\"accepted\""
+        assert value(said.lines[4], "darkGroup") == "0"
+    }
+}
+
+priv fn told(line: str) -> str {
+    let bare = line.split(",\"ms\":")[0].replace("{\"ok\":true,\"cmd\":\"add\",", "{")
+    "$bare}"
+}
+
+test "serve and run treat a light sent twice alike" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = bfits.stack_tests.night(dir, 2)?
+        let root = night.root.clone()
+        let good = night.lights[0].clone()
+        let unlike = stray(dir)?
+        let how = bfits.night.taken("Light Frame", 60.0)
+        how.more.push("OBJECT  = 'M 1'")
+        let elsewhere = bfits.night.write(dir, "other/target.fits", how, WIDTH, bfits.night.even(WIDTH, HEIGHT, 500.0))?
+        std.sys.Fs.write_atomic("$root/broken.fits", "not a FITS file")?
+        let nights: Vec<Vec<str>> = [
+            [good.clone(), unlike.clone(), unlike.clone()],
+            [good.clone(), elsewhere.clone(), elsewhere.clone()],
+            [unlike.clone(), good.clone(), good.clone(), "$root/lights/../lights/l10.fits", "$root/broken.fits", "$root/broken.fits", good.clone()],
+            [good.clone(), unlike.clone(), "$root/other/../other/wrong.fits", night.lights[1].clone(), unlike.clone(), night.lights[1].clone()],
+        ]
+        let reasons: Vec<Vec<str>> = [
+            ["null", "\"no-match\"", "\"already-excluded\""],
+            ["null", "\"different-target\"", "\"already-excluded\""],
+            ["null", "\"no-match\"", "\"already-excluded\"", "\"already-excluded\"", "\"unreadable\"", "\"unreadable\"", "\"already-excluded\""],
+            ["null", "\"no-match\"", "\"already-excluded\"", "null", "\"already-excluded\"", "\"already-added\""],
+        ]
+        let left = ["1", "1", "3", "1"]
+        for n in 0..nights.len() {
+            let words: Vec<str> = ["livestack", "run", "--out-png", "$root/r.png", "--out-fits", "$root/r.fits", "--json", "$root/r.json"]
+            for light in nights[n] { words.push(light.clone()) }
+            assert bfits.run(words) == 0
+            let commands = [add(light) for light in nights[n]]
+            commands.push("{\"cmd\":\"picture\",\"out\":\"$root/s.png\"}")
+            commands.push("{\"cmd\":\"save\",\"out\":\"$root/s.fits\"}")
+            commands.push("{\"cmd\":\"status\"}")
+            let said = talk([], commands)?
+            let lights = ""
+            for i in 0..nights[n].len() {
+                assert value(said.lines[i], "reason") == reasons[n][i]
+                lights = "$lights${if i > 0 { "," } else { "" }}${told(said.lines[i])}"
+            }
+            let report = std.sys.Fs.read_text("$root/r.json")?
+            assert value(report, "lights") == "[$lights]"
+            let status = said.lines[said.lines.len() - 1]
+            assert value(status, "leftOut") == left[n]
+            assert value(report, "leftOut") == left[n]
+            assert value(report, "frames") == value(status, "frames")
+            assert same("$root/r.png", "$root/s.png")?
+            assert same("$root/r.fits", "$root/s.fits")?
+        }
+        let again = talk([], [add(good), add(unlike), "{\"cmd\":\"reset\"}", add(unlike), add(unlike), add(good)])?
+        assert value(again.lines[3], "status") == "\"accepted\""
+        assert value(again.lines[4], "reason") == "\"already-added\""
+        assert value(again.lines[5], "leftOut") == "1"
+    }
+}
+
+test "a calibration library that serves no light is an error, not a lost light" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = bfits.stack_tests.night(dir, 1)?
+        let root = night.root.clone()
+        let light = night.lights[0].clone()
+        let level = bfits.night.even(WIDTH, HEIGHT, 500.0)
+        std.sys.Fs.make_dir_all("$root/empty")?
+        bfits.night.write(dir, "long/d.fits", bfits.night.taken("Dark Frame", 90.0), WIDTH, level)?
+        let how = bfits.night.taken("Dark Frame", 60.0)
+        how.more.push("GAIN    = 7")
+        bfits.night.write(dir, "loud/d.fits", how, WIDTH, level)?
+        let warm = bfits.night.taken("Light Frame", 60.0)
+        warm.temperature = 14.0
+        let heated = bfits.night.write(dir, "other/warm.fits", warm, WIDTH, level)?
+        let before = std.sys.Fs.list(root)?.len()
+        let ways: Vec<Vec<str>> = [
+            ["--darks", "$root/empty"], ["--darks", "$root/long"], ["--darks", "$root/loud"], ["--flats", "$root/empty"],
+            ["--darks", "$root/empty", "--flats", "$root/flats", "--dark-flats", "$root/dark-flats"], ["--darks", "$root/darks", "--flats", "$root/empty"],
+        ]
+        for way in ways {
+            let said = talk(way, [add(light), add(light), "{\"cmd\":\"status\"}"])?
+            assert said.code == 0
+            for i in 0u64..2 {
+                assert value(said.lines[i], "ok") == "false"
+                assert value(said.lines[i], "error") == "\"calibration\""
+                assert value(said.lines[i], "message").contains("no frame there has")
+            }
+            assert value(said.lines[2], "frames") == "0"
+            assert value(said.lines[2], "leftOut") == "0"
+            assert value(said.lines[2], "reference") == "null"
+            let words: Vec<str> = ["livestack", "run", light.clone(), "--out-png", "$root/none.png", "--json", "$root/none.json"]
+            for word in way { words.push(word.clone()) }
+            assert bfits.run(words) == 1
+        }
+        assert std.sys.Fs.list(root)?.len() == before
+        let mixed = talk(["--darks", "$root/darks"], [add(heated), add(light), add(heated)])?
+        assert value(mixed.lines[0], "reason") == "\"no-matching-dark\""
+        assert value(mixed.lines[0], "leftOut") == "1"
+        assert value(mixed.lines[1], "status") == "\"accepted\""
+        assert value(mixed.lines[2], "reason") == "\"already-excluded\""
+        assert value(mixed.lines[2], "leftOut") == "1"
+    }
+}
+
+test "the warp follows the accumulator's bin unless it is chosen" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = bfits.stack_tests.night(dir, 2)?
+        let root = night.root.clone()
+        let kernels = [["1", "cubic"], ["2", "cubic"], ["4", "bilinear"]]
+        for pair in kernels {
+            for warp in ["", "auto", "cubic", "bilinear"] {
+                let options: Vec<str> = ["--accumulate-bin", pair[0].clone()]
+                if !warp.is_empty() {
+                    options.push("--warp")
+                    options.push(warp.clone())
+                }
+                let wanted = "\"${if warp.is_empty() || warp == "auto" { pair[1] } else { warp }}\""
+                let words: Vec<str> = ["livestack", "run", "$root/lights", "--out-fits", "$root/w$warp.fits", "--json", "$root/w.json"]
+                for option in options { words.push(option.clone()) }
+                assert bfits.run(words) == 0
+                assert value(value(std.sys.Fs.read_text("$root/w.json")?, "settings"), "warp") == wanted
+                assert value(talk(options, ["{\"cmd\":\"status\"}"])?.lines[0], "warp") == wanted
+            }
+            assert same("$root/w.fits", "$root/wauto.fits")?
+            assert same("$root/w.fits", "$root/w${pair[1]}.fits")?
+            assert !same("$root/wcubic.fits", "$root/wbilinear.fits")?
+        }
+    }
+}

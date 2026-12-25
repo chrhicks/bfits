@@ -1,0 +1,99 @@
+namespace bfits.register_tests
+
+priv fn settings() -> bfits.transforms.Settings fails { cli.Usage } {
+    bfits.transforms.Settings {
+        stars: bfits.options.limits(20.0, 25.0, 300, 60000, 0.4)?,
+        rules: bfits.cal.Rules { limits: bfits.winsor.Limits { low: 3.0, high: 3.0 }, hot_sigma: 10.0, threads: 4 },
+        temperature_tolerance: 2.0,
+    }
+}
+
+priv fn folder(night: bfits.night_sky.Night, name: str) -> Vec<str> { if night.calibration.is_empty() { [] } else { ["${night.root}/$name"] } }
+
+priv fn reused(night: bfits.night_sky.Night, saved: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { cli.Usage, bfits.paths.Refusal, bfits.sets.Broken, bfits.register.NoReference, std.sys.IoError } {
+    let settings = settings()?
+    let arranged = bfits.night.arrange(night.lights, folder(night, "darks"), folder(night, "flats"), folder(night, "dark-flats"))?
+    let masters = bfits.cal.build(arranged, settings.rules)?
+    let watch = bfits.timing.Watch.start()
+    let found = bfits.register.run(arranged, masters, bfits.register.Plan { settings, files: 4, threads: 4, load: .Some(saved.clone()), save: .None }, mut watch)?
+    assert found.notes.is_empty()
+    found.reused
+}
+
+priv fn report(root: str, name: str) -> bfits.stack_report.Report needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    std.json.decode_bytes<bfits.stack_report.Report>(std.sys.Fs.read("$root/$name.json")?)?
+}
+
+priv fn same_file(root: str, a: str, b: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("$root/$a")? == std.sys.Fs.read("$root/$b")?
+}
+
+test "a dropped reference comes back with every measurement and the same grid" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for with_calibration in [true, false] {
+            let dir = std.r#test.TempDir.with_prefix("bfits")?
+            defer std.r#test.TempDir.close(move dir)?
+            let night = bfits.stack_tests.night(dir, 3)?
+            if !with_calibration { night.calibration = [] }
+            let root = night.root.clone()
+            assert bfits.run(night.command("auto.fit", ["--json", "$root/auto.json"])) == 0
+            let sharpest = report(root, "auto")?.reference
+            let other = [path.clone() for path in night.lights if !path.ends_with(sharpest)][0].clone()
+            assert bfits.run(night.command("a.fit", ["--json", "$root/a.json", "--ref", other.clone(), "--save-transforms", "$root/ta.json"])) == 0
+            let first = report(root, "a")?
+            assert first.reference != sharpest
+            assert first.stacked == 3
+            assert !same_file(root, "a.fit", "auto.fit")?
+
+            let fewer = bfits.night_sky.Night { root: root.clone(), lights: [path.clone() for path in night.lights if path != other], calibration: night.calibration.clone() }
+            for step in [("ta", "tb"), ("tb", "tb2")] {
+                assert bfits.run(fewer.command("b.fit", ["--json", "$root/b.json", "--load-transforms", "$root/${step.0}.json", "--save-transforms", "$root/${step.1}.json"])) == 0
+                let subset = report(root, "b")?
+                assert subset.stacked == 2
+                assert subset.reference == first.reference
+                assert subset.notes == first.notes
+            }
+            assert same_file(root, "tb.json", "tb2.json")?
+            assert bfits.transforms.load("$root/tb.json")?.frames.len() == 3
+
+            assert bfits.run(night.command("c.fit", ["--json", "$root/c.json", "--load-transforms", "$root/tb.json", "--save-transforms", "$root/tc.json"])) == 0
+            assert same_file(root, "c.fit", "a.fit")?
+            assert same_file(root, "c.json", "a.json")?
+            assert same_file(root, "tc.json", "ta.json")?
+            assert reused(night, "$root/tb.json")? == 3
+
+            let partial = bfits.transforms.load("$root/tb.json")?
+            partial.frames = [frame.clone() for frame in partial.frames if frame.id != partial.reference.id]
+            bfits.transforms.store("$root/partial.json", partial)?
+            assert bfits.run(night.command("d.fit", ["--json", "$root/d.json", "--load-transforms", "$root/partial.json"])) == 0
+            assert same_file(root, "d.fit", "a.fit")?
+            assert same_file(root, "d.json", "a.json")?
+            assert reused(night, "$root/partial.json")? == 2
+
+            if with_calibration {
+                bfits.night.write(dir, "darks/extra.fits", bfits.night.taken("Dark Frame", 60.0), bfits.night_sky.WIDTH, bfits.night.even(bfits.night_sky.WIDTH, bfits.night_sky.HEIGHT, 500.0))?
+                assert bfits.run(night.command("e.fit", ["--json", "$root/e.json", "--load-transforms", "$root/tb.json"])) == 0
+                let changed = report(root, "e")?
+                assert (changed.notes.any { note => note.contains("the darks of its reference changed") })
+                assert changed.reference == sharpest
+            }
+        }
+    }
+}
+
+test "files at once and workers inside each never exceed the threads" {
+    for threads in 1u64..18 {
+        for files in 1u64..10 {
+            for frames in 1u64..10 {
+                let split = bfits.register.split(threads, files, frames)
+                assert split.files >= 1
+                assert split.threads >= 1
+                assert split.files <= files
+                assert split.files * split.threads <= threads
+            }
+        }
+    }
+    assert bfits.register.split(1, 4, 50) == bfits.register.Split { files: 1, threads: 1 }
+    assert bfits.register.split(8, 4, 50) == bfits.register.Split { files: 4, threads: 2 }
+    assert bfits.register.split(8, 4, 1) == bfits.register.Split { files: 1, threads: 8 }
+}

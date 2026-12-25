@@ -1,0 +1,143 @@
+namespace bfits.commands
+
+pub fn analyze(args: bfits.Analyze) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { cli.Usage } {
+    let limits = bfits.options.limits(args.snr, args.shape_snr, args.max_shaped, args.saturation, args.hot_fraction)?
+    let tone = bfits.options.tone(args.bin, args.black_sigmas, args.target)?
+    let job = bfits.frame.Job {
+        stats: true,
+        stars: if args.no_stars { .None } else { .Some(limits) },
+        preview: if args.preview.is_some() { .Some(tone) } else { .None },
+        threads: bfits.options.at_least_one("--threads", args.threads)?,
+    }
+    let outputs: Vec<str> = []
+    if args.preview is .Some(path) { outputs.push(path.clone()) }
+    if args.json is .Some(path) { outputs.push(path.clone()) }
+    protect(args.file, outputs)?
+    let targets = Targets { stats: args.json.clone(), preview: args.preview.clone(), print: args.json.is_none(), list_stars: args.list_stars }
+    single(args.file, job, targets, args.benchmark)
+}
+
+pub fn preview(args: bfits.Preview) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { cli.Usage } {
+    let job = bfits.frame.Job {
+        stats: false,
+        stars: .None,
+        preview: .Some(bfits.options.tone(args.bin, args.black_sigmas, args.target)?),
+        threads: bfits.options.at_least_one("--threads", args.threads)?,
+    }
+    protect(args.file, [args.out.clone()])?
+    single(args.file, job, Targets { stats: .None, preview: .Some(args.out.clone()), print: false, list_stars: false }, args.benchmark)
+}
+
+priv fn protect(input: str, outputs: Vec<str>) needs { std.sys.Fs } fails { cli.Usage } {
+    try { bfits.paths.protect_input(input, outputs)? } catch { bfits.paths.Refusal { reason } => fail cli.refuse(reason) }
+}
+
+priv fn single(file: str, job: bfits.frame.Job, targets: Targets, benchmark: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    match attempt(file, job, targets, benchmark) {
+        .Done { timing } => {
+            if timing is .Some(line) { std.sys.Stdio.eprintln(line) }
+            0
+        }
+        .Failed { reason } => {
+            std.sys.Stdio.eprintln("bfits: $file: $reason")
+            1
+        }
+    }
+}
+
+struct Targets {
+    stats: Option<str>
+    preview: Option<str>
+    print: bool
+    list_stars: bool
+}
+
+enum Outcome {
+    Done { timing: Option<str> }
+    Failed { reason: str }
+}
+
+priv fn attempt(file: str, job: bfits.frame.Job, targets: Targets, benchmark: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        let product = bfits.frame.read(file, job)?
+        if targets.preview is .Some(path) {
+            if product.png is .Some(png) { store(path, png)? }
+        }
+        if product.stats is .Some(stats) {
+            let line = "${bfits.report.json(stats, targets.list_stars)?}\n"
+            if targets.stats is .Some(path) { store(path, line)? }
+            if targets.print { std.sys.Stdio.write_out(line)? }
+        }
+        product.watch.lap("write")
+        Outcome.Done(if benchmark { .Some(product.watch.json(file)?) } else { .None })
+    } catch {
+        std.sys.IoError { kind, path } => Outcome.Failed("cannot write $path: $kind"),
+        std.json.Bad { .. } => Outcome.Failed("cannot encode the result"),
+        failure => Outcome.Failed(failure.message()),
+    }
+}
+
+priv fn store(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(path, bytes)? }
+
+struct Progress {
+    lines: Vec<Option<str>>
+    next: u64
+}
+
+priv fn Progress.finish(mut progress: Progress, index: u64, move line: str) needs { std.sys.Stdio } {
+    progress.lines[index] = .Some(move line)
+    while progress.next < progress.lines.len() {
+        let .Some(ready) = progress.lines[progress.next] else { return }
+        std.sys.Stdio.eprintln(ready)
+        progress.next += 1
+    }
+}
+
+pub fn batch(args: bfits.Batch) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { cli.Usage } {
+    let limits = bfits.options.limits(args.snr, args.shape_snr, args.max_shaped, args.saturation, args.hot_fraction)?
+    let tone = bfits.options.tone(args.bin, args.black_sigmas, args.target)?
+    let files = bfits.options.at_least_one("--files", args.files)?
+    let job = bfits.frame.Job {
+        stats: !args.no_stats,
+        stars: if args.no_stars || args.no_stats { .None } else { .Some(limits) },
+        preview: if args.no_preview { .None } else { .Some(tone) },
+        threads: bfits.options.at_least_one("--threads", args.threads)?,
+    }
+    let wanted = bfits.paths.Wanted { stats: !args.no_stats, previews: !args.no_preview }
+    let items = try { bfits.paths.plan_batch(args.paths, args.out, wanted)? } catch {
+        bfits.paths.Refusal { reason } => fail cli.refuse(reason)
+    }
+    let progress = std.sync.Mutex.new(Progress { lines: [Option<str>.None for _ in items], next: 0 })
+    let failures = std.tasks.for_n_bounded(items.len(), std.num.min(files, items.len())) { i =>
+        one_of_many(items[i], i, job, args.list_stars, args.benchmark, progress)
+    }
+    std.sync.Mutex.into_inner(move progress)
+    let failed: u64 = 0
+    for one in failures { failed += one }
+    std.sys.Stdio.eprintln("${items.len()} frames, $failed failed")
+    if failed > 0 { 1 } else { 0 }
+}
+
+priv fn one_of_many(item: bfits.paths.Item, index: u64, job: bfits.frame.Job, list_stars: bool, benchmark: bool, progress: std.sync.Mutex<Progress>) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let targets = Targets { stats: item.stats.clone(), preview: item.preview.clone(), print: false, list_stars }
+    let outcome = match prepared(targets) {
+        .Some(reason) => Outcome.Failed(reason),
+        .None => attempt(item.input, job, targets, benchmark),
+    }
+    let failed: u64 = if outcome is .Failed(_) { 1 } else { 0 }
+    let line = match move outcome {
+        .Done { timing } => match move timing { .Some(times) => times, .None => "ok ${item.name}" },
+        .Failed { reason } => "failed ${item.name}: $reason",
+    }
+    progress.with { mut p => p.finish(index, line.clone()) }
+    failed
+}
+
+priv fn prepared(targets: Targets) -> Option<str> needs { std.sys.Fs } {
+    try {
+        for target in [targets.stats.clone(), targets.preview.clone()] {
+            if target is .Some(path) { std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")? }
+        }
+        .None
+    } catch { std.sys.IoError { kind, path } => .Some("cannot make $path: $kind") }
+}

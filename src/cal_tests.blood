@@ -1,0 +1,146 @@
+namespace bfits.cal_tests
+
+const WIDTH: u64 = 100
+const HEIGHT: u64 = 150
+
+priv fn rules(threads: u64) -> bfits.cal.Rules {
+    bfits.cal.Rules { limits: bfits.winsor.Limits { low: 3.0, high: 3.0 }, hot_sigma: 10.0, threads }
+}
+
+priv fn calibrated(night: bfits.sets.Night, masters: bfits.cal.Masters, area: bfits.cal.Area) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(shot) = night.lights[0].shot else { return [] }
+    let patch = bfits.cal.Patch.new()
+    patch.load(std.sys.Fs.read(shot.path)?, shot.header, masters, night.lights[0].dark, area)
+    patch.values[..area.width() * area.height()].to_vec()
+}
+
+priv fn whole() -> bfits.cal.Area { bfits.cal.Area { left: 0, top: 0, right: WIDTH, bottom: HEIGHT } }
+
+priv fn vignette(i: u64) -> f64 {
+    let x = (i % WIDTH).to_f64() / 50.0 - 1.0
+    let y = (i / WIDTH).to_f64() / 75.0 - 1.0
+    1.0 - 0.2 * (x * x + y * y)
+}
+
+test "hot, cold and dead pixels are repaired, in corners, pairs and on patch seams" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let bad: [(u64, u64); 9] = [(0, 0), (99, 0), (0, 149), (99, 149), (40, 63), (42, 63), (41, 64), (40, 65), (17, 90)]
+        let base = bfits.night.even(WIDTH, HEIGHT, 500.0)
+        for i in 0..bad.len() { base[bad[i].1 * WIDTH + bad[i].0] = if i == 8 { 100.0 } else { 900.0 + 3000.0 * i.to_f64() } }
+        let darks: Vec<str> = []
+        for i in 0..12 { darks.push(bfits.night.write(dir, "dark$i.fits", bfits.night.taken("Dark Frame", 60.0), WIDTH, bfits.night.shaken(base, 3.0, i))?) }
+        let sky = [level + 200.0 for level in base]
+        for i in 0..5 { sky[bad[i].1 * WIDTH + bad[i].0] = 65535.0 }
+        let light = bfits.night.write(dir, "light.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, bfits.night.shaken(sky, 2.0, 77))?
+        let night = bfits.night.arrange([light], darks, [], [])?
+        let masters = bfits.cal.build(night, rules(3))?
+        assert masters.flagged[0].count() == bad.len()
+        for spot in bad { assert masters.flagged[0].has(spot.0, spot.1) }
+        let all = calibrated(night, masters, whole())?
+        for value in all { assert (value - 200.0).abs() < 14.0 }
+        let part = bfits.cal.Area { left: 38, top: 61, right: 47, bottom: 70 }
+        let some = calibrated(night, masters, part)?
+        for y in 63..68 {
+            for x in 40..45 { assert some[(y - 61) * 9 + x - 38] == all[y * WIDTH + x] }
+        }
+    }
+}
+
+test "a flat removes vignetting and flicker and leaves the sky's colour alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let panel: [f64; 3] = [19500.0, 30000.0, 17400.0]
+        let sky: [f64; 3] = [2000.0, 3000.0, 2500.0]
+        let flats: Vec<str> = []
+        let offsets: Vec<str> = []
+        for i in 0..20 {
+            let flicker = 1.0 + 0.05 * (i.to_f64() / 19.0 - 0.5)
+            let clean = [500.0 + flicker * panel[bfits.night.colour(WIDTH, p)] * vignette(p) for p in 0..WIDTH * HEIGHT]
+            flats.push(bfits.night.write(dir, "flat$i.fits", bfits.night.taken("Flat Field", 0.5), WIDTH, bfits.night.shaken(clean, 60.0, i))?)
+            offsets.push(bfits.night.write(dir, "offset$i.fits", bfits.night.taken("Dark Frame", 0.5), WIDTH, bfits.night.shaken(bfits.night.even(WIDTH, HEIGHT, 500.0), 3.0, 100 + i))?)
+        }
+        let light = bfits.night.write(dir, "light.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, [sky[bfits.night.colour(WIDTH, p)] * vignette(p) for p in 0..WIDTH * HEIGHT])?
+        let night = bfits.night.arrange([light], [], flats, offsets)?
+        let masters = bfits.cal.build(night, rules(4))?
+        assert masters.flagged[0].count() == 0
+        let values = calibrated(night, masters, whole())?
+        let sums: [[f64; 3]; 2] = [[0.0; 3]; 2]
+        let counts: [[f64; 3]; 2] = [[0.0; 3]; 2]
+        for p in 0..values.len() {
+            let half = p * 2 / values.len()
+            sums[half][bfits.night.colour(WIDTH, p)] += values[p].to_f64()
+            counts[half][bfits.night.colour(WIDTH, p)] += 1.0
+        }
+        for colour in 0..3 {
+            let upper = sums[0][colour] / counts[0][colour]
+            assert (upper / (sums[1][colour] / counts[1][colour]) - 1.0).abs() < 0.002
+            assert (upper / (sums[0][1] / counts[0][1]) / (sky[colour] / sky[1]) - 1.0).abs() < 0.002
+        }
+        let corner: f64 = 0.0
+        let middle: f64 = 0.0
+        for y in 0..20 {
+            for x in 0..20 {
+                corner += values[y * WIDTH + x].to_f64()
+                middle += values[(y + 64) * WIDTH + x + 40].to_f64()
+            }
+        }
+        assert (corner / middle - 1.0).abs() < 0.002
+    }
+}
+
+test "dark-flat subtraction is exact and a dead flat pixel is repaired" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let shape: Vec<f64> = [if p % 7 == 0 { 0.5 } else { 1.0 } for p in 0..WIDTH * HEIGHT]
+        let panel: Vec<f64> = [512.0 + (p % 5).to_f64() + 2048.0 * shape[p] for p in 0..shape.len()]
+        panel[70 * WIDTH + 30] = 512.0
+        let flat = bfits.night.write(dir, "flat.fits", bfits.night.taken("Flat Field", 0.5), WIDTH, panel)?
+        let offset = bfits.night.write(dir, "offset.fits", bfits.night.taken("Dark Frame", 0.5), WIDTH, [512.0 + (p % 5).to_f64() for p in 0..shape.len()])?
+        let light = bfits.night.write(dir, "light.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, [256.0 * part for part in shape])?
+        let night = bfits.night.arrange([light], [], [flat], [offset])?
+        let masters = bfits.cal.build(night, rules(2))?
+        assert masters.flagged[0].count() == 1
+        for value in calibrated(night, masters, whole())? { assert value == 256.0 }
+    }
+}
+
+test "masters do not depend on the number of threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let darks: Vec<str> = []
+        let flats: Vec<str> = []
+        for i in 0..5 {
+            darks.push(bfits.night.write(dir, "dark$i.fits", bfits.night.taken("Dark Frame", 60.0), WIDTH, bfits.night.shaken(bfits.night.even(WIDTH, HEIGHT, 500.0), 5.0, i))?)
+            flats.push(bfits.night.write(dir, "flat$i.fits", bfits.night.taken("Flat Field", 0.5), WIDTH, bfits.night.shaken(bfits.night.even(WIDTH, HEIGHT, 9000.0), 90.0, 50 + i))?)
+        }
+        let light = bfits.night.write(dir, "light.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, bfits.night.shaken(bfits.night.even(WIDTH, HEIGHT, 700.0), 9.0, 99))?
+        let night = bfits.night.arrange([light], darks, flats, [])?
+        let one = calibrated(night, bfits.cal.build(night, rules(1))?, whole())?
+        for threads in [2u64, 3, 8] { assert one == calibrated(night, bfits.cal.build(night, rules(threads))?, whole())? }
+    }
+}
+
+test "a dense hot-pixel map is exact and takes no more memory than an empty one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let light = bfits.night.write(dir, "light.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, bfits.night.even(WIDTH, HEIGHT, 700.0))?
+        let used: Vec<u64> = []
+        for hot in [false, true] {
+            let levels = [if hot && p / 2 % 5 < 2 { 5000.0 } else { 500.0 } for p in 0..WIDTH * HEIGHT]
+            let dark = bfits.night.write(dir, "dark$hot.fits", bfits.night.taken("Dark Frame", 60.0), WIDTH, levels)?
+            let night = bfits.night.arrange([light.clone()], [dark], [], [])?
+            let before = std.perf.heap_bytes()
+            let masters = bfits.cal.build(night, rules(1))?
+            used.push(std.perf.heap_bytes() - before)
+            for p in 0..levels.len() { assert masters.flagged[0].has(p % WIDTH, p / WIDTH) == (levels[p] > 1000.0) }
+            for threads in [2u64, 7, 16] { assert bfits.cal.build(night, rules(threads))?.flagged[0].bits == masters.flagged[0].bits }
+        }
+        assert used[0] == used[1]
+    }
+}

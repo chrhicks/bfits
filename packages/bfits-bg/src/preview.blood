@@ -1,0 +1,74 @@
+namespace bfits_bg
+
+const OPAQUE: u8 = 255
+const BYTES_PER_COLOUR: u64 = 4
+
+@derive(Copy)
+struct Stretch {
+    black: f64
+    range: f64
+    balance: f64
+    is_level: bool
+}
+
+pub fn preview_png(reduced: [Vec<f32>], frame: Frame, config: Config) -> Vec<u8> fails { image.Error } {
+    let width = frame.width / config.preview_block_pixels
+    let height = frame.height / config.preview_block_pixels
+    let stretch = stretch_for(reduced, config)
+    let pixels: Vec<u8> = Vec.filled(width * height * BYTES_PER_COLOUR, OPAQUE)
+    for row in 0..height {
+        let from = if frame.row_order is .Some(.TopDown) { row } else { height - 1 - row }
+        for column in 0..width {
+            for colour in 0..3 {
+                let value = reduced[std.num.min(colour, reduced.len() - 1)][from * width + column]
+                pixels[(row * width + column) * BYTES_PER_COLOUR + colour] = stretch.shown(value, config)
+            }
+        }
+    }
+    image.png_encode(image.Image { w: width.to_u32(), h: height.to_u32(), pixels })?
+}
+
+priv fn stretch_for(reduced: [Vec<f32>], config: Config) -> Stretch {
+    let lowest = std.f64.INFINITY
+    let highest = std.f64.NEG_INFINITY
+    let middle_sum: f64 = 0.0
+    let scatter_sum: f64 = 0.0
+    let planes: f64 = 0.0
+    for plane in reduced {
+        let values: Vec<f64> = []
+        for value in plane {
+            if value.is_finite() { values.push(value.to_f64()) }
+        }
+        std.slice.sort_f64(mut values)
+        let .Some(middle) = median_of_sorted(values) else { continue }
+        lowest = std.f64.min(lowest, values[0])
+        highest = std.f64.max(highest, values[values.len() - 1])
+        let deviations: Vec<f64> = []
+        for value in values { deviations.push((value - middle).abs()) }
+        middle_sum += middle
+        scatter_sum += GAUSSIAN_SPREAD_OF_MEDIAN_DEVIATION * (median(move deviations) ?? 0.0)
+        planes += 1.0
+    }
+    if planes == 0.0 { return Stretch { black: 0.0, range: 0.0, balance: 0.5, is_level: true } }
+    let middle = middle_sum / planes
+    let black = std.f64.max(lowest, middle - config.preview_shadow_scatter * scatter_sum / planes)
+    let range = highest - black
+    if !(range > 0.0) { return Stretch { black, range: 0.0, balance: 0.5, is_level: true } }
+    let sky = std.f64.clamp((middle - black) / range, 0.0, 1.0)
+    let shown = config.preview_sky_shown
+    let divisor = sky * (1.0 - 2.0 * shown) + shown
+    let balance = if sky > 0.0 && sky < 1.0 && divisor > 0.0 { sky * (1.0 - shown) / divisor } else { 0.5 }
+    Stretch { black, range, balance, is_level: false }
+}
+
+priv fn Stretch.shown(stretch: Stretch, value: f32, config: Config) -> u8 {
+    if !value.is_finite() { return 0 }
+    let bright = if stretch.is_level {
+        config.preview_sky_shown
+    } else {
+        let x = std.f64.clamp((value.to_f64() - stretch.black) / stretch.range, 0.0, 1.0)
+        let b = stretch.balance
+        x * (1.0 - b) / (x * (1.0 - 2.0 * b) + b)
+    }
+    (bright * OPAQUE.to_f64()).round().to_u8()
+}

@@ -1,0 +1,174 @@
+namespace bfits.sweep
+
+@derive(Copy, Eq)
+pub struct Plan {
+    pub width: u64
+    pub height: u64
+    pub bin: u64
+    pub samples: bfits.fits.Samples
+    pub sensor: bfits.fits.Sensor
+    pub count_levels: bool
+    pub shrink: bool
+}
+
+pub fn Plan.of(header: bfits.fits.Header, bin: Option<u64>, count_levels: bool) -> Plan {
+    Plan {
+        width: header.width,
+        height: header.height,
+        bin: bin ?? 1,
+        samples: header.samples,
+        sensor: header.sensor,
+        count_levels,
+        shrink: bin.is_some(),
+    }
+}
+
+pub fn Plan.cell(plan: Plan) -> u64 { 2 * plan.bin }
+pub fn Plan.across(plan: Plan) -> u64 { plan.width / plan.cell() }
+pub fn Plan.down(plan: Plan) -> u64 { plan.height / plan.cell() }
+
+pub struct Plane {
+    pub values: Vec<u16>
+    pub hist: Vec<u32>
+}
+
+priv fn Plane.take_means(mut plane: Plane, total: [u32], samples: u32, at: u64) {
+    bfits.kernel.round_mean(total, samples, mut plane.values.slice_mut(at, at + total.len()))
+    bfits.kernel.count_plane(plane.values[at..at + total.len()], mut plane.hist)
+}
+
+pub struct Band {
+    pub first_row: u64
+    pub rows: u64
+    pub sites: Vec<u32>
+    pub planes: Vec<Plane>
+    priv line: Vec<u16>
+    priv sums: Vec<u32>
+    priv total: Vec<u32>
+}
+
+pub fn Band.new(plan: Plan, first_row: u64, rows: u64) -> Band {
+    let across = plan.across()
+    let cells = across * (rows / plan.cell())
+    let planes: Vec<Plane> = []
+    if plan.shrink {
+        for _ in 0..channels(plan.sensor) {
+            planes.push(Plane { values: Vec.filled<u16>(cells, 0), hist: Vec.filled<u32>(bfits.kernel.LEVELS, 0) })
+        }
+    }
+    Band {
+        first_row,
+        rows,
+        sites: Vec.filled<u32>(if plan.count_levels { 4 * bfits.kernel.LEVELS } else { 0 }, 0),
+        planes,
+        line: Vec.filled<u16>(plan.width, 0),
+        sums: Vec.filled<u32>(4 * across, 0),
+        total: Vec.filled<u32>(across, 0),
+    }
+}
+
+pub fn channels(sensor: bfits.fits.Sensor) -> u64 {
+    match sensor { .Mono => 1, .Bayer(_) => 3 }
+}
+
+priv fn channel_of(sensor: bfits.fits.Sensor, site: u64) -> u64 {
+    match sensor {
+        .Mono => 0,
+        .Bayer(sites) => match sites[site] { .Red => 0, .Green => 1, .Blue => 2 },
+    }
+}
+
+pub fn bands(plan: Plan, pieces: u64) -> Vec<Band> {
+    let cell = plan.cell()
+    let cell_rows = std.num.max(plan.down(), 1u64)
+    let per_band = bfits.sweep.share(cell_rows, pieces)
+    let all: Vec<Band> = []
+    let at: u64 = 0
+    while at < cell_rows {
+        let last = at + per_band >= cell_rows
+        let first_row = at * cell
+        all.push(Band.new(plan, first_row, if last { plan.height - first_row } else { per_band * cell }))
+        at += per_band
+    }
+    all
+}
+
+pub fn Band.clear(mut band: Band) {
+    std.slice.fill(mut band.sites, 0)
+    for plane in mut band.planes { std.slice.fill(mut plane.hist, 0) }
+}
+
+pub fn Band.fill(mut band: Band, pixels: [u8], plan: Plan) {
+    let stride = plan.width * 2
+    let cell = plan.cell()
+    let across = plan.across()
+    let cell_rows = if plan.shrink { band.rows / cell } else { 0 }
+    for row in 0..band.rows {
+        let at = (band.first_row + row) * stride
+        bfits.kernel.decode_row(pixels[at..at + stride], plan.samples, mut band.line)
+        let lower = row & 1
+        if plan.count_levels {
+            let base = lower * 2 * bfits.kernel.LEVELS
+            bfits.kernel.count_sites(band.line, mut band.sites.slice_mut(base, base + 2 * bfits.kernel.LEVELS))
+        }
+        if row / cell < cell_rows {
+            band.shrink_row(plan, lower)
+            if row % cell == cell - 1 { band.finish_cells(plan, row / cell * across) }
+        }
+    }
+}
+
+priv fn Band.shrink_row(mut band: Band, plan: Plan, lower: u64) {
+    let columns = 2 * plan.across()
+    bfits.kernel.add_columns(band.line, plan.bin, mut band.sums.slice_mut(lower * columns, (lower + 1) * columns))
+}
+
+priv fn Band.finish_cells(mut band: Band, plan: Plan, at: u64) {
+    let across = plan.across()
+    let per_site = plan.bin * plan.bin
+    for channel in 0..band.planes.len() {
+        std.slice.fill(mut band.total, 0)
+        let samples: u64 = 0
+        for site in 0..4 {
+            if channel_of(plan.sensor, site) == channel {
+                let from = site / 2 * 2 * across
+                bfits.kernel.add_site(band.sums[from..from + 2 * across], site & 1, mut band.total)
+                samples += per_site
+            }
+        }
+        band.planes[channel].take_means(band.total, samples.to_u32(), at)
+    }
+    std.slice.fill(mut band.sums, 0)
+}
+
+pub fn run(pixels: [u8], plan: Plan, threads: u64, mut bands: Vec<Band>) needs { std.tasks.Tasks } {
+    let per_piece = bfits.sweep.share(bands.len(), threads)
+    std.tasks.par_for_chunks_mut(mut bands, per_piece) { _, mut piece =>
+        for band in mut piece {
+            band.clear()
+            band.fill(pixels, plan)
+        }
+    }
+}
+
+pub fn site_levels(bands: [Band]) -> Vec<u32> {
+    let sites = Vec.filled<u32>(4 * bfits.kernel.LEVELS, 0)
+    for band in bands { bfits.kernel.add_into(band.sites, mut sites) }
+    sites
+}
+
+pub fn all_levels(sites: [u32]) -> Vec<u32> {
+    let all = Vec.filled<u32>(bfits.kernel.LEVELS, 0)
+    for site in 0..4 {
+        bfits.kernel.add_into(sites[site * bfits.kernel.LEVELS..(site + 1) * bfits.kernel.LEVELS], mut all)
+    }
+    all
+}
+
+pub fn plane_levels(bands: [Band], channel: u64) -> Vec<u32> {
+    let levels = Vec.filled<u32>(bfits.kernel.LEVELS, 0)
+    for band in bands { bfits.kernel.add_into(band.planes[channel].hist, mut levels) }
+    levels
+}
+
+pub fn share(items: u64, pieces: u64) -> u64 { (items - 1) / pieces + 1 }

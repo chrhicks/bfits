@@ -1,0 +1,123 @@
+namespace bfits.live_accum_tests
+
+const RGGB: str = "BAYERPAT= 'RGGB'"
+
+priv fn slope(x: f64, y: f64) -> f64 { 1000.0 + 3.0 * x + 5.0 * y }
+
+priv fn turned(width: u64, height: u64, degrees: f64, right: f64, down: f64) -> bfits.align.Homography {
+    let angle = degrees * std.f64.PI / 180.0
+    let scale = bfits.align.Homography.identity(width, height).scale
+    bfits.align.Homography.new(width, height, [angle.cos(), -angle.sin(), right / scale, angle.sin(), angle.cos(), down / scale, 0.0, 0.0])
+}
+
+priv fn sloping(width: u64, height: u64, cards: Vec<str>) -> Vec<u8> {
+    bfits.scene.file(bfits.scene.standard(width, height, cards), [slope((i % width).to_f64(), (i / width).to_f64()).to_u16() for i in 0..width * height], true)
+}
+
+priv fn frame(file: [u8], map: bfits.align.Homography, kernel: bfits.warp.Kernel) -> bfits.live_accum.Frame fails { bfits.fits.Refusal } {
+    let seen = bfits.sets.look_at("light.fits", file)
+    let .Some(shot) = seen.shot else { fail bfits.fits.Refusal.NotFits }
+    bfits.live_accum.Frame { header: shot.header, dark: .None, map: map.clone(), kernel, gain: 1.0, sky: [0.0; 3], weight: 2.0 }
+}
+
+priv fn read_back(width: u64, height: u64, bin: u64, cards: Vec<str>, map: bfits.align.Homography, kernel: bfits.warp.Kernel) -> f64 needs { std.tasks.Tasks } fails { bfits.fits.Refusal } {
+    let file = sloping(width, height, cards)
+    let one = frame(file, map, kernel)?
+    let colours = bfits.cal.colours(one.header.sensor)
+    let canvas = bfits.live_accum.Canvas.new(width / bin, height / bin, colours)
+    canvas.add(file, bfits.live_session.uncalibrated(), one, bin, 3)
+    let centre = (bin - 1).to_f64() / 2.0
+    let edge = 8.0 * bin.to_f64()
+    let covered: f64 = 0.0
+    for y in 0..canvas.height {
+        let weights = canvas.weights(y)
+        for x in 0..canvas.width {
+            let at = map.apply((x * bin).to_f64() + centre, (y * bin).to_f64() + centre)
+            let deep = at.x > edge && at.x < width.to_f64() - edge && at.y > edge && at.y < height.to_f64() - edge
+            let beyond = at.x < 0.0 || at.y < 0.0 || at.x > width.to_f64() || at.y > height.to_f64()
+            if deep { assert weights[x] == 2.0 }
+            if beyond { assert weights[x] == 0.0 }
+            for colour in 0..colours {
+                let sum = canvas.sums(colour, y)[x]
+                if weights[x] > 0.0 { assert (sum.to_f64() / 2.0 - slope(at.x, at.y)).abs() < 0.02 } else { assert sum == 0.0 }
+            }
+            if weights[x] > 0.0 { covered += 1.0 }
+        }
+    }
+    covered / (canvas.width * canvas.height).to_f64()
+}
+
+test "the sensor widths and awkward tile ends read back a slope at the right place" {
+    provide { std.tasks.PoolTasks } {
+        for kernel in [bfits.warp.Kernel.Cubic, bfits.warp.Kernel.Linear] {
+            for width in [6248u64, 3124, 1562, 263, 257, 130] {
+                assert read_back(width, 72, 1, [], turned(width, 72, 0.0, 2.25, -1.5), kernel)? > 0.8
+                assert read_back(width, 72, 1, [], turned(width, 72, 180.0, -3.4, 2.7), kernel)? > 0.8
+            }
+        }
+    }
+}
+
+test "a binned stack reads the exact raw place, for each colour" {
+    provide { std.tasks.PoolTasks } {
+        for bin in [2u64, 4] {
+            let sensors: Vec<Vec<str>> = [[RGGB], []]
+            for cards in sensors {
+                for turn in [0.0f64, 0.3, 180.0] {
+                    assert read_back(1048, 264, bin, cards, turned(1048, 264, turn, 5.3, -2.6), .Cubic)? > 0.8
+                    assert read_back(1048, 264, bin, cards, turned(1048, 264, turn, 5.3, -2.6), .Linear)? > 0.8
+                }
+            }
+        }
+        assert read_back(6248, 288, 4, [RGGB], turned(6248, 288, 180.0, 1.0, 1.0), .Cubic)? > 0.8
+        assert read_back(6248, 288, 2, [RGGB], turned(6248, 288, 0.0, 1.0, 1.0), .Cubic)? > 0.8
+    }
+}
+
+test "a binned place is the raw place of the cell's centre, less the colour's own offset" {
+    let map = turned(6248, 4176, 179.8, 12.5, -7.25)
+    for bin in [2.0f64, 4.0] {
+        let centre = (bin - 1.0) / 2.0
+        for offset in [-0.5f64, 0.0, 0.5] {
+            let binned = bfits.live_accum.binned_map(map, bin.to_u64(), offset, -offset)
+            for i in [0.0f64, 17.0, 700.0] {
+                let raw = map.apply(bin * i + centre, bin * (i / 2.0) + centre)
+                let got = binned.apply(i, i / 2.0)
+                assert (got.x - (raw.x - centre - offset) / bin).abs() < 0.000001
+                assert (got.y - (raw.y - centre + offset) / bin).abs() < 0.000001
+            }
+        }
+    }
+}
+
+test "a sample that is not a number leaves its pixel uncovered" {
+    for count in [3u64, 8, 21] {
+        for bad in [std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY] {
+            for at in 0..count {
+                let strip = bfits.live_accum.Strip { sums: [Vec.filled<f32>(count, 1.0) for _ in 0u64..3], weight: Vec.filled<f32>(count, 1.0) }
+                let samples = [Vec.filled<f32>(count, 10.0) for _ in 0u64..3]
+                samples[at % 3][at] = bad
+                strip.fold(samples, 0.5, 0, 0, count)
+                for i in 0..count {
+                    assert strip.weight[i] == (if i == at { 1.0 } else { 1.5 })
+                    for colour in 0u64..3 { assert strip.sums[colour][i] == (if i == at { 1.0 } else { 6.0 }) }
+                }
+            }
+        }
+    }
+}
+
+test "clearing keeps the buffers and empties them" {
+    provide { std.tasks.PoolTasks } {
+        let file = sloping(200, 130, [])
+        let canvas = bfits.live_accum.Canvas.new(200, 130, 1)
+        let one = frame(file, turned(200, 130, 0.0, 0.0, 0.0), .Cubic)?
+        canvas.add(file, bfits.live_session.uncalibrated(), one, 1, 2)
+        assert canvas.weights(65)[100] == 2.0
+        canvas.clear(2)
+        assert canvas.bytes() == 200 * 130 * 2 * 4
+        for y in 0u64..130 {
+            for x in 0u64..200 { assert canvas.weights(y)[x] == 0.0 && canvas.sums(0, y)[x] == 0.0 }
+        }
+    }
+}

@@ -1,0 +1,194 @@
+namespace bfits.paths
+
+fn both() -> Wanted { Wanted { stats: true, previews: true } }
+
+fn write(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write_atomic(path, "x")?
+}
+
+fn planned(inputs: Vec<str>, out: str) -> str needs { std.sys.Fs } {
+    try {
+        let names = ""
+        for item in plan_batch(inputs, out, both())? { names = "$names ${item.name}" }
+        names
+    } catch { Refusal { reason } => reason }
+}
+
+fn protected(input: str, outputs: Vec<str>) -> bool needs { std.sys.Fs } {
+    try {
+        protect_input(input, outputs)?
+        false
+    } catch { Refusal { .. } => true }
+}
+
+test "a directory keeps its relative paths, in order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        for name in ["in/b/2.fits", "in/a.fits", "in/b/1.fits", "in/a.fits.png", "in/notes.txt"] { write(std.path.join(root, name))? }
+        let items = plan_batch(["$root/in"], "$root/out", both())?
+        assert items.len() == 3
+        assert items[0].name == "a.fits"
+        assert items[1].name == "b/1.fits"
+        assert items[2].name == "b/2.fits"
+        assert items[1].stats == .Some("$root/out/b/1.fits.stats.json")
+        assert items[1].preview == .Some("$root/out/b/1.fits.png")
+        let stats_only = plan_batch(["$root/in/"], "$root/out/", Wanted { stats: true, previews: false })?
+        assert stats_only[0].preview == .None
+    }
+}
+
+test "no result may land among the inputs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        write("$root/in/night/a.fits")?
+        assert planned(["$root/in"], "$root/in").contains("inside an input directory")
+        assert planned(["$root/in"], "$root/in/new/deep").contains("inside an input directory")
+        assert planned(["$root/in"], "$root/other/../in/new").contains("inside an input directory")
+        assert planned(["$root/in/night/a.fits"], "$root/in/night").contains("would touch the input")
+        assert planned(["$root/in"], "$root/inside") == " night/a.fits"
+        assert planned(["$root/in/night/a.fits"], "$root/in") == " a.fits"
+    }
+}
+
+test "links do not hide the inputs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        write("$root/in/a.fits")?
+        std.sys.Fs.symlink("$root/in", "$root/link")?
+        assert planned(["$root/in"], "$root/link").contains("inside an input directory")
+        assert planned(["$root/link"], "$root/in/new").contains("inside an input directory")
+        assert planned(["$root/link/a.fits"], "$root/in").contains("would touch the input")
+    }
+}
+
+test "two frames with one name collide" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        write("$root/one/a.fits")?
+        write("$root/two/a.fits")?
+        assert planned(["$root/one", "$root/two"], "$root/out").contains("two results")
+        assert planned(["$root/one/a.fits", "$root/one/a.fits"], "$root/out").contains("two results")
+    }
+}
+
+test "nothing to do and nothing to read" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        write("$root/in/notes.txt")?
+        assert planned(["$root/in"], "$root/out").contains("no .fits files")
+        assert planned(["$root/missing.fits"], "$root/out").contains("cannot read")
+    }
+}
+
+test "a single frame is never its own output" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        write("$root/a.fits")?
+        std.sys.Fs.symlink("$root/a.fits", "$root/link.fits")?
+        assert protected("$root/a.fits", ["$root/a.fits"])
+        assert protected("$root/a.fits", ["$root/./a.fits"])
+        assert protected("$root/a.fits", ["$root/link.fits"])
+        assert protected("$root/link.fits", ["$root/a.fits"])
+        assert protected("$root/a.fits", ["$root/same", "$root/same"])
+        assert !protected("$root/a.fits", ["$root/a.png", "$root/a.json"])
+    }
+}
+
+test "a single frame keeps the sidecars beside it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        write("$root/in/a.fits")?
+        write("$root/links/notes.txt")?
+        std.sys.Fs.symlink("$root/in/a.fits", "$root/links/b.fits")?
+        for sidecar in ["in/a.fits.stats.json", "in/a.fits.png", "links/b.fits.stats.json", "links/b.fits.png"] {
+            assert protected("$root/links/b.fits", ["$root/$sidecar"])
+        }
+        assert protected("$root/in/a.fits", ["$root/missing/../in/a.fits.png"])
+        assert !protected("$root/in/a.fits", ["$root/out/a.fits.png", "$root/out/a.fits.stats.json"])
+    }
+}
+
+test "an output link is checked where it stands and where it leads" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        write("$root/in/a.fits")?
+        write("$root/out/kept.txt")?
+        std.sys.Fs.symlink("$root/out/kept.txt", "$root/in/a.fits.png")?
+        std.sys.Fs.symlink("$root/in/a.fits.stats.json", "$root/out/dangling.json")?
+        assert protected("$root/in/a.fits", ["$root/in/a.fits.png"])
+        assert protected("$root/in/a.fits", ["$root/out/dangling.json"])
+        assert !protected("$root/in/a.fits", ["$root/out/kept.txt"])
+    }
+}
+
+test "a missing folder and .. do not hide a link" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        write("$root/in/a.fits")?
+        std.sys.Fs.symlink("in", "$root/alias")?
+        std.sys.Fs.symlink("alias", "$root/second")?
+        std.sys.Fs.symlink("$root/loop", "$root/loop")?
+        for out in ["missing/../alias", "missing/deep/../../alias/new", "missing/../second", "alias/missing/../new", "missing/../missing/../alias"] {
+            assert planned(["$root/in"], "$root/$out").contains("inside an input directory")
+        }
+        assert planned(["$root/in/a.fits"], "$root/missing/../alias").contains("would touch the input")
+        assert planned(["$root/in"], "$root/missing/../loop").contains("cannot resolve")
+        assert planned(["$root/in"], "$root/missing/../alias/../out") == " a.fits"
+    }
+}
+
+test "directory files sort by their whole relative path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        for name in ["two/z.fits", "one/a/file.fits", "one/a.fits", "one/a-b/file.fits", "one/B.fits"] { write("$root/$name")? }
+        assert planned(["$root/two", "$root/one"], "$root/out") == " z.fits B.fits a-b/file.fits a.fits a/file.fits"
+    }
+}
+
+test "commands refuse to overwrite and leave every file alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let frame = "$root/in/i.fits"
+        std.sys.Fs.make_dir_all("$root/in")?
+        std.sys.Fs.write_atomic(frame, bfits.scene.Scene.sky(64, 64, [800.0, 900.0, 900.0, 700.0], 10.0, 1).camera_file())?
+        std.sys.Fs.write_atomic("$frame.stats.json", "stats sentinel")?
+        std.sys.Fs.write_atomic("$frame.png", "preview sentinel")?
+        std.sys.Fs.symlink("$root/in", "$root/alias")?
+        let before = std.sys.Fs.read(frame)?
+        assert bfits.run(["analyze", frame.clone(), "--json", "$frame.stats.json"]) == 2
+        assert bfits.run(["analyze", frame.clone(), "--preview", "$frame.png"]) == 2
+        assert bfits.run(["preview", frame.clone(), "--out", "$frame.png"]) == 2
+        assert bfits.run(["batch", frame.clone(), "--out", "$root/missing/../alias"]) == 2
+        assert !std.sys.Fs.exists("$root/missing")?
+        assert std.sys.Fs.read(frame)? == before
+        assert std.sys.Fs.read_text("$frame.stats.json")? == "stats sentinel"
+        assert std.sys.Fs.read_text("$frame.png")? == "preview sentinel"
+        assert std.sys.Fs.list("$root/in")?.len() == 3
+        assert bfits.run(["batch", frame.clone(), "--out", "$root/missing/../out"]) == 0
+        assert std.sys.Fs.exists("$root/out/i.fits.png")?
+        assert std.sys.Fs.exists("$root/out/i.fits.stats.json")?
+    }
+}

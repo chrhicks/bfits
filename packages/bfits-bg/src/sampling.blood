@@ -1,0 +1,126 @@
+namespace bfits_bg
+
+@derive(Copy, Eq)
+pub enum BoxState {
+    Usable
+    Uncovered
+    ZeroFloor
+    Stars
+    Noisy
+}
+
+pub struct SkyBox {
+    place: BoxPlace
+    is_covered: bool
+    level: f64
+    noise: f64
+    kept_pixels: u64
+    state: BoxState
+}
+
+pub fn sample_boxes(file: [u8], frame: Frame, coverage: Coverage, grid: BoxGrid, config: Config, workers: u64) -> Vec<Vec<SkyBox>> needs { std.tasks.Tasks } {
+    let count = grid.places.len()
+    let flat = std.tasks.for_n_bounded(count * frame.planes, workers) { i => sample_box(file, frame, coverage, grid, config, i / count, i % count) }
+    let planes: Vec<Vec<SkyBox>> = []
+    for plane in 0..frame.planes { planes.push(flat.slice(plane * count, (plane + 1) * count)) }
+    planes
+}
+
+priv fn sample_box(file: [u8], frame: Frame, coverage: Coverage, grid: BoxGrid, config: Config, plane: u64, index: u64) -> SkyBox {
+    let place = grid.places[index]
+    let side = grid.side
+    let area = (side * side).to_f64()
+    let covered: u64 = 0
+    let zeros: u64 = 0
+    let values: Vec<f32> = Vec.with_capacity(side * side)
+    for y in place.y..place.y + side {
+        let words = coverage.row(y)
+        let row_at = frame.row_at(plane, y)
+        for x in place.x..place.x + side {
+            if bit_is_set(words, x) { continue }
+            covered += 1
+            let value = sample_at(file, row_at + x * SAMPLE_BYTES)
+            if !value.is_finite() { continue }
+            if value == 0.0 { zeros += 1 }
+            values.push(value)
+        }
+    }
+    let is_covered = covered.to_f64() >= config.covered_share_min * area
+    let finite = values.len()
+    let .Some(estimate) = estimate_sky(move values, config) else { return SkyBox { place, is_covered, level: 0.0, noise: 0.0, kept_pixels: 0, state: .Uncovered } }
+    let clipped_share = (finite - estimate.kept).to_f64() / finite.to_f64()
+    let state = if finite.to_f64() < config.covered_share_min * area {
+        BoxState.Uncovered
+    } else if zeros.to_f64() >= config.zero_share_limit * finite.to_f64() {
+        BoxState.ZeroFloor
+    } else if clipped_share > config.clipped_share_max {
+        BoxState.Stars
+    } else {
+        BoxState.Usable
+    }
+    SkyBox { place, is_covered, level: estimate.level, noise: estimate.noise, kept_pixels: estimate.kept, state }
+}
+
+@derive(Copy)
+pub struct SkyEstimate {
+    level: f64
+    noise: f64
+    kept: u64
+}
+
+pub fn estimate_sky(move values: Vec<f32>, config: Config) -> Option<SkyEstimate> {
+    if values.is_empty() { return .None }
+    std.slice.sort_f32(mut values)
+    let deviations: Vec<f64> = Vec.with_capacity(values.len())
+    let kept = values.len()
+    let estimate = estimate_kept(values.view_of(), mut deviations)
+    for _round in 0..config.star_rounds {
+        if estimate.noise == 0.0 { break }
+        let limit = estimate.level + config.star_cut_box_noise * estimate.noise
+        let below = values.view_of()[0..kept].partition_point { x => x.to_f64() <= limit }
+        if below == kept { break }
+        kept = below
+        estimate = estimate_kept(values.view_of()[0..kept], mut deviations)
+    }
+    .Some(estimate)
+}
+
+priv fn estimate_kept(sorted: [f32], mut deviations: Vec<f64>) -> SkyEstimate {
+    let count = sorted.len()
+    let upper = sorted[count / 2].to_f64()
+    let level = if count % 2 == 1 { upper } else { (sorted[count / 2 - 1].to_f64() + upper) * 0.5 }
+    let lower_count = sorted.partition_point { x => x.to_f64() <= level }
+    deviations.clear()
+    let sum: f64 = 0.0
+    for i in 0..lower_count {
+        let deviation = level - sorted[lower_count - 1 - i].to_f64()
+        deviations.push(deviation)
+        sum += deviation
+    }
+    let typical = median_of_sorted(deviations) ?? 0.0
+    let noise = if typical > 0.0 {
+        GAUSSIAN_SPREAD_OF_MEDIAN_DEVIATION * typical
+    } else {
+        GAUSSIAN_SPREAD_OF_MEAN_DEVIATION * sum / std.num.max(lower_count, 1).to_f64()
+    }
+    SkyEstimate { level, noise, kept: count }
+}
+
+pub fn quiet_noise(boxes: [SkyBox], config: Config) -> Option<f64> {
+    let noises: Vec<f64> = []
+    let levels: Vec<f64> = []
+    for sky in boxes {
+        if !(sky.state is .Usable) { continue }
+        noises.push(sky.noise)
+        levels.push(sky.level.abs())
+    }
+    let .Some(quiet) = quantile(move noises, config.quiet_noise_quantile) else { return .None }
+    let .Some(level) = median(move levels) else { return .None }
+    .Some(std.f64.max(std.f64.max(quiet, level * config.quiet_noise_floor_of_level), std.f32.MIN_POSITIVE.to_f64()))
+}
+
+pub fn reject_noisy(mut boxes: Vec<SkyBox>, quiet: f64, config: Config) {
+    for sky in mut boxes {
+        if sky.state is .Usable && sky.noise > config.noise_max_quiet * quiet { sky.state = .Noisy }
+    }
+}

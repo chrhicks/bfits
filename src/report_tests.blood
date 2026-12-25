@@ -1,0 +1,44 @@
+namespace bfits.report
+
+test "numbers" {
+    assert number(40.03, 1) == "40"
+    assert number(10.35, 1) == "10.4"
+    assert number(0.0, 1) == "0"
+    assert number(2.605, 1) == "2.6"
+    assert number(1.93889, 3) == "1.939"
+    assert number(12.999, 2) == "13"
+    assert number(1234567.6, 0) == "1234568"
+}
+
+fn star(snr: f64, x: f64, hfd: f64, elongation: Option<f64>) -> bfits.stars.Star { bfits.stars.Star { snr, x, y: 3.0, flux: 1000.4, hfd, elongation } }
+
+fn stats(more: Vec<bfits.stars.Star>, most: u64) -> Stats {
+    let stars = bfits.stars.Star.SoA.new()
+    for one in more { stars.push(one) }
+    Stats { catalogue: .Some(bfits.stars.catalogue(move stars, most)), arcsec_per_pixel: .Some(1.93889), sky: 867, noise: 40.03 }
+}
+
+test "a measured frame" {
+    let two = stats([star(30.0, 1.0, 2.0, .Some(1.1)), star(50.0, 2.0, 3.0, .Some(1.3))], 300)
+    assert json(two, false)? == "{\"stars\":2,\"hfdPixels\":2.5,\"arcsecPerPixel\":1.939,\"elongation\":1.2,\"shapedStars\":2,\"sky\":867,\"noise\":40}"
+}
+
+test "stars are listed by falling SNR and ties keep their order" {
+    let three = stats([star(30.0, 1.0, 2.0, .None), star(50.0, 2.0, 3.0, .Some(1.3)), star(30.0, 4.0, 3.0, .None)], 300)
+    let line = json(three, true)?
+    let list = "\"starList\":[{\"x\":2,\"y\":3,\"flux\":1000,\"snr\":50,\"hfd\":3,\"elongation\":1.3},{\"x\":1,\"y\":3,\"flux\":1000,\"snr\":30,\"hfd\":2,\"elongation\":null},{\"x\":4,"
+    assert line.contains(list)
+}
+
+test "only the brightest shapes are used" {
+    let few = stats([star(30.0, 1.0, 2.0, .Some(9.0)), star(50.0, 2.0, 3.0, .Some(1.3)), star(60.0, 2.0, 3.0, .None)], 1)
+    let line = json(few, false)?
+    assert line.contains("\"elongation\":1.3,\"shapedStars\":1")
+    assert json(stats([star(30.0, 1.0, 2.0, .Some(9.0))], 0), false)?.contains("\"elongation\":null,\"shapedStars\":0")
+}
+
+test "a light without stars and a frame without star detection" {
+    assert json(stats([], 300), true)? == "{\"stars\":0,\"hfdPixels\":null,\"arcsecPerPixel\":1.939,\"elongation\":null,\"shapedStars\":0,\"sky\":867,\"noise\":40,\"starList\":[]}"
+    let dark = Stats { catalogue: .None, arcsec_per_pixel: .None, sky: 500, noise: 4.4 }
+    assert json(dark, true)? == "{\"stars\":null,\"hfdPixels\":null,\"arcsecPerPixel\":null,\"elongation\":null,\"shapedStars\":0,\"sky\":500,\"noise\":4.4,\"starList\":null}"
+}

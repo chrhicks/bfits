@@ -1,0 +1,165 @@
+namespace bfits.live_output
+
+pub const PROGRAM: str = "bfits 0.3.0"
+pub const PICTURE_BIN: u64 = 2
+
+pub struct Problem {
+    pub code: str
+    pub message: str
+}
+
+pub fn problem(code: str, message: str) -> Problem { Problem { code: code.clone(), message: message.clone() } }
+
+@derive(Copy)
+pub struct Costs {
+    pub stretch: u64
+    pub paint: u64
+    pub encode: u64
+    pub write: u64
+}
+
+pub fn Costs.total(costs: Costs) -> u64 { costs.stretch + costs.paint + costs.encode + costs.write }
+
+@derive(Copy)
+pub struct Drawn {
+    pub width: u64
+    pub height: u64
+    pub costs: Costs
+}
+
+@derive(Copy)
+pub struct Saved {
+    pub width: u64
+    pub height: u64
+    pub scale: f64
+    pub pedestal: f64
+    pub nanoseconds: u64
+}
+
+pub fn picture(mut session: bfits.live_session.Session, out: str, bin: u64) -> Drawn needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    if bin < 1 || bin > 8 { fail problem("bad-field", "bin must be 1 to 8") }
+    let .Some(cell) = bfits.live_render.cell_of(bin, session.settings.bin) else {
+        fail problem("bad-field", "bin $bin does not fit an accumulator binned by ${session.settings.bin}")
+    }
+    allowed(session, out, .Png)?
+    draw(mut session, out, cell, .None)?
+}
+
+pub fn crop(mut session: bfits.live_session.Session, out: str, area: bfits.live_render.Box) -> Drawn needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    allowed(session, out, .Png)?
+    if area.objection(session.canvas.width, session.canvas.height) is .Some(reason) { fail problem("out-of-bounds", reason) }
+    draw(mut session, out, 1, .Some(area))?
+}
+
+priv fn allowed(session: bfits.live_session.Session, out: str, written: bfits.paths.Written) needs { std.sys.Fs } fails { Problem } {
+    if session.is_empty() { fail problem("empty", "no light has been accepted yet") }
+    try { session.known.check(out, written)? } catch { bfits.paths.Refusal { reason } => fail problem("refused-path", reason) }
+}
+
+priv fn draw(mut session: bfits.live_session.Session, out: str, cell: u64, area: Option<bfits.live_render.Box>) -> Drawn needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    let start = std.perf.now_ns()
+    let shown = bfits.live_render.Shown { canvas: session.canvas, ground: session.ground(), tone: session.settings.tone, bin: session.settings.bin, bottom_up: session.is_bottom_up(), threads: session.settings.threads }
+    session.view.prepare(shown)
+    let ready = std.perf.now_ns()
+    let drawn = if area is .Some(box) { session.view.crop(shown, box) } else { session.view.picture(shown, cell) }
+    let painted = std.perf.now_ns()
+    let png = try { image.png_encode(drawn)? } catch { _ => fail problem("write-failed", "cannot encode $out") }
+    let encoded = std.perf.now_ns()
+    try { std.sys.Fs.write_atomic(out, png)? } catch { std.sys.IoError { kind, .. } => fail problem("write-failed", "cannot write $out: $kind") }
+    Drawn {
+        width: drawn.w.to_u64(),
+        height: drawn.h.to_u64(),
+        costs: Costs { stretch: ready - start, paint: painted - ready, encode: encoded - painted, write: std.perf.now_ns() - encoded },
+    }
+}
+
+pub fn save(session: bfits.live_session.Session, out: str) -> Saved needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    allowed(session, out, .Fits)?
+    let start = std.perf.now_ns()
+    let facts = session.facts()
+    let shown = bfits.live_render.Shown { canvas: session.canvas, ground: session.ground(), tone: session.settings.tone, bin: session.settings.bin, bottom_up: session.is_bottom_up(), threads: session.settings.threads }
+    try { bfits.live_render.save(out, PROGRAM, facts, shown)? } catch { std.sys.IoError { kind, .. } => fail problem("write-failed", "cannot write $out: $kind") }
+    Saved { width: facts.width, height: facts.height, scale: facts.scale, pedestal: facts.pedestal, nanoseconds: std.perf.now_ns() - start }
+}
+
+pub fn text_or_null(mut w: std.json.Writer, name: str, value: Option<str>) { if value is .Some(known) { w.field_str(name, known) } else { w.field_null(name) } }
+
+pub fn count_or_null(mut w: std.json.Writer, name: str, value: Option<u64>) { if value is .Some(known) { w.field_u64(name, known) } else { w.field_null(name) } }
+
+pub fn number_or_null(mut w: std.json.Writer, name: str, value: Option<f64>) { if value is .Some(known) { w.field_f64(name, known) } else { w.field_null(name) } }
+
+pub fn describe(mut w: std.json.Writer, added: bfits.live_session.Added) {
+    w.field_str("name", added.name)
+    w.field_str("status", added.status.text())
+    text_or_null(mut w, "reason", added.reason)
+    w.field_u64("frames", added.frames)
+    w.field_u64("leftOut", added.left_out)
+    let measured = added.measured.clone()
+    count_or_null(mut w, "stars", if measured is .Some(one) { Option<u64>.Some(one.stars) } else { .None })
+    number_or_null(mut w, "hfdPixels", if measured is .Some(one) { bfits.stack_report.rounded_if(one.hfd, 3) } else { .None })
+    number_or_null(mut w, "elongation", if measured is .Some(one) { bfits.stack_report.rounded_if(one.elongation, 3) } else { .None })
+    count_or_null(mut w, "votes", if measured is .Some(one) { Option<u64>.Some(one.votes) } else { .None })
+    count_or_null(mut w, "pairs", if measured is .Some(one) { Option<u64>.Some(one.pairs) } else { .None })
+    let found: Option<bfits.transforms.Found> = if measured is .Some(one) { one.found.clone() } else { .None }
+    if found is .Some(place) {
+        let shift = place.map.shift()
+        w.field_f64("rmsPixels", bfits.stack_report.rounded(place.rms, 4))
+        w.field_f64("rotationDegrees", bfits.stack_report.rounded(place.map.degrees(), 4))
+        few(mut w, "shiftPixels", [shift.x, shift.y], 3)
+    } else {
+        for name in ["rmsPixels", "rotationDegrees", "shiftPixels"] { w.field_null(name) }
+    }
+    if added.blend is .Some(blend) {
+        w.field_f64("gain", bfits.stack_report.rounded(blend.gain, 6))
+        w.field_bool("gainMeasured", blend.gain_measured)
+        w.field_f64("weight", bfits.stack_report.rounded(blend.weight, 6))
+        few(mut w, "sky", blend.levels.sky, 3)
+        few(mut w, "noise", blend.levels.noise, 3)
+    } else {
+        for name in ["gain", "gainMeasured", "weight", "sky", "noise"] { w.field_null(name) }
+    }
+    count_or_null(mut w, "darkGroup", added.dark_group)
+    count_or_null(mut w, "hotPixels", added.hot_pixels)
+}
+
+priv fn few(mut w: std.json.Writer, name: str, values: [f64], decimals: u64) {
+    w.key(name)
+    w.begin_array()
+    for value in values { w.f64(bfits.stack_report.rounded(value, decimals)) }
+    w.end_array()
+}
+
+pub fn milliseconds(mut w: std.json.Writer, name: str, nanoseconds: u64) { w.field_f64(name, bfits.stack_report.rounded(nanoseconds.to_f64() / 1.0e6, 3)) }
+
+pub fn add_costs(mut w: std.json.Writer, costs: bfits.live_session.Costs) {
+    w.key("ms")
+    w.begin_object()
+    milliseconds(mut w, "read", costs.read)
+    milliseconds(mut w, "calibrate", costs.calibrate)
+    milliseconds(mut w, "sky", costs.sky)
+    milliseconds(mut w, "stars", costs.stars)
+    milliseconds(mut w, "align", costs.align)
+    milliseconds(mut w, "accumulate", costs.accumulate)
+    milliseconds(mut w, "total", costs.total)
+    w.end_object()
+}
+
+pub fn draw_costs(mut w: std.json.Writer, costs: Costs) {
+    w.key("ms")
+    w.begin_object()
+    milliseconds(mut w, "stretch", costs.stretch)
+    milliseconds(mut w, "paint", costs.paint)
+    milliseconds(mut w, "encode", costs.encode)
+    milliseconds(mut w, "write", costs.write)
+    milliseconds(mut w, "total", costs.total())
+    w.end_object()
+}
+
+pub fn settings(mut w: std.json.Writer, settings: bfits.live_session.Settings) {
+    w.field_u64("accumulateBin", settings.bin)
+    w.field_str("warp", if settings.kernel == .Cubic { "cubic" } else { "bilinear" })
+    w.field_bool("darks", settings.calibration.wants.darks)
+    w.field_bool("flats", settings.calibration.wants.flats)
+    w.field_bool("ignoreFilter", settings.calibration.ignore_filter)
+    w.field_f64("maxRms", settings.max_rms)
+}

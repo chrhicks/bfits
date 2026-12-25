@@ -1,0 +1,122 @@
+namespace bfits.output_tests
+
+const WIDTH: u64 = 128
+const HEIGHT: u64 = 96
+
+priv fn cards(more: Vec<str>) -> bfits.night.Taken {
+    let taken = bfits.night.taken("Light Frame", 60.0)
+    taken.more = more.clone()
+    taken
+}
+
+priv fn one(dir: std.r#test.TempDir, name: str, more: Vec<str>, levels: Vec<f64>, options: Vec<str>) -> bfits.night_sky.Picture needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let light = bfits.night.write(dir, "in/$name.fits", cards(more), WIDTH, levels)?
+    let out = "${dir.path()}/$name.fit"
+    let words: Vec<str> = ["stack", light.clone(), "--ref", light.clone(), "--out", out.clone()]
+    for option in options { words.push(option.clone()) }
+    assert bfits.run(words) == 0
+    bfits.night_sky.read(out)?
+}
+
+test "the header holds the listed cards and nothing from the site or the clock" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let planted: Vec<str> = ["BAYERPAT= 'RGGB'", "INSTRUME= 'Camera''s'", "OBJECT  = 'M 1'", "FILTER  = 'None'", "XBINNING= 1", "YBINNING= 1", "SITELAT = 33.4484", "SITELONG= -112.074", "OBSERVER= 'Planted Person'", "DATE-OBS= '2031-01-02T03:04:05'", "RA      = 83.633", "HISTORY planted"]
+        let picture = one(dir, "a", planted, bfits.night.even(WIDTH, HEIGHT, 900.0), ["--json", "${dir.path()}/a.json", "--save-transforms", "${dir.path()}/t.json"])?
+        let names: Vec<str> = []
+        for card in picture.cards {
+            let name: view str = card[0..8]
+            if !name.trim().is_empty() { names.push(name.trim()) }
+        }
+        assert names == ["SIMPLE", "BITPIX", "NAXIS", "NAXIS1", "NAXIS2", "NAXIS3", "EXTEND", "BZERO", "BSCALE", "ROWORDER", "PROGRAM", "STACKCNT", "EXPTIME", "LIVETIME", "XBINNING", "YBINNING", "INSTRUME", "OBJECT", "FILTER", "ADUSCALE", "PEDESTAL", "END"]
+        assert picture.value("INSTRUME") == "'Camera''s'"
+        assert picture.value("NAXIS1") == "128"
+        assert picture.value("BITPIX") == "-32"
+        for name in ["a.json", "t.json"] {
+            let text = std.sys.Fs.read_text("${dir.path()}/$name")?
+            for secret in ["33.4", "112.0", "Planted", "2031", "83.6", dir.path()] { assert !text.contains(secret) }
+        }
+    }
+}
+
+test "every Bayer pattern puts each colour in its own plane" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let tones: [f64; 3] = [1000.0, 2000.0, 3000.0]
+        let sites: [[u64; 4]; 4] = [[0, 1, 1, 2], [2, 1, 1, 0], [1, 0, 2, 1], [1, 2, 0, 1]]
+        let names = ["RGGB", "BGGR", "GRBG", "GBRG"]
+        for pattern in 0u64..4 {
+            let levels: Vec<f64> = [tones[sites[pattern][i / WIDTH % 2 * 2 + i % 2]] for i in 0..WIDTH * HEIGHT]
+            let picture = one(dir, names[pattern], ["BAYERPAT= '${names[pattern]}'"], levels, [])?
+            for colour in 0u64..3 { assert (picture.planes[colour][50 * WIDTH + 61] - tones[colour]).abs() < 0.01 }
+        }
+    }
+}
+
+test "mono frames fill all three planes, and bottom-up frames come out top-down" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let slope: Vec<f64> = [1000.0 + 5.0 * (i / WIDTH).to_f64() for i in 0..WIDTH * HEIGHT]
+        let down = one(dir, "down", ["ROWORDER= 'TOP-DOWN'"], slope, ["--preview", "${dir.path()}/down.png"])?
+        let up = one(dir, "up", ["ROWORDER= 'BOTTOM-UP'"], slope, ["--preview", "${dir.path()}/up.png"])?
+        for colour in 0u64..3 {
+            assert (down.planes[colour][10 * WIDTH + 60] - 1050.0).abs() < 0.01
+            assert (up.planes[colour][10 * WIDTH + 60] - 1425.0).abs() < 0.01
+            assert down.planes[colour][60] == 0.0
+        }
+        assert up.value("ROWORDER") == "'TOP-DOWN'"
+        assert std.sys.Fs.read("${dir.path()}/down.png")? != std.sys.Fs.read("${dir.path()}/up.png")?
+    }
+}
+
+test "pixels that no frame reaches are zero and finite" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = bfits.night.write(dir, "a.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, bfits.night.even(WIDTH, HEIGHT, 900.0))?
+        let night = bfits.night.arrange([path.clone()], [], [], [])?
+        let header = night.header
+        let blend = bfits.normal.Blend { gain: [1.0; 3], add: [0.0; 3], weight: [1.0; 3] }
+        let away = bfits.align.Homography.new(WIDTH, HEIGHT, [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+        let far = bfits.align.Homography.new(WIDTH, HEIGHT, [1.0, 0.0, 40.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+        let frame = bfits.strips.Frame { path, name: "a", header, dark: .None, map: away, blend }
+        let gone = bfits.strips.Frame { path: frame.path.clone(), name: "b", header, dark: .None, map: far, blend: frame.blend.clone() }
+        let masters = bfits.cal.Masters { darks: [], relief: .None, flagged: [] }
+        let stack = bfits.strips.run(bfits.strips.Plan { frames: [frame, gone], header, limits: bfits.winsor.Limits { low: 3.0, high: 3.0 }, tile_rows: 32, threads: 2 }, masters)?
+        assert stack.drawn[1] == 0
+        assert stack.coverage[2] == 0
+        assert stack.coverage[0] == stack.uncovered.count()
+        assert stack.coverage[0] + stack.coverage[1] == WIDTH * HEIGHT
+        assert !stack.uncovered.has(20, 40)
+        assert stack.uncovered.has(80, 40)
+        bfits.picture.finish(mut stack.planes, stack.uncovered, .Fixed, false, 2)
+        assert stack.planes[0].row(40)[80] == 0.0
+        assert (stack.planes[0].row(40)[20] * 65535.0 - 900.0).abs() < 0.01
+    }
+}
+
+test "the smallest tiles that fit are chosen, and too little memory is refused" {
+    let header = bfits.fits.parse(bfits.scene.Scene.sky(640, 512, [800.0; 4], 5.0, 1).camera_file())?
+    let need = bfits.budget.Need { header, lights: 300, dark_groups: 1, largest_set: 30, flat: true, flat_offset: true }
+    let roomy = bfits.budget.choose(need, 8, 4, 2048)?
+    assert roomy.tile_rows == 64
+    assert roomy.workers == 8
+    assert roomy.files == 4
+    assert bfits.budget.choose(need, 1, 4, 2048)?.files == 1
+    assert bfits.budget.choose(need, 3, 4, 2048)?.files == 3
+    let close = bfits.budget.choose(need, 8, 4, 200)?
+    assert close.tile_rows < 64
+    assert close.bytes <= 200 * 1048576
+    let tight = bfits.budget.choose(need, 8, 4, 60)?
+    assert tight.tile_rows == 16
+    assert tight.workers < 8
+    assert tight.bytes <= 60 * 1048576
+    let refused = try {
+        bfits.budget.choose(need, 8, 4, 10)?
+        ""
+    } catch { bfits.paths.Refusal { reason } => reason }
+    assert refused.contains("needs at least")
+}

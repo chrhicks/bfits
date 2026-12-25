@@ -1,0 +1,140 @@
+namespace bfits.fits_out
+
+pub const PROGRAM: str = "bfits 0.2.0"
+pub const BLOCK: u64 = 2880
+const CARD: u64 = 80
+const VALUE_END: u64 = 30
+const LONGEST_TEXT: u64 = 68
+const SHORTEST_TEXT: u64 = 8
+
+pub struct Facts {
+    pub width: u64
+    pub height: u64
+    pub stacked: u64
+    pub exposure: Option<f64>
+    pub live: Option<f64>
+    pub across_binning: Option<f64>
+    pub down_binning: Option<f64>
+    pub instrument: Option<str>
+    pub object: Option<str>
+    pub filter: Option<str>
+    pub scale: f64
+    pub pedestal: f64
+}
+
+struct Cards { bytes: Vec<u8> }
+
+priv fn Cards.push(mut cards: Cards, text: str) {
+    for byte in std.bytes.of_str(text) { cards.bytes.push(byte) }
+    cards.pad(CARD)
+}
+
+priv fn Cards.pad(mut cards: Cards, size: u64) { while cards.bytes.len() % size != 0 { cards.bytes.push(' ') } }
+
+priv fn blanks(size: u64, text: str) -> str { " ".repeat(size - std.num.min(size, text.len())) }
+
+priv fn Cards.plain(mut cards: Cards, name: str, value: str) {
+    cards.push("$name${blanks(8, name)}= ${blanks(VALUE_END - 10, value)}$value")
+}
+
+priv fn Cards.number(mut cards: Cards, name: str, value: f64) { cards.plain(name, "$value".replace("e", "E")) }
+
+priv fn Cards.number_if(mut cards: Cards, name: str, value: Option<f64>) {
+    if value is .Some(x) { cards.number(name, x) }
+}
+
+priv fn Cards.whole_if(mut cards: Cards, name: str, value: Option<f64>) {
+    if value is .Some(x) { cards.plain(name, bfits.report.number(x, 3)) }
+}
+
+priv fn Cards.text(mut cards: Cards, name: str, value: str) {
+    let kept: Vec<u8> = []
+    for byte in std.bytes.of_str(value) {
+        let cost: u64 = if byte == '\'' { 2 } else { 1 }
+        if kept.len() + cost > LONGEST_TEXT { break }
+        if byte >= ' ' && byte <= '~' {
+            kept.push(byte)
+            if cost == 2 { kept.push(byte) }
+        }
+    }
+    for _ in kept.len()..std.num.max(kept.len(), SHORTEST_TEXT) { kept.push(' ') }
+    for byte in std.bytes.of_str("$name${blanks(8, name)}= '") { cards.bytes.push(byte) }
+    for byte in kept { cards.bytes.push(byte) }
+    cards.bytes.push('\'')
+    cards.pad(CARD)
+}
+
+priv fn Cards.text_if(mut cards: Cards, name: str, value: Option<str>) {
+    if value is .Some(text) { cards.text(name, text) }
+}
+
+pub fn header(facts: Facts) -> Vec<u8> { header_from(PROGRAM, facts) }
+
+pub fn header_from(program: str, facts: Facts) -> Vec<u8> {
+    let cards = Cards { bytes: [] }
+    cards.plain("SIMPLE", "T")
+    cards.plain("BITPIX", "-32")
+    cards.plain("NAXIS", "3")
+    cards.plain("NAXIS1", "${facts.width}")
+    cards.plain("NAXIS2", "${facts.height}")
+    cards.plain("NAXIS3", "3")
+    cards.plain("EXTEND", "T")
+    cards.number("BZERO", 0.0)
+    cards.number("BSCALE", 1.0)
+    cards.text("ROWORDER", "TOP-DOWN")
+    cards.text("PROGRAM", program)
+    cards.plain("STACKCNT", "${facts.stacked}")
+    cards.number_if("EXPTIME", facts.exposure)
+    cards.number_if("LIVETIME", facts.live)
+    cards.whole_if("XBINNING", facts.across_binning)
+    cards.whole_if("YBINNING", facts.down_binning)
+    cards.text_if("INSTRUME", facts.instrument)
+    cards.text_if("OBJECT", facts.object)
+    cards.text_if("FILTER", facts.filter)
+    cards.number("ADUSCALE", facts.scale)
+    cards.number("PEDESTAL", facts.pedestal)
+    cards.push("END")
+    cards.pad(BLOCK)
+    cards.bytes
+}
+
+pub fn write(path: str, facts: Facts, planes: Vec<bfits.plane.Plane>, bottom_up: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 0o644)?
+    try { fill(file, facts, planes, bottom_up)? } catch { failure => {
+        std.sys.AtomicFile.abort(move file)
+        fail failure
+    } }
+    std.sys.AtomicFile.commit(move file)?
+}
+
+priv fn fill(file: std.sys.AtomicFile, facts: Facts, planes: Vec<bfits.plane.Plane>, bottom_up: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    file.write_all(header(facts))?
+    let row_bytes = facts.width * 4
+    let buffer = Vec.filled<u8>(bfits.plane.PART_ROWS * row_bytes, 0)
+    for colour in 0..3 {
+        let plane = planes[colour % planes.len()]
+        let y: u64 = 0
+        while y < facts.height {
+            let rows = std.num.min(bfits.plane.PART_ROWS, facts.height - y)
+            for i in 0..rows {
+                let from = if bottom_up { facts.height - 1 - y - i } else { y + i }
+                big_endian(plane.row(from), mut buffer.slice_mut(i * row_bytes, (i + 1) * row_bytes))
+            }
+            file.write_all(buffer[0..rows * row_bytes])?
+            y += rows
+        }
+    }
+    let over = facts.height * row_bytes * 3 % BLOCK
+    if over > 0 { file.write_all(Vec.filled<u8>(BLOCK - over, 0))? }
+}
+
+@overflow(wrap)
+pub fn big_endian(values: [f32], mut bytes: [u8]) {
+    for i in 0..values.len() {
+        let bits = values[i].to_bits()
+        bytes[4 * i] = (bits >> 24).to_u8()
+        bytes[4 * i + 1] = (bits >> 16 & 255).to_u8()
+        bytes[4 * i + 2] = (bits >> 8 & 255).to_u8()
+        bytes[4 * i + 3] = (bits & 255).to_u8()
+    }
+}

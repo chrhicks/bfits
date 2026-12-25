@@ -1,0 +1,295 @@
+namespace bfits.livestack
+
+struct Options {
+    accumulate_bin: u64
+    warp: str
+    darks: Vec<str>
+    flats: Vec<str>
+    dark_flats: Vec<str>
+    bias: Vec<str>
+    ignore_filter: bool
+    dark_temp_tolerance: f64
+    hot_sigma: f64
+    cal_sigma_low: f64
+    cal_sigma_high: f64
+    lone_sigma: f64
+    lone_beside: f64
+    lone_beside_sigma: f64
+    max_rms: f64
+    snr: f64
+    saturation: u64
+    hot_fraction: f64
+    black_sigmas: f64
+    target: f64
+    threads: u64
+}
+
+struct Piece { area: bfits.live_render.Box, path: str }
+
+struct Results {
+    added: Vec<bfits.live_session.Added>
+    picture: Option<bfits.live_output.Drawn>
+    crops: Vec<bfits.live_output.Drawn>
+    save: Option<bfits.live_output.Saved>
+}
+
+pub fn serve(args: bfits.LiveServe) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { cli.Usage } {
+    let options = Options { accumulate_bin: args.accumulate_bin, warp: args.warp.clone(), darks: args.darks.clone(), flats: args.flats.clone(), dark_flats: args.dark_flats.clone(), bias: args.bias.clone(), ignore_filter: args.ignore_filter, dark_temp_tolerance: args.dark_temp_tolerance, hot_sigma: args.hot_sigma, cal_sigma_low: args.cal_sigma_low, cal_sigma_high: args.cal_sigma_high, lone_sigma: args.lone_sigma, lone_beside: args.lone_beside, lone_beside_sigma: args.lone_beside_sigma, max_rms: args.max_rms, snr: args.snr, saturation: args.saturation, hot_fraction: args.hot_fraction, black_sigmas: args.black_sigmas, target: args.target, threads: args.threads }
+    bfits.live_serve.run(session(options)?)
+}
+
+pub fn run(args: bfits.LiveRun) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { cli.Usage } {
+    let options = Options { accumulate_bin: args.accumulate_bin, warp: args.warp.clone(), darks: args.darks.clone(), flats: args.flats.clone(), dark_flats: args.dark_flats.clone(), bias: args.bias.clone(), ignore_filter: args.ignore_filter, dark_temp_tolerance: args.dark_temp_tolerance, hot_sigma: args.hot_sigma, cal_sigma_low: args.cal_sigma_low, cal_sigma_high: args.cal_sigma_high, lone_sigma: args.lone_sigma, lone_beside: args.lone_beside, lone_beside_sigma: args.lone_beside_sigma, max_rms: args.max_rms, snr: args.snr, saturation: args.saturation, hot_fraction: args.hot_fraction, black_sigmas: args.black_sigmas, target: args.target, threads: args.threads }
+    let start = std.perf.now_ns()
+    if args.lights.is_empty() { fail cli.refuse("no lights given") }
+    if args.bin < 1 || args.bin > 8 { fail cli.refuse("--bin must be 1 to 8") }
+    if args.out_png.is_some() && bfits.live_render.cell_of(args.bin, options.accumulate_bin).is_none() { fail cli.refuse("--bin ${args.bin} does not fit --accumulate-bin ${options.accumulate_bin}") }
+    let pieces = [piece(written)? for written in args.crop]
+    let session = session(options)?
+    let lights = try { claim(mut session, args, pieces)? } catch { bfits.paths.Refusal { reason } => fail cli.refuse(reason) }
+    try {
+        let results = produce(mut session, lights, args, pieces)?
+        if args.json is .Some(path) { std.sys.Fs.write_atomic(path, report(session, args, pieces, results))? }
+        std.sys.Stdio.eprintln("added ${session.frames} of ${results.added.len()} frames, left out ${session.left_out}")
+        if args.benchmark { std.sys.Stdio.eprintln(benchmark(results, std.perf.now_ns() - start)) }
+        0
+    } catch {
+        bfits.live_session.Failure { reason } => failed(reason)
+        bfits.live_output.Problem { message, .. } => failed(message)
+        std.sys.IoError { kind, path } => failed("cannot write $path: $kind")
+    }
+}
+
+priv fn failed(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bfits: $reason")
+    1
+}
+
+priv fn session(options: Options) -> bfits.live_session.Session needs { std.sys.Fs } fails { cli.Usage } {
+    let settings = settings(options)?
+    let known = bfits.paths.Protected.new()
+    try {
+        for paths in [options.darks.clone(), options.flats.clone(), options.dark_flats.clone(), options.bias.clone()] {
+            for path in paths { known.add_given(path)? }
+        }
+    } catch { bfits.paths.Refusal { reason } => fail cli.refuse(reason) }
+    bfits.live_session.Session.new(move settings, known)
+}
+
+priv fn settings(options: Options) -> bfits.live_session.Settings needs { std.sys.Fs } fails { cli.Usage } {
+    if options.accumulate_bin != 1 && options.accumulate_bin != 2 && options.accumulate_bin != 4 { fail cli.refuse("--accumulate-bin must be 1, 2 or 4") }
+    if !options.bias.is_empty() && !options.dark_flats.is_empty() { fail cli.refuse("--bias and --dark-flats cannot be used together") }
+    if options.flats.is_empty() && !(options.bias.is_empty() && options.dark_flats.is_empty()) { fail cli.refuse("--dark-flats and --bias need --flats") }
+    let threads = bfits.options.at_least_one("--threads", options.threads)?
+    let tone = bfits.options.tone(1, options.black_sigmas, options.target)?
+    bfits.live_session.Settings {
+        bin: options.accumulate_bin,
+        kernel: match options.warp {
+            "auto" => if options.accumulate_bin == 4 { bfits.warp.Kernel.Linear } else { bfits.warp.Kernel.Cubic },
+            "cubic" => bfits.warp.Kernel.Cubic,
+            "bilinear" => bfits.warp.Kernel.Linear,
+            _ => fail cli.refuse("--warp must be auto, cubic or bilinear"),
+        },
+        stars: bfits.live_session.star_limits(options.snr, options.saturation, options.hot_fraction)?,
+        rules: bfits.cal.Rules {
+            limits: bfits.winsor.Limits { low: bfits.options.above_zero("--cal-sigma-low", options.cal_sigma_low)?, high: bfits.options.above_zero("--cal-sigma-high", options.cal_sigma_high)? },
+            hot_sigma: bfits.options.above_zero("--hot-sigma", options.hot_sigma)?,
+            threads,
+        },
+        hot: bfits.live_hot.Rule { sigmas: bfits.options.above_zero("--lone-sigma", options.lone_sigma)?, beside: bfits.options.not_negative("--lone-beside", options.lone_beside)?, beside_sigmas: bfits.options.not_negative("--lone-beside-sigma", options.lone_beside_sigma)? },
+        max_rms: bfits.options.above_zero("--max-rms", options.max_rms)?,
+        threads,
+        tone: bfits.live_render.Tone { black_sigmas: tone.black_sigmas, target: tone.target },
+        calibration: try { calibration(options)? } catch {
+            bfits.paths.Refusal { reason } => fail cli.refuse(reason)
+            _ => ?
+        },
+    }
+}
+
+priv fn calibration(options: Options) -> bfits.sets.Request needs { std.sys.Fs } fails { bfits.paths.Refusal, cli.Usage } {
+    bfits.sets.Request {
+        lights: [],
+        reference: .None,
+        darks: bfits.paths.sources(options.darks)?,
+        flats: bfits.paths.sources(options.flats)?,
+        dark_flats: bfits.paths.sources(options.dark_flats)?,
+        bias: bfits.paths.sources(options.bias)?,
+        wants: bfits.sets.Wants { darks: !options.darks.is_empty(), flats: !options.flats.is_empty(), dark_flats: !options.dark_flats.is_empty(), bias: !options.bias.is_empty() },
+        temperature_tolerance: bfits.options.not_negative("--dark-temp-tolerance", options.dark_temp_tolerance)?,
+        ignore_filter: options.ignore_filter,
+    }
+}
+
+priv fn piece(written: str) -> Piece fails { cli.Usage } {
+    let colon = written.find(":") catch { _ => fail cli.refuse("--crop $written must look like X,Y,W,H:PATH") }
+    let numbers: Vec<u64> = []
+    let place = written[0..colon].clone()
+    for part in place.split(",") {
+        numbers.push(part.parse_u64() catch { _ => fail cli.refuse("--crop $written must look like X,Y,W,H:PATH") })
+    }
+    if numbers.len() != 4 { fail cli.refuse("--crop $written must look like X,Y,W,H:PATH") }
+    Piece { area: bfits.live_render.Box { x: numbers[0], y: numbers[1], width: numbers[2], height: numbers[3] }, path: written[colon + 1..written.len()].clone() }
+}
+
+priv fn claim(mut session: bfits.live_session.Session, args: bfits.LiveRun, pieces: Vec<Piece>) -> Vec<bfits.paths.Source> needs { std.sys.Fs } fails { bfits.paths.Refusal } {
+    let lights = bfits.paths.every_source(args.lights)?
+    for path in args.lights { session.known.add_given(path)? }
+    let given = args.lights.clone()
+    for paths in [args.darks.clone(), args.flats.clone(), args.dark_flats.clone(), args.bias.clone()] {
+        for path in paths { given.push(path.clone()) }
+    }
+    let outputs: Vec<str> = []
+    if args.out_png is .Some(path) {
+        session.known.check(path, .Png)?
+        outputs.push(path.clone())
+    }
+    for piece in pieces {
+        session.known.check(piece.path, .Png)?
+        outputs.push(piece.path.clone())
+    }
+    if args.out_fits is .Some(path) {
+        session.known.check(path, .Fits)?
+        outputs.push(path.clone())
+    }
+    if args.json is .Some(path) { outputs.push(path.clone()) }
+    bfits.paths.protect_inputs(given, lights, outputs)?
+    lights
+}
+
+priv fn produce(mut session: bfits.live_session.Session, lights: Vec<bfits.paths.Source>, args: bfits.LiveRun, pieces: Vec<Piece>) -> Results needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.live_session.Failure, bfits.live_output.Problem } {
+    let results = Results { added: [], picture: .None, crops: [], save: .None }
+    for light in lights { results.added.push(session.add(light.path)?) }
+    if session.is_empty() { fail bfits.live_output.problem("empty", "none of the lights can be used: ${reasons(results.added)}") }
+    for piece in pieces {
+        if piece.area.objection(session.canvas.width, session.canvas.height) is .Some(reason) { fail bfits.live_output.problem("out-of-bounds", reason) }
+    }
+    if args.out_png is .Some(path) { results.picture = .Some(bfits.live_output.picture(mut session, path, args.bin)?) }
+    for piece in pieces { results.crops.push(bfits.live_output.crop(mut session, piece.path, piece.area)?) }
+    if args.out_fits is .Some(path) { results.save = .Some(bfits.live_output.save(session, path)?) }
+    results
+}
+
+priv fn reasons(added: Vec<bfits.live_session.Added>) -> str {
+    let text = ""
+    for one in added {
+        let reason = one.reason ?? "no reason"
+        if !text.is_empty() { text = "$text, " }
+        text = "$text${one.name} $reason"
+    }
+    text
+}
+
+priv fn report(session: bfits.live_session.Session, args: bfits.LiveRun, pieces: Vec<Piece>, results: Results) -> str {
+    let facts = session.facts()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("program", bfits.live_output.PROGRAM)
+    w.key("settings")
+    w.begin_object()
+    bfits.live_output.settings(mut w, session.settings)
+    w.end_object()
+    bfits.live_output.text_or_null(mut w, "reference", if session.reference() is .Some(shot) { Option<str>.Some(shot.name.clone()) } else { .None })
+    w.field_u64("frames", session.frames)
+    w.field_u64("leftOut", session.left_out)
+    w.field_u64("width", facts.width)
+    w.field_u64("height", facts.height)
+    bfits.live_output.number_or_null(mut w, "exposureSeconds", facts.exposure)
+    bfits.live_output.number_or_null(mut w, "liveSeconds", facts.live)
+    w.field_f64("aduScale", facts.scale)
+    w.field_f64("pedestal", facts.pedestal)
+    w.key("notes")
+    w.begin_array()
+    for note in session.notes() { w.str(note) }
+    w.end_array()
+    w.key("lights")
+    w.begin_array()
+    for one in results.added {
+        w.begin_object()
+        bfits.live_output.describe(mut w, one)
+        w.end_object()
+    }
+    w.end_array()
+    if results.picture is .Some(drawn) {
+        w.key("picture")
+        w.begin_object()
+        w.field_u64("bin", args.bin)
+        w.field_u64("width", drawn.width)
+        w.field_u64("height", drawn.height)
+        w.end_object()
+    }
+    w.key("crops")
+    w.begin_array()
+    for piece in pieces {
+        w.begin_object()
+        w.field_u64("x", piece.area.x)
+        w.field_u64("y", piece.area.y)
+        w.field_u64("width", piece.area.width)
+        w.field_u64("height", piece.area.height)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    "${std.json.Writer.finish(move w)}\n"
+}
+
+priv fn benchmark(results: Results, whole: u64) -> str {
+    let w = std.json.Writer.new()
+    let adding: u64 = 0
+    let drawing: u64 = 0
+    let writing: u64 = 0
+    w.begin_object()
+    w.key("add")
+    w.begin_array()
+    for one in results.added {
+        adding += one.costs.total
+        w.begin_object()
+        w.field_str("name", one.name)
+        w.field_str("status", one.status.text())
+        bfits.live_output.add_costs(mut w, one.costs)
+        w.end_object()
+    }
+    w.end_array()
+    let drawings: Vec<bfits.live_output.Drawn> = []
+    if results.picture is .Some(drawn) {
+        w.key("picture")
+        tell_drawing(mut w, drawn)
+        drawings.push(drawn)
+    }
+    w.key("crops")
+    w.begin_array()
+    for drawn in results.crops {
+        tell_drawing(mut w, drawn)
+        drawings.push(drawn)
+    }
+    w.end_array()
+    for drawn in drawings {
+        drawing += drawn.costs.total() - drawn.costs.write
+        writing += drawn.costs.write
+    }
+    if results.save is .Some(saved) {
+        writing += saved.nanoseconds
+        w.key("save")
+        w.begin_object()
+        bfits.live_output.milliseconds(mut w, "ms", saved.nanoseconds)
+        w.end_object()
+    }
+    w.key("ms")
+    w.begin_object()
+    bfits.live_output.milliseconds(mut w, "accumulate", adding)
+    bfits.live_output.milliseconds(mut w, "render", drawing)
+    bfits.live_output.milliseconds(mut w, "write", writing)
+    bfits.live_output.milliseconds(mut w, "total", whole)
+    w.end_object()
+    w.field_u64("peakResidentBytes", std.perf.peak_rss_bytes() ?? 0)
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn tell_drawing(mut w: std.json.Writer, drawn: bfits.live_output.Drawn) {
+    w.begin_object()
+    w.field_u64("width", drawn.width)
+    w.field_u64("height", drawn.height)
+    bfits.live_output.draw_costs(mut w, drawn.costs)
+    w.end_object()
+}

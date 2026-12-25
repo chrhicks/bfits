@@ -1,0 +1,117 @@
+namespace bfits.refusal_tests
+
+const WIDTH: u64 = 128
+
+priv fn frame(dir: std.r#test.TempDir, name: str, how: bfits.night.Taken) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    bfits.night.write(dir, name, how, WIDTH, bfits.night.even(WIDTH, 96, 900.0))?
+}
+
+priv fn aimed(object: str, filter: str) -> bfits.night.Taken {
+    let taken = bfits.night.taken("Light Frame", 60.0)
+    taken.more.push("OBJECT  = '$object'")
+    taken.more.push("FILTER  = '$filter'")
+    taken
+}
+
+priv fn code(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let all: Vec<str> = ["stack"]
+    for word in words { all.push(word.clone()) }
+    bfits.run(all)
+}
+
+test "no output may touch an input, its sidecars or another output" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let light = frame(dir, "in/l.fits", aimed("A", "None"))?
+        let other = frame(dir, "refs/r.fits", aimed("A", "None"))?
+        let dark = frame(dir, "darks/d.fits", bfits.night.taken("Dark Frame", 60.0))?
+        std.sys.Fs.write_atomic("$root/list.txt", "in/l.fits\n")?
+        std.sys.Fs.write_atomic("$root/kept.txt", "kept")?
+        std.sys.Fs.symlink("$root/in", "$root/alias")?
+        std.sys.Fs.symlink(light, "$root/link.fit")?
+        let before = std.sys.Fs.read(light)?
+        let common = [light.clone(), "--ref", other.clone(), "--darks", "$root/darks"]
+        let targets = [light.clone(), "$light.json", "$light.png", "$light.stats.json", other.clone(), "$other.json", "$other.stats.json", "$other.png", dark.clone(), "$root/darks/new.fit", "$root/alias/l.fits", "$root/link.fit", "$root/missing/x.fit", "$root/in"]
+        for target in targets {
+            for option in ["--out", "--json", "--preview", "--save-transforms"] {
+                let words = [word.clone() for word in common]
+                words.push(option.clone())
+                words.push(target.clone())
+                if option != "--out" {
+                    words.push("--out")
+                    words.push("$root/ok.fit")
+                }
+                assert code(words) == 2
+            }
+        }
+        assert code([light.clone(), "--out", "$root/a.fit", "--json", "$root/a.fit"]) == 2
+        assert code([light.clone(), "--out", "$root/a.fit", "--preview", "$root/../${bfits.paths.file_name(root)}/a.fit"]) == 2
+        assert code(["--list", "$root/list.txt", "--out", "$root/list.txt"]) == 2
+        assert code(["$root/in", "--out", "$root/in/new.fit"]) == 2
+        assert code([light.clone(), "--out", "$root/a.fit", "--load-transforms", "$root/kept.txt", "--save-transforms", "$root/kept.txt"]) == 2
+        assert !std.sys.Fs.exists("$root/ok.fit")?
+        assert !std.sys.Fs.exists("$root/a.fit")?
+        assert !std.sys.Fs.exists("$root/missing")?
+        assert std.sys.Fs.read(light)? == before
+        assert std.sys.Fs.read_text("$root/kept.txt")? == "kept"
+        assert std.sys.Fs.list("$root/in")?.len() == 1
+        assert std.sys.Fs.list("$root/refs")?.len() == 1
+    }
+}
+
+test "mixed targets, mixed filters and frames in the wrong role are refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let light = frame(dir, "a.fits", aimed("A", "None"))?
+        let object = frame(dir, "b.fits", aimed("B", "None"))?
+        let filter = frame(dir, "c.fits", aimed("A", "Dual"))?
+        let dark = frame(dir, "d.fits", bfits.night.taken("Dark Frame", 60.0))?
+        let short_dark = frame(dir, "e.fits", bfits.night.taken("Dark Frame", 1.0))?
+        let flat = frame(dir, "f.fits", bfits.night.taken("Flat Field", 1.0))?
+        let out = "$root/out.fit"
+        let refused: Vec<Vec<str>> = [
+            [light.clone(), object.clone()],
+            [light.clone(), filter.clone()],
+            [light.clone(), dark.clone()],
+            [light.clone(), "--darks", light.clone()],
+            [light.clone(), "--darks", flat.clone()],
+            [light.clone(), "--flats", dark.clone()],
+            [light.clone(), "--bias", dark.clone(), "--flats", flat.clone()],
+            [light.clone(), "--ref", dark.clone()],
+            [light.clone(), "--darks", short_dark.clone()],
+            [light.clone(), "--flats", flat.clone()],
+            [light.clone(), "--dark-flats", short_dark.clone()],
+            [light.clone(), "--flats", flat.clone(), "--dark-flats", short_dark.clone(), "--bias", short_dark.clone()],
+            [light.clone(), "--scale", "loud"],
+            [light.clone(), "--output-norm", "loud"],
+            [light.clone(), "--sigma-low", "0"],
+            [light.clone(), "--max-rms", "nan"],
+            [light.clone(), "--threads", "0"],
+            [light.clone(), "--max-mem", "0"],
+            [],
+        ]
+        for words in refused {
+            let all = [word.clone() for word in words]
+            all.push("--out")
+            all.push(out.clone())
+            assert code(all) == 2
+            assert !std.sys.Fs.exists(out)?
+        }
+    }
+}
+
+test "a stack that cannot be written ends with 1 and leaves nothing behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let light = frame(dir, "in/a.fits", aimed("A", "None"))?
+        std.sys.Fs.create_dir_mode("$root/shut", 0o555)?
+        assert code([light.clone(), "--ref", light.clone(), "--out", "$root/shut/new.fit"]) == 1
+        assert std.sys.Fs.list("$root/shut")?.is_empty()
+    }
+}

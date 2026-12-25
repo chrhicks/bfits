@@ -1,0 +1,64 @@
+namespace bfits_bg
+
+pub struct Levels {
+    policy: SkyLevel
+    fell_back: bool
+    references: Vec<Option<f64>>
+    target: Option<f64>
+    lift: f64
+    bases: Vec<f64>
+}
+
+pub fn settle_levels(channels: [Channel], planes: [Vec<SkyBox>], config: Config) -> Levels {
+    let references: Vec<Option<f64>> = []
+    for c in 0..channels.len() { references.push(reference_level(channels[c], planes[c])) }
+    let wants_common = config.sky_level is .Neutralize && channels.len() > 1
+    let target: Option<f64> = if wants_common { common_target(references) } else { .None }
+    let bases: Vec<f64> = []
+    for reference in references { bases.push(target ?? (reference ?? 0.0)) }
+    let lift = safety_lift(channels, planes, bases, config)
+    for base in mut bases { base += lift }
+    Levels {
+        policy: if target.is_some() { SkyLevel.Neutralize } else { SkyLevel.Preserve },
+        fell_back: wants_common && target.is_none(),
+        references,
+        target,
+        lift,
+        bases,
+    }
+}
+
+priv fn reference_level(channel: Channel, boxes: [SkyBox]) -> Option<f64> {
+    let .Some(sky) = channel.sky else { return .None }
+    let modelled: Vec<f64> = []
+    for place in boxes {
+        if place.is_covered { modelled.push(sky.at(place.place.u, place.place.v)) }
+    }
+    let .Some(level) = median(move modelled) else { return .None }
+    if level.is_finite() { .Some(level) } else { .None }
+}
+
+priv fn common_target(references: [Option<f64>]) -> Option<f64> {
+    let sum: f64 = 0.0
+    for reference in references {
+        let .Some(level) = reference else { return .None }
+        sum += level
+    }
+    .Some(sum / references.len().to_f64())
+}
+
+priv fn safety_lift(channels: [Channel], planes: [Vec<SkyBox>], bases: [f64], config: Config) -> f64 {
+    let before = std.f64.INFINITY
+    let after = std.f64.INFINITY
+    for c in 0..channels.len() {
+        let .Some(sky) = channels[c].sky else { continue }
+        for i in channels[c].kept {
+            let place = planes[c][i]
+            let darkest = place.level - config.sky_margin_box_noise * place.noise
+            before = std.f64.min(before, darkest)
+            after = std.f64.min(after, darkest - sky.at(place.place.u, place.place.v) + bases[c])
+        }
+    }
+    if !before.is_finite() || !after.is_finite() { return 0.0 }
+    std.f64.max(0.0, std.f64.min(0.0, before) - after)
+}

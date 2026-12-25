@@ -1,0 +1,130 @@
+namespace bfits.normal_tests
+
+const FLAT_LEVELS: bfits.normal.Levels = bfits.normal.Levels { sky: [100.0; 3], noise: [10.0; 3] }
+
+priv fn pairs(ratio: f64, count: u64) -> Vec<bfits.pose.Pair> {
+    let star = bfits.pose.Star { x: 0.0, y: 0.0, flux: 1000.0, snr: 100.0 }
+    [bfits.pose.Pair { from: star, to: bfits.pose.Star { x: 0.0, y: 0.0, flux: 1000.0 * ratio, snr: 90.0 } } for _ in 0..count]
+}
+
+test "select agrees with sorting" {
+    let dice = std.rand.seeded(3)
+    for n in 1u64..40 {
+        let values = [(10.0 * dice.unit()).floor().to_f32() for _ in 0..n]
+        let sorted = values.clone()
+        std.slice.sort_f32(mut sorted)
+        for rank in 0..n {
+            let work = values.clone()
+            assert bfits.normal.select(mut work, rank) == sorted[rank]
+        }
+    }
+}
+
+test "tiles measure the sky and noise of each colour" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let sky: [f64; 3] = [900.0, 1500.0, 700.0]
+        let clean: Vec<f64> = [sky[bfits.night.colour(320, p)] for p in 0u64..320 * 256]
+        let light = bfits.night.write(dir, "light.fits", bfits.night.taken("Light Frame", 60.0), 320, bfits.night.shaken(clean, 20.0, 8))?
+        let night = bfits.night.arrange([light.clone()], [], [], [])?
+        let masters = bfits.cal.Masters { darks: [], relief: .None, flagged: [] }
+        let tiles = bfits.normal.tiles(std.sys.Fs.read(light)?, night.header, masters, .None, 3)
+        assert tiles.len() == 6
+        assert tiles.len() == bfits.normal.tile_count(320, 256)
+        let found = bfits.normal.levels(tiles, bfits.align.Homography.identity(320, 256), 320, 256)
+        for colour in 0..3 {
+            assert (found.sky[colour] - sky[colour]).abs() < 1.5
+            assert (found.noise[colour] - 20.0).abs() < 1.5
+        }
+    }
+}
+
+test "only tiles inside the reference picture count, unless there are none" {
+    let near = bfits.normal.Tile { x: 50.0, y: 50.0, sky: [100.0; 3], noise: [5.0; 3] }
+    let far = bfits.normal.Tile { x: 350.0, y: 50.0, sky: [900.0; 3], noise: [0.0; 3] }
+    let moved = bfits.align.Homography.new(400, 100, [-1.0, 0.0, -1.0, 0.0, -1.0, 0.0, 0.0, 0.0])
+    assert bfits.normal.levels([near, far, far], moved, 400, 100).sky[0] == 100.0
+    let alone = bfits.normal.levels([far], moved, 400, 100)
+    assert alone.sky[0] == 900.0
+    assert alone.noise[0] > 0.28 && alone.noise[0] < 0.29
+}
+
+test "the star gain needs enough good stars" {
+    assert bfits.normal.star_gain(pairs(0.8, 20)) == .Some(1.25)
+    assert bfits.normal.star_gain(pairs(0.8, 19)).is_none()
+    assert bfits.normal.star_gain(pairs(0.0, 30)).is_none()
+}
+
+test "a dimmed frame gets its stars back and mad scaling does the opposite" {
+    let hazy = bfits.normal.Levels { sky: [300.0; 3], noise: [14.0; 3] }
+    let stars = bfits.normal.blends(.Stars, [.Some(1.0), .Some(1.25)], [FLAT_LEVELS, hazy], FLAT_LEVELS)
+    assert (stars[1].gain[0] * 300.0 + stars[1].add[0] - 100.0).abs() < 0.000001
+    assert stars[1].gain[2] == 1.25
+    assert stars[0].weight[0] == 1.0
+    assert (stars[1].weight[0] - 100.0 / (17.5 * 17.5)).abs() < 0.000001
+    assert bfits.normal.blends(.Mad, [.Some(1.0), .Some(1.25)], [FLAT_LEVELS, hazy], FLAT_LEVELS)[1].gain[1] < 0.72
+    assert bfits.normal.blends(.None, [.Some(1.0), .Some(1.25)], [FLAT_LEVELS, hazy], FLAT_LEVELS)[1].gain[1] == 1.0
+}
+
+test "a frame without any noise still gets a finite gain and weight" {
+    let still = bfits.normal.levels([bfits.normal.Tile { x: 1.0, y: 1.0, sky: [500.0; 3], noise: [0.0; 3] }], bfits.align.Homography.identity(64, 64), 64, 64)
+    for scaling in [bfits.normal.Scaling.Stars, .Mad, .None] {
+        for blend in bfits.normal.blends(scaling, [.None, .None], [still, still], still) {
+            for colour in 0..3 {
+                assert blend.gain[colour] == 1.0
+                assert blend.weight[colour] == 1.0
+                assert blend.add[colour] == 0.0
+            }
+        }
+    }
+}
+
+test "a hot pixel on a tile edge is repaired from beyond the tile, as in the whole frame" {
+    let width: u64 = 320
+    let height: u64 = 256
+    let tile = bfits.cal.Area { left: 128, top: 128, right: 192, bottom: 192 }
+    let edges: [(u64, u64, u64); 4] = [(128, 140, 0), (190, 140, 1), (140, 128, 2), (140, 190, 3)]
+    provide { std.tasks.PoolTasks } {
+        for edge in edges {
+            let hot = edge.1 * width + edge.0
+            let near = [hot - 2, hot + 2, hot - 2 * width, hot + 2 * width]
+            let raw = Vec.filled<u16>(width * height, 150)
+            let next: u64 = 0
+            for y in tile.top..tile.bottom {
+                for x in tile.left..tile.right {
+                    let at = y * width + x
+                    if x % 2 == 0 && y % 2 == 0 && at != hot && !(near.any { one => one == at }) {
+                        raw[at] = if next % 2 == 0 { 100 } else { 200 }
+                        next += 1
+                    }
+                }
+            }
+            let inside: [u16; 3] = [100, 140, 200]
+            next = 0
+            for side in 0u64..4 {
+                if side == edge.2 { raw[near[side]] = 120 } else {
+                    raw[near[side]] = inside[next]
+                    next += 1
+                }
+            }
+            raw[hot] = 60000
+            let file = bfits.scene.file(bfits.scene.standard(width, height, ["BAYERPAT= 'RGGB'"]), raw, true)
+            let header = bfits.fits.parse(file)?
+            let mask = bfits.plane.Mask.new(width, height)
+            mask.set(edge.0, edge.1)
+            let masters = bfits.cal.Masters { darks: [], relief: .None, flagged: [mask] }
+            let whole = bfits.cal.Patch.new()
+            whole.load(file, header, masters, .None, bfits.cal.Area { left: 0, top: 0, right: width, bottom: height })
+            assert whole.values[hot] == 130.0
+            let reds = [whole.values[p] for p in 0..width * height if p % width >= tile.left && p % width < tile.right && p / width >= tile.top && p / width < tile.bottom && p % 2 == 0 && p / width % 2 == 0]
+            assert reds.len() == 1024
+            std.slice.sort_f32(mut reds)
+            let measured = bfits.normal.tiles(file, header, masters, .None, 2)[4]
+            assert measured.x == 159.5
+            assert measured.y == 159.5
+            assert measured.sky[0] == (reds[511] + reds[512]) / 2.0
+            assert measured.sky[0] == 135.0
+        }
+    }
+}

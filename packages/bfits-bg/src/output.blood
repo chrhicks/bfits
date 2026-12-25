@@ -1,0 +1,77 @@
+namespace bfits_bg
+
+pub const PROGRAM_NAME: str = "bfits"
+pub const PROGRAM_VERSION: str = "0.4.0"
+
+pub fn number_text(value: f64) -> str {
+    let text = ""
+    std.text.push_f64_shortest_compact(mut text, value)
+    text.replace("e", "E")
+}
+
+pub fn settings_text(config: Config) -> str {
+    let text = "background ${config.mode.name()} boxes=${config.boxes_long_side} tolerance=${number_text(config.tolerance_scatter)}"
+    if config.mode is .Uneven { text.push(" smoothing=${number_text(config.smoothing_long_side)}") }
+    if config.box_side_pixels is .Some(side) { text.push(" box-size=$side") }
+    text
+}
+
+priv fn begin_image(width: u64, height: u64, frame: Frame) -> HeaderWriter {
+    let out = HeaderWriter.new()
+    out.logical("SIMPLE", true)
+    out.number("BITPIX", "-32")
+    out.whole("NAXIS", frame.axes)
+    out.whole("NAXIS1", width)
+    out.whole("NAXIS2", height)
+    if frame.axes == 3 { out.whole("NAXIS3", frame.planes) }
+    out.logical("EXTEND", true)
+    out.number("BZERO", "0.0")
+    out.number("BSCALE", "1.0")
+    if frame.row_order is .Some(order) { out.text("ROWORDER", order.name()) }
+    out
+}
+
+pub fn result_header(cards: [Card], metadata: Metadata, frame: Frame, analysis: Analysis, config: Config) -> std.bytes.Bytes {
+    let out = begin_image(frame.width, frame.height, frame)
+    for card in metadata.cards {
+        match card.value {
+            .Number(text) => out.number(card.name, if card.name == "PEDESTAL" { lifted_pedestal(cards, text, analysis.levels.lift) } else { text.clone() }),
+            .Text(text) => out.text(card.name, text),
+            _ => {},
+        }
+    }
+    out.text("PROGRAM", "$PROGRAM_NAME $PROGRAM_VERSION")
+    out.history(settings_text(config))
+    if frame.planes > 1 { out.history("sky level ${analysis.levels.policy.name()}") }
+    for c in 0..analysis.channels.len() {
+        if analysis.channels[c].fallback.is_some() { out.history("plane ${c + 1} used ${analysis.channels[c].used.name()}") }
+    }
+    HeaderWriter.finish(move out)
+}
+
+priv fn lifted_pedestal(cards: [Card], text: str, lift: f64) -> str {
+    if lift == 0.0 { return text.clone() }
+    let pedestal = number_value(text) ?? 0.0
+    number_text(pedestal + lift * (card_number(cards, "ADUSCALE") ?? 1.0))
+}
+
+pub fn model_file(frame: Frame, analysis: Analysis, config: Config) -> std.bytes.Bytes {
+    let lattice = analysis.lattice
+    let out = begin_image(lattice.across.count, lattice.down.count, frame)
+    out.whole("XBINNING", lattice.across.step)
+    out.whole("YBINNING", lattice.down.step)
+    out.whole("LATSTEP", lattice.across.step)
+    out.whole("SRCAXIS1", frame.width)
+    out.whole("SRCAXIS2", frame.height)
+    out.text("PROGRAM", "$PROGRAM_NAME $PROGRAM_VERSION")
+    out.history(settings_text(config))
+    let bytes = HeaderWriter.finish(move out)
+    for c in 0..analysis.channels.len() {
+        let is_constant = analysis.channels[c].sky.is_none()
+        let level = analysis.channels[c].constant_level ?? 0.0
+        for node in lattice.skies[c] { bytes.push_u32_be((if is_constant { level } else { node }).to_f32().to_bits()) }
+    }
+    let padded = bytes.len() + padding_after(bytes.len())
+    bytes.resize(padded, 0)
+    bytes
+}

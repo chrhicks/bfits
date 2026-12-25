@@ -1,0 +1,43 @@
+namespace bfits.night
+
+pub struct Taken {
+    pub kind: str
+    pub exposure: f64
+    pub temperature: f64
+    pub more: Vec<str>
+}
+
+pub fn taken(kind: str, exposure: f64) -> Taken { Taken { kind: kind.clone(), exposure, temperature: -10.0, more: ["BAYERPAT= 'RGGB'"] } }
+
+pub fn write(dir: std.r#test.TempDir, name: str, how: Taken, width: u64, levels: Vec<f64>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cards: Vec<str> = ["IMAGETYP= '${how.kind}'", "EXPTIME = ${how.exposure}", "CCD-TEMP= ${how.temperature}"]
+    for card in how.more { cards.push(card.clone()) }
+    let path = std.path.join(dir.path(), name)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let raw = [std.f64.clamp(level + 0.5, 0.0, 65535.0).to_u16() for level in levels]
+    std.sys.Fs.write_atomic(path, bfits.scene.file(bfits.scene.standard(width, levels.len() / width, cards), raw, true))?
+    path
+}
+
+pub fn even(width: u64, height: u64, level: f64) -> Vec<f64> { Vec.filled<f64>(width * height, level) }
+
+pub fn shaken(levels: [f64], noise: f64, seed: u64) -> Vec<f64> {
+    let dice = std.rand.seeded(seed)
+    [level + noise * dice.normal() for level in levels]
+}
+
+pub fn colour(width: u64, i: u64) -> u64 { i / width % 2 + i % width % 2 }
+
+pub fn arrange(lights: Vec<str>, darks: Vec<str>, flats: Vec<str>, dark_flats: Vec<str>) -> bfits.sets.Night needs { std.sys.Fs } fails { bfits.paths.Refusal, bfits.sets.Broken } {
+    bfits.sets.arrange(bfits.sets.Request {
+        lights: bfits.paths.sources(lights)?,
+        reference: .None,
+        darks: bfits.paths.sources(darks)?,
+        flats: bfits.paths.sources(flats)?,
+        dark_flats: bfits.paths.sources(dark_flats)?,
+        bias: [],
+        wants: bfits.sets.Wants { darks: !darks.is_empty(), flats: !flats.is_empty(), dark_flats: !dark_flats.is_empty(), bias: false },
+        temperature_tolerance: 2.0,
+        ignore_filter: false,
+    })?
+}

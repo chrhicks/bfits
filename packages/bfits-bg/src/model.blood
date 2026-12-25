@@ -1,0 +1,312 @@
+namespace bfits_bg
+
+@derive(Copy, Eq)
+pub enum ModelUsed {
+    Uneven
+    Gradient
+    Constant
+}
+
+pub fn ModelUsed.name(used: ModelUsed) -> str {
+    match used {
+        .Uneven => "uneven",
+        .Gradient => "gradient",
+        .Constant => "constant",
+    }
+}
+
+pub struct Channel {
+    used: ModelUsed
+    sky: Option<Sky>
+    constant_level: Option<f64>
+    quiet: Option<f64>
+    usable: u64
+    kept: Vec<u64>
+    spread: Option<f64>
+    plane_rounds: u64
+    surface_rounds: u64
+    is_settled: bool
+    is_ambiguous: bool
+    is_flatter_used: bool
+    rival_distance: Option<f64>
+    fallback: Option<str>
+}
+
+@derive(Copy, Eq)
+enum ScatterRule {
+    Narrows
+    Follows
+    Stays
+}
+
+struct Refined {
+    sky: Sky
+    weights: Vec<f64>
+    scatter: f64
+    rounds: u64
+    is_settled: bool
+    is_solved: bool
+}
+
+pub fn fit_channel(boxes: [SkyBox], frame_area: f64, config: Config) -> Channel {
+    let marked = boxes.to_vec()
+    let quiet = quiet_noise(marked, config)
+    if quiet is .Some(noise) { reject_noisy(mut marked, noise, config) }
+    let used_boxes: Vec<u64> = []
+    let levels: Vec<f64> = []
+    for i in 0..marked.len() {
+        if !(marked[i].state is .Usable) { continue }
+        used_boxes.push(i)
+        levels.push(marked[i].level)
+    }
+    let channel = Channel {
+        used: .Constant,
+        sky: .None,
+        constant_level: constant_level(marked, levels, config),
+        quiet,
+        usable: used_boxes.len(),
+        kept: [],
+        spread: .None,
+        plane_rounds: 0,
+        surface_rounds: 0,
+        is_settled: true,
+        is_ambiguous: false,
+        is_flatter_used: false,
+        rival_distance: .None,
+        fallback: .None,
+    }
+    let .Some(scale) = quiet else {
+        channel.fallback = .Some("no box shows usable sky")
+        return channel
+    }
+    if used_boxes.len() < config.plane_boxes_min {
+        channel.fallback = .Some("too few boxes show usable sky")
+        return channel
+    }
+    let zero = median(levels.clone()) ?? 0.0
+    let points: Vec<Point> = []
+    for i in used_boxes {
+        let sky = marked[i]
+        points.push(Point {
+            u: sky.place.u,
+            v: sky.place.v,
+            height: (sky.level - zero) / scale,
+            error: MEDIAN_ERROR_AT_ONE_SAMPLE / sky.kept_pixels.to_f64().sqrt(),
+            seed_cell: sky.place.seed_cell,
+        })
+    }
+    let .Some(choice) = choose_plane(points, frame_area, config) else {
+        channel.fallback = .Some("no starting plane fits the boxes")
+        return channel
+    }
+    let floor = scatter_floor(points, config)
+    let flat = refine_plane(points, choice.start, config)
+    let contest = compare_rivals(points, flat, choice, config)
+    channel.is_ambiguous = contest.is_ambiguous
+    channel.is_flatter_used = contest.is_flatter_used
+    channel.rival_distance = .Some(contest.rival_distance)
+    channel.plane_rounds = flat.rounds
+    channel.is_settled = flat.is_settled
+    channel.spread = relative_spread(points, flat.weights, config)
+    channel.kept = kept_boxes(used_boxes, flat.weights, config)
+    if channel.kept.len() < config.plane_boxes_min {
+        channel.fallback = .Some("too few boxes agree on one sky")
+        return channel
+    }
+    let flat_spread = channel.spread ?? 0.0
+    if flat_spread < config.plane_spread_min {
+        channel.fallback = .Some("the sky boxes lie almost on one line")
+        return channel
+    }
+    channel.used = .Gradient
+    if config.mode is .Gradient {
+        let sky = flat.sky.clone()
+        let is_sky_scarce = channel.kept.len().to_f64() < config.tilt_sky_share_max * points.len().to_f64()
+        if is_sky_scarce && !contest.is_ambiguous && refine_tilt(points, flat, config) is .Some(tilt) {
+            channel.plane_rounds += tilt.rounds
+            channel.is_settled = flat.is_settled && tilt.is_settled
+            sky = tilt.sky
+        }
+        channel.sky = .Some(sky.in_flux(scale, zero))
+        return channel
+    }
+    channel.sky = .Some(flat.sky.in_flux(scale, zero))
+    if let_down(channel.kept.len(), flat_spread, config) is .Some(reason) {
+        channel.fallback = .Some(reason)
+        return channel
+    }
+    let kernels = kernel_table(points)
+    let stiffness = stiffness(frame_area, config.smoothing_long_side)
+    let start_scatter = scatter_below(points, heights_at(flat.sky, points), flat.weights, config) ?? flat.scatter
+    let curved = refine(points, flat.sky.clone(), std.f64.max(start_scatter, floor), .Follows, config) { weights => fit_surface(points, kernels, weights, stiffness, config) }
+    channel.surface_rounds = curved.rounds
+    if !curved.is_solved {
+        channel.fallback = .Some("the surface has no reliable solution")
+        return channel
+    }
+    let kept = kept_boxes(used_boxes, curved.weights, config)
+    let spread = relative_spread(points, curved.weights, config)
+    if let_down(kept.len(), spread ?? 0.0, config) is .Some(reason) {
+        channel.fallback = .Some(reason)
+        return channel
+    }
+    channel.used = .Uneven
+    channel.sky = .Some(curved.sky.in_flux(scale, zero))
+    channel.kept = kept
+    channel.spread = spread
+    channel.is_settled = curved.is_settled
+    channel
+}
+
+priv fn refine_plane(points: [Point], start: Candidate, config: Config) -> Refined {
+    if config.mode is .Gradient {
+        let steady = refine_plane_from(points, start, config.plane_start_scatter_quiet_noise, config)
+        if carries_a_plane(points, steady, config) { return steady }
+    }
+    refine_plane_from(points, start, start.score, config)
+}
+
+priv fn refine_plane_from(points: [Point], start: Candidate, start_scatter: f64, config: Config) -> Refined {
+    refine(points, Sky.Flat(start.plane), std.f64.max(start_scatter, scatter_floor(points, config)), .Narrows, config) { weights => flat_sky(points, weights, config) }
+}
+
+priv fn refine_tilt(points: [Point], level: Refined, config: Config) -> Option<Refined> {
+    let .Flat(plane) = level.sky else { return .None }
+    let scatter = std.f64.max(config.tilt_scatter_quiet_noise, scatter_floor(points, config))
+    let tilt = refine(points, level.sky.clone(), scatter, .Stays, config) { weights => flat_sky(points, weights, config) }
+    if !carries_a_plane(points, tilt, config) { return .None }
+    let .Flat(wanted) = tilt.sky else { return .None }
+    tilt.sky = .Flat(plane.turned_like(wanted, points, level.weights, config))
+    .Some(tilt)
+}
+
+priv fn carries_a_plane(points: [Point], refined: Refined, config: Config) -> bool {
+    if !refined.is_solved { return false }
+    let kept: u64 = 0
+    for weight in refined.weights {
+        if weight > config.kept_weight { kept += 1 }
+    }
+    kept >= config.plane_boxes_min && (relative_spread(points, refined.weights, config) ?? 0.0) >= config.plane_start_spread_min
+}
+
+@derive(Copy)
+struct Contest {
+    is_ambiguous: bool
+    is_flatter_used: bool
+    rival_distance: f64
+}
+
+priv fn compare_rivals(points: [Point], used: Refined, choice: PlaneChoice, config: Config) -> Contest {
+    let best_distance = sky_separation(points, refine_plane(points, choice.best, config).sky, used.sky)
+    let rival_distance = best_distance
+    for rival in choice.rivals {
+        let refined = refine_plane(points, rival, config)
+        if refined.is_solved { rival_distance = std.f64.max(rival_distance, sky_separation(points, refined.sky, used.sky)) }
+    }
+    let limit = config.rival_separation_quiet_noise
+    Contest { is_ambiguous: rival_distance > limit, is_flatter_used: best_distance > limit, rival_distance }
+}
+
+priv fn sky_separation(points: [Point], a: Sky, b: Sky) -> f64 {
+    let most: f64 = 0.0
+    for point in points { most = std.f64.max(most, (a.at(point.u, point.v) - b.at(point.u, point.v)).abs()) }
+    most
+}
+
+priv fn flat_sky(points: [Point], weights: [f64], config: Config) -> Option<Sky> {
+    let .Some(plane) = fit_plane(points, weights, config) else { return .None }
+    .Some(.Flat(plane))
+}
+
+priv fn let_down(kept: u64, spread: f64, config: Config) -> Option<str> {
+    if kept < config.surface_boxes_min { return .Some("too few sky boxes for a curved surface") }
+    if spread < config.surface_spread_min { return .Some("the sky boxes cover too narrow a part of the frame for a curved surface") }
+    .None
+}
+
+priv fn constant_level(boxes: [SkyBox], usable_levels: [f64], config: Config) -> Option<f64> {
+    if !usable_levels.is_empty() { return quantile(usable_levels.to_vec(), config.hug_quantile) }
+    let any: Vec<f64> = []
+    for sky in boxes {
+        if sky.kept_pixels > 0 { any.push(sky.level) }
+    }
+    median(move any)
+}
+
+priv fn kept_boxes(used_boxes: [u64], weights: [f64], config: Config) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for i in 0..weights.len() {
+        if weights[i] > config.kept_weight { kept.push(used_boxes[i]) }
+    }
+    kept
+}
+
+priv fn heights_at(sky: Sky, points: [Point]) -> Vec<f64> {
+    let heights: Vec<f64> = Vec.with_capacity(points.len())
+    for point in points { heights.push(sky.at(point.u, point.v)) }
+    heights
+}
+
+priv fn refine(points: [Point], move start: Sky, start_scatter: f64, rule: ScatterRule, config: Config, fit: ([f64]) -> Option<Sky>) -> Refined {
+    let floor = scatter_floor(points, config)
+    let sky = start
+    let heights = heights_at(sky, points)
+    let scatter = start_scatter
+    let rounds: u64 = 0
+    let is_settled = false
+    let is_solved = true
+    while rounds < config.fit_rounds && !is_settled {
+        let weights = weigh(points, heights, scatter, config)
+        let next: Option<Sky> = fit(weights.view_of())
+        let .Some(next_sky) = next else {
+            is_solved = false
+            break
+        }
+        let next_heights = heights_at(next_sky, points)
+        let moved: f64 = 0.0
+        for i in 0..points.len() {
+            if !next_heights[i].is_finite() { is_solved = false }
+            moved = std.f64.max(moved, (next_heights[i] - heights[i]).abs())
+        }
+        if !is_solved { break }
+        let measured = std.f64.max(scatter_below(points, next_heights, weights, config) ?? scatter, floor)
+        scatter = match rule {
+            .Narrows => std.f64.min(scatter, measured),
+            .Follows => measured,
+            .Stays => scatter,
+        }
+        sky = next_sky
+        heights = next_heights
+        rounds += 1
+        is_settled = moved < config.settle_of_scatter_floor * floor
+    }
+    Refined { sky, weights: weigh(points, heights, scatter, config), scatter, rounds, is_settled, is_solved }
+}
+
+priv fn weigh(points: [Point], heights: [f64], scatter: f64, config: Config) -> Vec<f64> {
+    let weights: Vec<f64> = Vec.with_capacity(points.len())
+    for i in 0..points.len() {
+        let unit = std.f64.max(scatter, config.scatter_floor_box_errors * points[i].error)
+        weights.push(weight((points[i].height - heights[i]) / unit, config))
+    }
+    weights
+}
+
+pub fn weight(above: f64, config: Config) -> f64 {
+    if above < -config.low_limit_scatter { return config.low_limit_scatter / -above }
+    if above <= 1.0 { return 1.0 }
+    if above >= config.tolerance_scatter { return 0.0 }
+    let faded = (above - 1.0) / (config.tolerance_scatter - 1.0)
+    let left = 1.0 - faded * faded
+    left * left
+}
+
+priv fn scatter_below(points: [Point], heights: [f64], weights: [f64], config: Config) -> Option<f64> {
+    let depths: Vec<f64> = []
+    for i in 0..points.len() {
+        if weights[i] > config.kept_weight && points[i].height < heights[i] { depths.push(heights[i] - points[i].height) }
+    }
+    if depths.len() < config.scatter_boxes_min { return .None }
+    let .Some(typical) = median(move depths) else { return .None }
+    .Some(GAUSSIAN_SPREAD_OF_MEDIAN_DEVIATION * typical)
+}

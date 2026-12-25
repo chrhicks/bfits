@@ -1,0 +1,258 @@
+namespace bfits.stack_tests
+
+const WIDTH: u64 = bfits.night_sky.WIDTH
+const HEIGHT: u64 = bfits.night_sky.HEIGHT
+
+priv fn streak(mut levels: Vec<f64>) {
+    for x in 0..WIDTH {
+        for thick in 0u64..3 { levels[(60 + x / 2 + thick) * WIDTH + x] += 4000.0 }
+    }
+}
+
+priv fn cosmic_rays(mut levels: Vec<f64>, seed: u64) {
+    let dice = std.rand.seeded(seed)
+    for _ in 0..300 { levels[(dice.unit() * (WIDTH * HEIGHT).to_f64()).to_u64()] += 6000.0 }
+}
+
+const POSES: [[f64; 3]; 12] = [[0.0, 0.0, 0.0], [0.0, 3.37, -2.61], [0.3, -1.2, 4.4], [-0.2, 5.5, 1.25], [180.0, 6.3, -3.7], [179.8, -2.4, 2.9], [0.1, 0.5, 0.5], [180.1, 1.1, 7.7], [0.0, -6.6, 0.3], [0.0, 2.25, 2.75], [-0.4, 0.0, -5.5], [0.0, 1.5, -1.5]]
+
+pub fn night(dir: std.r#test.TempDir, count: u64) -> bfits.night_sky.Night needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stars = bfits.night_sky.stars(5)
+    let lights: Vec<str> = []
+    for k in 0..count {
+        let pose = POSES[k]
+        let levels = bfits.night_sky.exposed(bfits.night_sky.seen(stars, bfits.night_sky.turned(pose[0], pose[1], pose[2])), if k == 6 { 0.8 } else { 1.0 })
+        if k == 3 { streak(mut levels) }
+        cosmic_rays(mut levels, 700 + k)
+        lights.push(bfits.night.write(dir, "lights/l${k + 10}.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, bfits.night.shaken(bfits.night_sky.heated(levels), bfits.night_sky.NOISE, 40 + k))?)
+    }
+    bfits.night_sky.Night { root: dir.path(), lights, calibration: bfits.night_sky.calibrate(dir)? }
+}
+
+priv fn both(root: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read("$root/$name.fit")?
+    for byte in std.sys.Fs.read("$root/$name.json")? { bytes.push(byte) }
+    bytes
+}
+
+priv fn report(root: str, name: str) -> bfits.stack_report.Report needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    std.json.decode_bytes<bfits.stack_report.Report>(std.sys.Fs.read("$root/$name.json")?)?
+}
+
+priv fn sound(picture: bfits.night_sky.Picture) -> bool {
+    for i in 0..(picture.bytes.len() - 2880) / 4 {
+        if picture.bytes[2880 + i * 4] & 0x7f == 0x7f && picture.bytes[2881 + i * 4] & 0x80 == 0x80 { return false }
+    }
+    true
+}
+
+test "a whole night becomes one clean picture, whatever the threads and memory" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = night(dir, 12)?
+        let root = night.root.clone()
+        let first = night.lights[0].clone()
+        assert bfits.run(night.command("a.fit", ["--json", "$root/a.json", "--preview", "$root/a.png", "--ref", first.clone(), "--threads", "1"])) == 0
+        let picture = bfits.night_sky.read("$root/a.fit")?
+        assert picture.bytes.len() == (2880 + WIDTH * HEIGHT * 12 + 2879) / 2880 * 2880
+        assert sound(picture)
+        let found = report(root, "a")?
+        assert found.stacked == 12
+        assert found.calibration.darks[0].flagged_pixels == 5
+        for k in 0u64..12 {
+            let pose = POSES[k]
+            let frame = found.frames[k]
+            let h = frame.homography ?? []
+            let map = bfits.align.Homography.new(WIDTH, HEIGHT, [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]])
+            let truth = bfits.night_sky.turned(pose[0], pose[1], pose[2])
+            let sum: f64 = 0.0
+            for i in 0u64..100 {
+                let a = map.apply((i % 10).to_f64() * 71.0, (i / 10).to_f64() * 56.0)
+                let b = truth.apply((i % 10).to_f64() * 71.0, (i / 10).to_f64() * 56.0)
+                sum += (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)
+            }
+            assert (sum / 100.0).sqrt() < 0.05
+            assert ((frame.gain ?? 0.0) - (if k == 6 { 1.25 } else { 1.0 })).abs() < 0.0125
+        }
+        let stars = bfits.night_sky.stars(5)
+        let light = bfits.night_sky.seen(stars, bfits.night_sky.turned(0.0, 0.0, 0.0))
+        let shades = [bfits.night_sky.dimming(i) for i in 0..WIDTH * HEIGHT]
+        std.slice.sort_f64(mut shades)
+        let usual = shades[shades.len() / 2]
+        for colour in 0u64..3 {
+            let worst: f64 = 0.0
+            let sum: f64 = 0.0
+            let count: f64 = 0.0
+            for y in 40..HEIGHT - 40 {
+                for x in 40..WIDTH - 40 {
+                    if light[y * WIDTH + x] < 0.01 {
+                        let off = picture.planes[colour][y * WIDTH + x] - usual * bfits.night_sky.SKY[colour]
+                        worst = std.f64.max(worst, off.abs())
+                        sum += off
+                        count += 1.0
+                    }
+                }
+            }
+            assert (sum / count).abs() < 2.0
+            assert worst < 25.0
+            for star in stars {
+                if star.x > 40.0 && star.x < 600.0 && star.y > 40.0 && star.y < 470.0 && star.height > 1500.0 {
+                    let whole: f64 = 0.0
+                    for i in 0u64..289 {
+                        let at = (star.y.to_u64() + i / 17 - 8) * WIDTH + star.x.to_u64() + i % 17 - 8
+                        whole += picture.planes[colour][at] - usual * bfits.night_sky.SKY[colour] - sum / count
+                    }
+                    assert (whole / (usual * star.height * 2.0 * std.f64.PI * 1.6 * 1.6) - 1.0).abs() < 0.03
+                }
+            }
+        }
+        let wanted = both(root, "a")?
+        let ways: Vec<Vec<str>> = [["--threads", "4"], ["--threads", "8", "--files", "1"], ["--threads", "3", "--max-mem", "28"]]
+        for way in ways {
+            let more = way.clone()
+            for word in ["--json", "$root/b.json", "--ref", first.clone()] { more.push(word.clone()) }
+            assert bfits.run(night.command("b.fit", more)) == 0
+            assert both(root, "b")? == wanted
+        }
+        assert bfits.run(night.command("c.fit", ["--max-mem", "20"])) == 2
+        assert !std.sys.Fs.exists("$root/c.fit")?
+        let names = std.sys.Fs.list(root)?
+        assert names.len() == 9
+    }
+}
+
+test "a wrong field is left out and named" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = night(dir, 4)?
+        let root = night.root.clone()
+        let other = bfits.night_sky.exposed(bfits.night_sky.seen(bfits.night_sky.stars(99), bfits.night_sky.turned(0.0, 0.0, 0.0)), 1.0)
+        night.lights.push(bfits.night.write(dir, "lights/wrong.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, bfits.night.shaken(other, 8.0, 77))?)
+        night.lights.push(bfits.night.write(dir, "lights/blank.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, bfits.night.shaken(bfits.night.even(WIDTH, HEIGHT, 800.0), 8.0, 78))?)
+        std.sys.Fs.write_atomic("$root/lights/broken.fits", "not a FITS file")?
+        night.lights.push("$root/lights/broken.fits")
+        assert bfits.run(night.command("w.fit", ["--json", "$root/w.json", "--ref", night.lights[4].clone()])) == 0
+        assert report(root, "w")?.stacked == 1
+        assert report(root, "w")?.notes[0].contains("do not match")
+        assert bfits.run(night.command("a.fit", ["--json", "$root/a.json", "--ref", night.lights[0].clone()])) == 0
+        let found = report(root, "a")?
+        assert found.notes.is_empty()
+        assert found.stacked == 4
+        assert found.excluded == 3
+        assert found.frames[4].reason == .Some("no-match")
+        assert found.frames[5].reason == .Some("no-match")
+        assert found.frames[6].reason == .Some("unreadable")
+    }
+}
+
+test "saved transforms give the same bytes, and re-apply the error limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = night(dir, 6)?
+        let root = night.root.clone()
+        assert bfits.run(night.command("a.fit", ["--json", "$root/a.json", "--save-transforms", "$root/t.json"])) == 0
+        assert report(root, "a")?.stacked == 6
+        assert bfits.run(night.command("b.fit", ["--json", "$root/b.json", "--load-transforms", "$root/t.json", "--save-transforms", "$root/u.json"])) == 0
+        assert both(root, "b")? == both(root, "a")?
+        assert std.sys.Fs.read("$root/t.json")? == std.sys.Fs.read("$root/u.json")?
+
+        assert bfits.run(night.command("strict.fit", ["--json", "$root/strict.json", "--max-rms", "0.00001", "--save-transforms", "$root/strict-t.json"])) == 0
+        let strict = report(root, "strict")?
+        assert strict.stacked == 1
+        assert (strict.frames.any { frame => frame.reason == .Some("high-rms") })
+        assert bfits.run(night.command("loose.fit", ["--json", "$root/loose.json", "--load-transforms", "$root/strict-t.json"])) == 0
+        assert both(root, "loose")? == both(root, "a")?
+
+        let fewer = night.command("d.fit", ["--json", "$root/d.json", "--load-transforms", "$root/t.json"])
+        let dropped = [word.clone() for word in fewer if !word.ends_with("l12.fits")]
+        assert bfits.run(dropped) == 0
+        assert report(root, "d")?.stacked == 5
+        assert report(root, "d")?.notes.is_empty()
+    }
+}
+
+test "transforms measured another way are not reused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = night(dir, 3)?
+        let root = night.root.clone()
+        assert bfits.run(night.command("a.fit", ["--save-transforms", "$root/t.json"])) == 0
+        let ways: Vec<Vec<str>> = [["--hot-sigma", "9"], ["--cal-sigma-low", "4"], ["--cal-sigma-high", "4"], ["--dark-temp-tolerance", "3"], ["--snr", "21"], ["--saturation", "59000"], ["--hot-fraction", "0.5"]]
+        for way in ways {
+            let more = way.clone()
+            for word in ["--json", "$root/b.json", "--load-transforms", "$root/t.json"] { more.push(word.clone()) }
+            assert bfits.run(night.command("b.fit", more)) == 0
+            let notes = report(root, "b")?.notes
+            assert notes.len() == 1
+            assert notes[0].contains("not used")
+            assert !notes[0].contains(root)
+        }
+        assert bfits.run(night.command("fresh.fit", ["--json", "$root/fresh.json", "--sigma-low", "2.5"])) == 0
+        assert bfits.run(night.command("kept.fit", ["--json", "$root/kept.json", "--sigma-low", "2.5", "--load-transforms", "$root/t.json"])) == 0
+        assert both(root, "kept")? == both(root, "fresh")?
+
+        bfits.night.write(dir, "flats/f0.fits", bfits.night.taken("Flat Field", 0.5), WIDTH, bfits.night.shaken(bfits.night.even(WIDTH, HEIGHT, 9000.0), 60.0, 5))?
+        assert bfits.run(night.command("c.fit", ["--json", "$root/c.json", "--load-transforms", "$root/t.json"])) == 0
+        assert report(root, "c")?.notes[0].contains("not used")
+
+        std.sys.Fs.write_atomic("$root/t.json", "{}")?
+        assert bfits.run(night.command("e.fit", ["--load-transforms", "$root/t.json"])) == 2
+        assert bfits.run(night.command("e.fit", ["--load-transforms", "$root/none.json"])) == 2
+        assert !std.sys.Fs.exists("$root/e.fit")?
+    }
+}
+
+priv fn relabelled(path: str, card: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let at: u64 = 0
+    while bytes[at..at + 4] != b"END " { at += 80 }
+    for i in 0..card.len() { bytes[at + i] = card[i] }
+    for i in 0u64..3 { bytes[at + 80 + i] = b"END"[i] }
+    bytes
+}
+
+test "ignoring filters stacks unlabelled lights with labelled flats, pixel for pixel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = night(dir, 3)?
+        let root = night.root.clone()
+        assert bfits.run(night.command("a.fit", ["--json", "$root/a.json"])) == 0
+        assert bfits.run(night.command("same.fit", ["--json", "$root/same.json", "--ignore-filter", "--save-transforms", "$root/t.json"])) == 0
+        assert both(root, "same")? == both(root, "a")?
+        assert bfits.run(night.command("kept.fit", ["--json", "$root/kept.json", "--load-transforms", "$root/t.json"])) == 0
+        assert both(root, "kept")? == both(root, "a")?
+        for k in 0u64..6 {
+            let path = "$root/flats/f$k.fits"
+            std.sys.Fs.write_atomic(path, relabelled(path, b"FILTER  = 'None'"))?
+        }
+        assert bfits.run(night.command("refused.fit", [])) == 2
+        assert !std.sys.Fs.exists("$root/refused.fit")?
+        assert bfits.run(night.command("b.fit", ["--json", "$root/b.json", "--ignore-filter"])) == 0
+        assert both(root, "b")? == both(root, "a")?
+        assert bfits.run(night.command("changed.fit", ["--json", "$root/changed.json", "--ignore-filter", "--load-transforms", "$root/t.json"])) == 0
+        assert report(root, "changed")?.notes[0].contains("not used")
+    }
+}
+
+test "flat and empty pictures stay finite in every mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let one = bfits.night.write(dir, "l/a.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, bfits.night.even(WIDTH, HEIGHT, 700.0))?
+        for scale in ["stars", "mad", "none"] {
+            for range in ["fixed", "minmax"] {
+                assert bfits.run(["stack", one.clone(), "--out", "$root/a.fit", "--json", "$root/a.json", "--preview", "$root/a.png", "--scale", scale.clone(), "--output-norm", range.clone(), "--rgb-equal", "--ref", one.clone()]) == 0
+                let picture = bfits.night_sky.read("$root/a.fit")?
+                assert sound(picture)
+                assert (picture.planes[1][100 * WIDTH + 100] - 700.0).abs() < 0.01
+                if range == "minmax" { assert bfits.night_sky.number(picture.value("ADUSCALE")) == 1.0 }
+            }
+        }
+    }
+}

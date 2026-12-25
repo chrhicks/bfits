@@ -1,0 +1,7 @@
+.blood/
+packages/*/.blood/
+/bfits
+/bfits.new
+packages/bfits-bg/bfits-bg
+bench/
+docs/

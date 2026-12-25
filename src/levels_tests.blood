@@ -1,0 +1,54 @@
+namespace bfits.levels
+
+fn counted(values: Vec<u64>) -> Vec<u32> {
+    let hist = Vec.filled<u32>(bfits.kernel.LEVELS, 0)
+    for value in values { hist[value] += 1 }
+    hist
+}
+
+test "the two middles" {
+    let hist = counted([10, 10, 20, 40])
+    assert median(hist, .Lower) == 10
+    assert median(hist, .Upper) == 20
+    assert median(counted([3, 1, 2]), .Lower) == 2
+    assert median(counted([3, 1, 2]), .Upper) == 2
+}
+
+test "spreads" {
+    assert spread(counted([10, 10, 20, 40]), .Upper).mad == 10
+    assert spread(counted([10, 10, 20, 40]), .Lower).mad == 0
+    assert spread(counted([0, 0, 65535]), .Upper).mad == 0
+    assert spread(counted([0, 65535, 65535, 65535]), .Upper).mad == 0
+    assert spread(counted([0, 1, 65534, 65535]), .Upper).mad == 65533
+}
+
+test "noise averages the middle two sites" {
+    let sites: Vec<u32> = []
+    for mad in [30u64, 23, 24, 30] {
+        for n in counted([500 - mad, 500, 500 + mad]) { sites.push(n) }
+    }
+    assert bfits.report.number(site_noise(sites), 1) == "40"
+    assert bfits.report.number(mono_noise(counted([493, 500, 507])), 1) == "10.4"
+}
+
+test "the median becomes the target" {
+    let spreading = counted([1000 + i % 41 for i in 0..4100])
+    let table = curve(spreading, 2.8, 0.25)
+    assert table[1020] == 64
+    assert table[0] == 0
+    assert table[65535] == 255
+    for level in 1..65536 { assert table[level] >= table[level - 1] }
+    assert curve(spreading, 2.8, 0.4)[1020] == 102
+}
+
+test "a saturated plane is black" {
+    let table = curve(counted([65535, 65535]), 2.8, 0.25)
+    assert table[65535] == 0
+}
+
+test "a constant plane" {
+    let table = curve(counted([700, 700, 700]), 2.8, 0.25)
+    assert table[699] == 0
+    assert table[700] == 0
+    assert table[701] == 255
+}

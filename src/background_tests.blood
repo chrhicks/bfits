@@ -1,0 +1,196 @@
+namespace bfits.background_tests
+
+const WIDTH: u64 = 480
+const HEIGHT: u64 = 320
+const PLANES: u64 = 3
+const SKY: f64 = 0.1
+const SLOPE: f64 = 0.02
+const NOISE: f64 = 0.001
+
+struct Said { code: u8, out: str, err: str }
+
+priv fn say(words: Vec<str>) -> Said needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = bfits.run(words)
+        Said { code, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+priv fn background(root: str, line: str) -> Vec<str> {
+    let words: Vec<str> = ["background"]
+    for word in line.split(" ") {
+        let is_file = word.ends_with(".fits") || word.ends_with(".png") || word.ends_with(".json")
+        words.push(if is_file { "$root/$word" } else { word.clone() })
+    }
+    words
+}
+
+priv fn tilted(is_curved: bool) -> Vec<u8> {
+    let out = bfits.scene.header([
+        "SIMPLE  =                    T", "BITPIX  =                  -32", "NAXIS   =                    3", "NAXIS1  = $WIDTH", "NAXIS2  = $HEIGHT",
+        "NAXIS3  = $PLANES", "ROWORDER= 'TOP-DOWN'", "OBJECT  = 'M 42'", "SITELAT = 33.45", "OBSERVER= 'Planted Person'",
+    ])
+    let dice = std.rand.seeded(42)
+    for plane in 0..PLANES {
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let across = x.to_f64() / WIDTH.to_f64() - 0.5
+                let down = y.to_f64() / HEIGHT.to_f64() - 0.5
+                let glow = if is_curved { -SLOPE * (across * across + down * down) } else { SLOPE * across * (plane + 1).to_f64() }
+                let bits = (SKY * (plane + 1).to_f64() + glow + NOISE * dice.normal()).to_f32().to_bits()
+                for shift in [24u32, 16, 8, 0] { out.push((bits >> shift & 255).to_u8()) }
+            }
+        }
+    }
+    while out.len() % 2880 != 0 { out.push(0) }
+    out
+}
+
+priv fn level(file: [u8], plane: u64, left: u64, top: u64) -> f64 fails { bfits_bg.Refusal } {
+    let frame = bfits_bg.read_frame(bfits_bg.read_header(file)?, file.len())?
+    let sum: f64 = 0.0
+    for y in top..top + 40 {
+        for x in left..left + 40 { sum += bfits_bg.sample_at(file, frame.row_at(plane, y) + x * 4).to_f64() }
+    }
+    sum / 1600.0
+}
+
+priv fn widest_gap(file: [u8]) -> f64 fails { bfits_bg.Refusal } {
+    let lowest = std.f64.INFINITY
+    let highest = std.f64.NEG_INFINITY
+    for plane in 0..PLANES {
+        for place in [(0u64, 0u64), (WIDTH - 40, 0), (0, HEIGHT - 40), (WIDTH - 40, HEIGHT - 40), (WIDTH / 2, HEIGHT / 2)] {
+            let found = level(file, plane, place.0, place.1)?
+            lowest = std.f64.min(lowest, found)
+            highest = std.f64.max(highest, found)
+        }
+    }
+    highest - lowest
+}
+
+test "background shares the version of bfits and lists its options" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert say(["--version"])?.out.trim() == bfits_bg.PROGRAM_VERSION
+        assert say(["--help"])?.out.contains("background")
+        let help = say(["background", "--help"])?
+        assert help.code == 0
+        for option in ["-o, --out, --output", "--mode", "--overwrite", "--json", "--model", "--preview", "--sky-level", "--threads", "--boxes", "--box-size", "--smoothing", "--tolerance"] { assert help.out.contains(option) }
+        for gone in ["--benchmark", "bfits-bg"] { assert !help.out.contains(gone) }
+    }
+}
+
+test "both modes flatten the sky and give all colours one level" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        for mode in ["gradient", "uneven"] {
+            let input = tilted(mode == "uneven")
+            std.sys.Fs.write_atomic("$root/in.fits", input)?
+            assert widest_gap(input)? > 0.2
+            assert bfits.run(background(root, "in.fits --mode $mode --out $mode.fits --threads 2")) == 0
+            let flat = std.sys.Fs.read("$root/$mode.fits")?
+            assert widest_gap(flat)? < 0.003
+            assert std.sys.Fs.read("$root/in.fits")? == input
+            assert bfits.run(background(root, "in.fits --mode $mode -o one.fits --threads 1 --overwrite")) == 0
+            assert std.sys.Fs.read("$root/one.fits")? == flat
+            assert bfits.run(background(root, "in.fits --mode $mode --output long.fits --overwrite")) == 0
+            assert std.sys.Fs.read("$root/long.fits")? == flat
+        }
+        assert bfits.run(background(root, "in.fits --mode gradient --out kept.fits --sky-level preserve")) == 0
+        assert widest_gap(std.sys.Fs.read("$root/kept.fits")?)? > 0.15
+    }
+}
+
+test "the result, model, preview and report are written under the name of bfits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        std.sys.Fs.write_atomic("$root/in.fits", tilted(false))?
+        assert bfits.run(background(root, "in.fits --mode gradient --out out.fits --json out.json --model model.fits --preview out.png --boxes 20 --box-size 16 --tolerance 4")) == 0
+        for name in ["out.fits", "model.fits"] {
+            let file = std.sys.Fs.read("$root/$name")?
+            assert file.len() % 2880 == 0
+            assert bfits.fits.text(file, "PROGRAM")? == Option.Some("bfits 0.4.0")
+            let cards = file[0..2880].to_vec().to_str()?
+            for secret in ["SITELAT", "33.45", "Planted", root.clone()] { assert !cards.contains(secret) }
+        }
+        let picture = image.png_decode(std.sys.Fs.read("$root/out.png")?, image.Caps.default(), .Libpng)?
+        assert picture.w == 120 && picture.h == 80
+        let report = std.sys.Fs.read_text("$root/out.json")?
+        for part in ["\"schemaVersion\":2,\"program\":\"bfits\",\"version\":\"0.4.0\"", "\"mode\":\"gradient\"", "\"boxes\":20", "\"boxSize\":16", "\"tolerance\":4"] { assert report.contains(part) }
+        assert !report.contains(root)
+        let shown = say(background(root, "in.fits --mode uneven --smoothing 0.4 --out shown.fits --json -"))?
+        assert shown.code == 0
+        assert shown.out.starts_with("{\"schemaVersion\":2") && shown.out.ends_with("}\n")
+        assert shown.out.contains("\"smoothing\":0.4")
+        assert shown.err.contains("bfits: plane 1:") && !shown.err.contains("bfits-bg")
+    }
+}
+
+test "background refuses unsafe paths and bad settings with code 2" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let input = tilted(false)
+        std.sys.Fs.write_atomic("$root/in.fits", input)?
+        std.sys.Fs.write_atomic("$root/taken.fits", "old")?
+        std.sys.Fs.symlink("$root/in.fits", "$root/link.fits")?
+        std.sys.Fs.symlink("$root/taken.fits", "$root/to-taken.fits")?
+        let before = std.sys.Fs.list(root)?.len()
+        let refused: Vec<(str, str)> = [
+            ("in.fits --out in.fits --overwrite", "--out is the input file"),
+            ("in.fits --out link.fits --overwrite", "--out is the input file"),
+            ("in.fits --out taken.fits", "the --out file already exists. Add --overwrite"),
+            ("in.fits --out new.fits --json taken.fits", "the --json file already exists"),
+            ("in.fits --out new.fits --json in.fits --overwrite", "--json is the input file"),
+            ("in.fits --out new.fits --model new.fits", "--out and --model are the same file"),
+            ("in.fits --out new.fits --preview same.png --json same.png", "--preview and --json are the same file"),
+            ("in.fits --out missing/new.fits", "the folder for --out does not exist"),
+            ("in.fits --out -", "Only --json writes to stdout"),
+            ("in.fits --out new.fits --threads 0", "--threads"),
+            ("in.fits --out new.fits --boxes 7", "--boxes"),
+            ("in.fits --out new.fits --box-size 17", "--box-size"),
+            ("in.fits --out new.fits --tolerance 1", "--tolerance"),
+            ("in.fits --out new.fits --mode gradient --smoothing 0.5", "--smoothing"),
+            ("in.fits --out new.fits --mode other", "other"),
+            ("in.fits --out new.fits --output other.fits", "multiple times"),
+            ("in.fits --out new.fits --benchmark new.json", "--benchmark"),
+            ("in.fits", "--out"),
+            ("taken.fits --out new.fits", "bfits: "),
+        ]
+        for way in refused {
+            let said = say(background(root, way.0))?
+            assert said.code == 2
+            assert said.err.contains(way.1)
+        }
+        assert std.sys.Fs.list(root)?.len() == before
+        assert std.sys.Fs.read("$root/in.fits")? == input
+        assert std.sys.Fs.read_text("$root/taken.fits")? == "old"
+        assert bfits.run(background(root, "in.fits --out to-taken.fits --overwrite")) == 0
+        assert std.sys.Fs.lstat("$root/to-taken.fits")?.kind is .Symlink
+        assert std.sys.Fs.read("$root/taken.fits")?.len() == input.len()
+    }
+}
+
+test "background ends with code 1 when a file can't be read or an extra can't be made" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let absent = say(background(root, "absent.fits --out new.fits"))?
+        assert absent.code == 1
+        assert absent.err.contains("No result file was written")
+        assert std.sys.Fs.list(root)?.is_empty()
+        let tiny = bfits.scene.header(["SIMPLE  =                    T", "BITPIX  =                  -32", "NAXIS   =                    2", "NAXIS1  = 3", "NAXIS2  = 3"])
+        for _ in 0..2880 { tiny.push(0) }
+        std.sys.Fs.write_atomic("$root/tiny.fits", tiny)?
+        let partial = say(background(root, "tiny.fits --out new.fits --preview new.png"))?
+        assert partial.code == 1
+        assert partial.err.contains("the result file is complete, but --preview failed")
+        assert std.sys.Fs.exists("$root/new.fits")?
+        assert !std.sys.Fs.exists("$root/new.png")?
+    }
+}

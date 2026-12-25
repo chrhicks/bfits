@@ -1,0 +1,102 @@
+namespace bfits_bg
+
+pub struct OutputPlace {
+    label: str
+    path: str
+    file: Option<std.sys.FileId>
+    exists: bool
+}
+
+pub struct OutputPlaces {
+    result: OutputPlace
+    preview: Option<OutputPlace>
+    model: Option<OutputPlace>
+    report: Option<OutputPlace>
+}
+
+pub fn guard_paths(options: Background) -> OutputPlaces needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let input = path_text("the input", options.input)?
+    let input_path = std.path.resolve(input)?
+    let input_file = std.sys.Fs.stat_follow_os(options.input)?.file_id()
+    let result = place_for("--out", options.out)?
+    let preview = optional_place("--preview", options.preview)?
+    let model = optional_place("--model", options.model)?
+    let report = if options.json is .Some(path) && path.is_dash() { Option<OutputPlace>.None } else { optional_place("--json", options.json)? }
+    let places: Vec<OutputPlace> = [result.clone()]
+    for extra in [preview.clone(), model.clone(), report.clone()] {
+        if extra is .Some(place) { places.push(place.clone()) }
+    }
+    for i in 0..places.len() {
+        let place = places[i]
+        if place.path == input_path || same_file(place.file, input_file) { fail Refusal { reason: "${place.label} is the input file. The input is never replaced" } }
+        for j in 0..i {
+            if places[j].path == place.path || same_file(places[j].file, place.file) { fail Refusal { reason: "${places[j].label} and ${place.label} are the same file" } }
+        }
+    }
+    for place in places {
+        if place.exists && !options.overwrite { fail Refusal { reason: "the ${place.label} file already exists. Add --overwrite to replace it" } }
+    }
+    OutputPlaces { result, preview, model, report }
+}
+
+priv fn same_file(a: Option<std.sys.FileId>, b: Option<std.sys.FileId>) -> bool {
+    let .Some(left) = a else { return false }
+    let .Some(right) = b else { return false }
+    left.dev == right.dev && left.low == right.low && left.high == right.high
+}
+
+priv fn path_text(label: str, path: std.path.OsPath) -> str fails { Refusal } {
+    path.to_str() catch { std.Malformed { .. } => fail Refusal { reason: "$label path is not valid UTF-8" } }
+}
+
+priv fn optional_place(label: str, path: Option<std.path.OsPath>) -> Option<OutputPlace> needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let .Some(given) = path else { return .None }
+    .Some(place_for(label, given)?)
+}
+
+priv fn place_for(label: str, path: std.path.OsPath) -> OutputPlace needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    if path.is_dash() { fail Refusal { reason: "$label can't be -. Only --json writes to stdout" } }
+    let text = path_text(label, path)?
+    if text.is_empty() || text.ends_with("/") { fail Refusal { reason: "$label needs a file name" } }
+    let entry = try std.sys.Fs.lstat(text)
+    match entry {
+        .Ok(_) => existing_place(label, path, text)?,
+        .Err(e) => {
+            if !(e.kind is .NotFound) { fail Refusal { reason: "$label can't be used: ${io_reason(e.kind)}" } }
+            new_place(label, text)?
+        },
+    }
+}
+
+priv fn existing_place(label: str, path: std.path.OsPath, text: str) -> OutputPlace needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let target = try std.sys.Fs.stat_follow_os(path)
+    let .Ok(found) = target else { fail Refusal { reason: "$label is a link that points to nothing" } }
+    if !(found.kind is .File) { fail Refusal { reason: "$label exists and is not a plain file" } }
+    OutputPlace { label: label.clone(), path: std.path.resolve(text)?, file: found.file_id(), exists: true }
+}
+
+priv fn new_place(label: str, text: str) -> OutputPlace needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let given_parent = std.path.parent(text) ?? ""
+    let parent = if given_parent.is_empty() { "." } else { given_parent }
+    let folder = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(parent))
+    if !(folder is .Ok(found) && found.kind is .Dir) { fail Refusal { reason: "the folder for $label does not exist" } }
+    let name = std.path.file_name(text) catch { NotFound { .. } => fail Refusal { reason: "$label needs a file name" } }
+    OutputPlace { label: label.clone(), path: std.path.join(std.path.resolve(parent)?, name), file: .None, exists: false }
+}
+
+pub fn io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such file or folder",
+        .Denied => "permission denied",
+        .Exists => "it already exists",
+        .NotDir => "a part of the path is not a folder",
+        .IsDir => "it is a folder",
+        .Invalid => "the path or file is not valid",
+        .NotEmpty => "the folder is not empty",
+        .TimedOut => "it timed out",
+        .BrokenPipe => "the reader went away",
+        .UnexpectedEof => "the file ended early",
+        .WouldBlock => "it is busy",
+        .Other { code } => "system error $code",
+    }
+}

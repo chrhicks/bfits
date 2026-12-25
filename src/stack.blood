@@ -1,0 +1,342 @@
+namespace bfits.stack
+
+const SHAPE_SNR: f64 = 25.0
+const MOST_SHAPED: u64 = 300
+
+struct Choices {
+    settings: bfits.transforms.Settings
+    limits: bfits.winsor.Limits
+    scaling: bfits.normal.Scaling
+    range: bfits.picture.Range
+    max_rms: f64
+}
+
+struct Outcome {
+    report: bfits.stack_report.Report
+    costs: bfits.stack_report.Costs
+}
+
+struct Stacked {
+    stack: bfits.strips.Stack
+    frames: Vec<bfits.stack_report.Frame>
+    used: Vec<u64>
+    calibration: bfits.stack_report.Calibration
+    reference: str
+    reused: u64
+    notes: Vec<str>
+}
+
+pub fn run(args: bfits.Stack) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { cli.Usage } {
+    let choices = choices(args)?
+    let watch = bfits.timing.Watch.start()
+    try {
+        let done = produce(args, choices, mut watch)?
+        std.sys.Stdio.eprintln(done.report.summary())
+        if args.benchmark { std.sys.Stdio.eprintln(bfits.stack_report.benchmark(watch, done.costs)?) }
+        0
+    } catch {
+        bfits.paths.Refusal { reason } => fail cli.refuse(reason)
+        bfits.sets.Broken { reason } => failed(reason)
+        bfits.register.NoReference {} => failed("no light could be measured")
+        std.sys.IoError { kind, path } => failed("cannot write $path: $kind")
+        std.json.Bad { .. } => failed("cannot encode the result")
+    }
+}
+
+priv fn failed(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bfits: $reason")
+    1
+}
+
+priv fn choices(args: bfits.Stack) -> Choices fails { cli.Usage } {
+    if !args.bias.is_empty() && !args.dark_flats.is_empty() { fail cli.refuse("--bias and --dark-flats cannot be used together") }
+    if args.flats.is_empty() && !(args.bias.is_empty() && args.dark_flats.is_empty()) { fail cli.refuse("--dark-flats and --bias need --flats") }
+    if args.lights.is_empty() && args.list.is_none() { fail cli.refuse("no lights given") }
+    let threads = bfits.options.at_least_one("--threads", args.threads)?
+    bfits.options.at_least_one("--files", args.files)?
+    bfits.options.at_least_one("--max-mem", args.max_mem)?
+    let rules = bfits.cal.Rules {
+        limits: bfits.winsor.Limits { low: bfits.options.above_zero("--cal-sigma-low", args.cal_sigma_low)?, high: bfits.options.above_zero("--cal-sigma-high", args.cal_sigma_high)? },
+        hot_sigma: bfits.options.above_zero("--hot-sigma", args.hot_sigma)?,
+        threads,
+    }
+    Choices {
+        settings: bfits.transforms.Settings {
+            stars: bfits.options.limits(args.snr, SHAPE_SNR, MOST_SHAPED, args.saturation, args.hot_fraction)?,
+            rules,
+            temperature_tolerance: bfits.options.not_negative("--dark-temp-tolerance", args.dark_temp_tolerance)?,
+        },
+        limits: bfits.winsor.Limits { low: bfits.options.above_zero("--sigma-low", args.sigma_low)?, high: bfits.options.above_zero("--sigma-high", args.sigma_high)? },
+        scaling: match args.scale {
+            "stars" => bfits.normal.Scaling.Stars,
+            "mad" => bfits.normal.Scaling.Mad,
+            "none" => bfits.normal.Scaling.None,
+            _ => fail cli.refuse("--scale must be stars, mad or none"),
+        },
+        range: match args.output_norm {
+            "fixed" => bfits.picture.Range.Fixed,
+            "minmax" => bfits.picture.Range.Minmax,
+            _ => fail cli.refuse("--output-norm must be fixed or minmax"),
+        },
+        max_rms: bfits.options.above_zero("--max-rms", args.max_rms)?,
+    }
+}
+
+priv fn request(args: bfits.Stack) -> bfits.sets.Request needs { std.sys.Fs } fails { bfits.paths.Refusal } {
+    let lights = args.lights.clone()
+    if args.list is .Some(list) {
+        for path in bfits.paths.listed(list)? { lights.push(path.clone()) }
+    }
+    let reference: Option<bfits.paths.Source> = .None
+    if args.ref is .Some(path) {
+        let found = bfits.paths.sources([path.clone()])?
+        if found.len() != 1 || !found[0].named { fail bfits.paths.Refusal { reason: "--ref must be one file" } }
+        reference = .Some(found[0].clone())
+    }
+    let request = bfits.sets.Request {
+        lights: bfits.paths.sources(lights)?,
+        reference,
+        darks: bfits.paths.sources(args.darks)?,
+        flats: bfits.paths.sources(args.flats)?,
+        dark_flats: bfits.paths.sources(args.dark_flats)?,
+        bias: bfits.paths.sources(args.bias)?,
+        wants: bfits.sets.Wants { darks: !args.darks.is_empty(), flats: !args.flats.is_empty(), dark_flats: !args.dark_flats.is_empty(), bias: !args.bias.is_empty() },
+        temperature_tolerance: args.dark_temp_tolerance,
+        ignore_filter: args.ignore_filter,
+    }
+    let given = lights
+    let frames: Vec<bfits.paths.Source> = []
+    for paths in [args.darks.clone(), args.flats.clone(), args.dark_flats.clone(), args.bias.clone()] {
+        for path in paths { given.push(path.clone()) }
+    }
+    for path in [args.ref.clone(), args.list.clone(), args.load_transforms.clone()] {
+        if path is .Some(one) { given.push(one.clone()) }
+    }
+    for sources in [request.lights.clone(), request.darks.clone(), request.flats.clone(), request.dark_flats.clone(), request.bias.clone()] {
+        for source in sources { frames.push(source.clone()) }
+    }
+    let outputs: Vec<str> = [args.out.clone()]
+    for path in [args.json.clone(), args.preview.clone(), args.save_transforms.clone()] {
+        if path is .Some(one) { outputs.push(one.clone()) }
+    }
+    bfits.paths.protect_inputs(given, frames, outputs)?
+    request
+}
+
+priv fn need(night: bfits.sets.Night) -> bfits.budget.Need {
+    let largest = std.num.max(night.flats.len(), night.offsets.len())
+    for group in night.darks { largest = std.num.max(largest, group.shots.len()) }
+    let lights: u64 = 0
+    for light in night.lights { if light.excluded.is_none() { lights += 1 } }
+    bfits.budget.Need {
+        header: night.header,
+        lights,
+        dark_groups: night.darks.len(),
+        largest_set: std.num.max(largest, 1u64),
+        flat: !night.flats.is_empty(),
+        flat_offset: !night.offsets.is_empty(),
+    }
+}
+
+priv fn produce(args: bfits.Stack, choices: Choices, mut watch: bfits.timing.Watch) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken, bfits.register.NoReference, std.sys.IoError } {
+    let night = bfits.sets.arrange(request(args)?)?
+    let plan = bfits.budget.choose(need(night), args.threads, args.files, args.max_mem)?
+    watch.lap("open")
+    let done = stacked(args, choices, night, plan, mut watch)?
+    let bottom_up = night.header.bottom_up
+    let finish = bfits.picture.finish(mut done.stack.planes, done.stack.uncovered, choices.range, args.rgb_equal, plan.workers)
+    watch.lap("finish")
+    let facts = facts(night, done.used, finish)
+    bfits.fits_out.write(args.out, facts, done.stack.planes, bottom_up)?
+    watch.lap("write")
+    if args.preview is .Some(path) {
+        let png = try { image.png_encode(bfits.picture.preview(done.stack.planes, done.stack.uncovered, bottom_up, plan.workers))? } catch { _ => fail bfits.sets.Broken { reason: "cannot encode the preview" } }
+        std.sys.Fs.write_atomic(path, png)?
+        watch.lap("preview")
+    }
+    let costs = bfits.stack_report.Costs { plan, work: done.stack.work, reused: done.reused }
+    let report = report(args, facts, finish, move done)
+    if args.json is .Some(path) { std.sys.Fs.write_atomic(path, "${std.json.encode(report)}\n")? }
+    Outcome { report, costs }
+}
+
+priv fn stacked(args: bfits.Stack, choices: Choices, night: bfits.sets.Night, plan: bfits.budget.Plan, mut watch: bfits.timing.Watch) -> Stacked needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken, bfits.register.NoReference, std.sys.IoError } {
+    let settings = choices.settings
+    settings.rules.threads = plan.workers
+    let masters = bfits.cal.build(night, settings.rules)?
+    watch.lap("calibrate")
+    let measured = bfits.register.run(night, masters, bfits.register.Plan { settings, files: plan.files, threads: plan.workers, load: args.load_transforms.clone(), save: args.save_transforms.clone() }, mut watch)?
+    let notes = night.notes.clone()
+    for note in measured.notes { notes.push(note.clone()) }
+    let frames: Vec<bfits.stack_report.Frame> = []
+    let used: Vec<u64> = []
+    for i in 0..night.lights.len() {
+        let light = night.lights[i].clone()
+        if light.excluded.is_none() { light.excluded = objection(measured.lights[i], measured.unreadable[i], choices.max_rms) }
+        let frame = bfits.stack_report.Frame.of(light, measured.lights[i])
+        if light.stacked {
+            if light.excluded.is_none() { used.push(i) }
+            frame.used = light.excluded.is_none()
+            frames.push(move frame)
+        }
+    }
+    let unmatched: u64 = 0
+    for frame in frames { if frame.reason == .Some(bfits.sets.Exclusion.NoMatch.text()) { unmatched += 1 } }
+    if unmatched > used.len() { notes.push("$unmatched lights do not match the reference ${measured.reference_name}; if it is the odd one out, choose another with --ref") }
+    if used.is_empty() { fail bfits.sets.Broken { reason: "none of the lights can be used: ${reasons(frames)}" } }
+    let levels: Vec<bfits.normal.Levels> = []
+    let star_gains: Vec<Option<f64>> = []
+    let maps: Vec<bfits.align.Homography> = []
+    for i in used {
+        if measured.lights[i] is .Some(one) {
+            if one.found is .Some(found) {
+                levels.push(found.levels)
+                star_gains.push(found.star_gain)
+                maps.push(found.map)
+            }
+        }
+    }
+    let blends = bfits.normal.blends(choices.scaling, star_gains, levels, measured.reference)
+    let chosen: Vec<bfits.strips.Frame> = []
+    for k in 0..used.len() {
+        let light = night.lights[used[k]]
+        if light.shot is .Some(shot) {
+            chosen.push(bfits.strips.Frame { path: shot.path.clone(), name: light.name.clone(), header: shot.header, dark: light.dark, map: maps[k], blend: blends[k] })
+        }
+    }
+    let stack = bfits.strips.run(bfits.strips.Plan { frames: chosen, header: night.header, limits: choices.limits, tile_rows: plan.tile_rows, threads: plan.workers }, masters)?
+    watch.lap("stack")
+    let colours = stack.planes.len()
+    let k: u64 = 0
+    for frame in mut frames {
+        if frame.used {
+            describe(mut frame, choices.scaling, blends[k], levels[k], star_gains[k].is_some(), colours)
+            let rejected: u64 = 0
+            for tally in stack.tallies { rejected += tally.rejected[k] }
+            frame.rejected_percent = .Some(bfits.stack_report.percent(rejected, stack.drawn[k] * colours))
+            if choices.scaling == .Stars && star_gains[k].is_none() { notes.push("too few matched stars to scale ${frame.name}; its gain is 1") }
+            k += 1
+        }
+    }
+    Stacked { stack, frames, used, calibration: calibration(night, masters), reference: measured.reference_name.clone(), reused: measured.reused, notes }
+}
+
+priv fn objection(measured: Option<bfits.transforms.Measured>, unreadable: bool, max_rms: f64) -> Option<bfits.sets.Exclusion> {
+    if unreadable { return .Some(.Unreadable) }
+    let .Some(one) = measured else { return .Some(.Unreadable) }
+    if one.failure is .Some(why) { return .Some(why) }
+    let .Some(found) = one.found else { return .Some(.NoMatch) }
+    if found.rms > max_rms { .Some(.HighRms) } else { .None }
+}
+
+priv fn reasons(frames: Vec<bfits.stack_report.Frame>) -> str {
+    let seen: Vec<str> = []
+    let list = ""
+    for frame in frames {
+        if frame.reason is .Some(reason) {
+            if !seen.contains(reason) {
+                list = if seen.is_empty() { reason.clone() } else { "$list, $reason" }
+                seen.push(reason.clone())
+            }
+        }
+    }
+    list
+}
+
+priv fn few(values: [f64; 3], colours: u64, decimals: u64) -> Vec<f64> { [bfits.stack_report.rounded(values[i], decimals) for i in 0..colours] }
+
+priv fn describe(mut frame: bfits.stack_report.Frame, scaling: bfits.normal.Scaling, blend: bfits.normal.Blend, levels: bfits.normal.Levels, has_star_gain: bool, colours: u64) {
+    frame.sky = .Some(few(levels.sky, colours, 3))
+    frame.noise = .Some(few(levels.noise, colours, 3))
+    frame.weight = .Some(few(blend.weight, colours, 6))
+    if scaling == .Mad { frame.colour_gains = .Some(few(blend.gain, colours, 6)) } else { frame.gain = .Some(bfits.stack_report.rounded(blend.gain[0], 6)) }
+    if scaling == .Stars { frame.gain_measured = .Some(has_star_gain) }
+}
+
+priv fn calibration(night: bfits.sets.Night, masters: bfits.cal.Masters) -> bfits.stack_report.Calibration {
+    let darks: Vec<bfits.stack_report.DarkGroup> = []
+    for i in 0..night.darks.len() {
+        let group = night.darks[i]
+        darks.push(bfits.stack_report.DarkGroup { frames: group.shots.len(), exposure_seconds: group.exposure, temperature: group.temperature, flagged_pixels: masters.flagged[i].count() })
+    }
+    bfits.stack_report.Calibration {
+        darks,
+        flats: night.flats.len(),
+        flat_exposure_seconds: if night.flats.is_empty() { .None } else { night.flats[0].labels.exposure },
+        flat_offset: match night.offset {
+            .None => "nothing",
+            .DarkFlats => "dark-flats",
+            .Bias => "bias",
+            .DarkGroup(_) => "darks",
+        },
+        flat_offset_frames: if night.offset is .DarkGroup(index) { night.darks[index].shots.len() } else { night.offsets.len() },
+    }
+}
+
+priv fn facts(night: bfits.sets.Night, used: Vec<u64>, finish: bfits.picture.Finish) -> bfits.fits_out.Facts {
+    let exposures: Vec<f64> = []
+    let facts = bfits.fits_out.Facts {
+        width: night.header.width,
+        height: night.header.height,
+        stacked: used.len(),
+        exposure: .None,
+        live: .None,
+        across_binning: .None,
+        down_binning: .None,
+        instrument: .None,
+        object: .None,
+        filter: .None,
+        scale: finish.scale,
+        pedestal: finish.pedestal,
+    }
+    if night.lights[used[0]].shot is .Some(shot) {
+        facts.across_binning = shot.labels.across_binning
+        facts.down_binning = shot.labels.down_binning
+        facts.instrument = shot.labels.instrument.clone()
+        facts.object = shot.labels.object.clone()
+        facts.filter = shot.labels.filter.clone()
+    }
+    for i in used {
+        if night.lights[i].shot is .Some(shot) {
+            if shot.labels.exposure is .Some(seconds) { exposures.push(seconds) }
+        }
+    }
+    if !exposures.is_empty() {
+        std.slice.sort_f64(mut exposures)
+        facts.exposure = .Some((exposures[(exposures.len() - 1) / 2] + exposures[exposures.len() / 2]) / 2.0)
+    }
+    if exposures.len() == used.len() {
+        let total: f64 = 0.0
+        for seconds in exposures { total += seconds }
+        facts.live = .Some(total)
+    }
+    facts
+}
+
+priv fn report(args: bfits.Stack, facts: bfits.fits_out.Facts, finish: bfits.picture.Finish, move done: Stacked) -> bfits.stack_report.Report {
+    let samples: u64 = 0
+    for n in done.stack.drawn { samples += n }
+    bfits.stack_report.Report {
+        program: bfits.fits_out.PROGRAM,
+        stacked: done.used.len(),
+        excluded: done.frames.len() - done.used.len(),
+        reference: done.reference,
+        exposure_seconds: facts.exposure,
+        live_seconds: facts.live,
+        scale: args.scale.clone(),
+        output_norm: args.output_norm.clone(),
+        calibration: done.calibration,
+        frames: done.frames,
+        rejected_low_percent: [bfits.stack_report.percent(tally.low, samples) for tally in done.stack.tallies],
+        rejected_high_percent: [bfits.stack_report.percent(tally.high, samples) for tally in done.stack.tallies],
+        coverage: bfits.stack_report.coverage(done.stack.coverage),
+        sky: [bfits.stack_report.rounded(level, 4) for level in finish.sky],
+        noise: [bfits.stack_report.rounded(sigma, 4) for sigma in finish.noise],
+        rgb_equal_shift: [bfits.stack_report.rounded(shift, 4) for shift in finish.shift],
+        adu_scale: facts.scale,
+        pedestal: facts.pedestal,
+        clamped_low: finish.clamped_low.clone(),
+        clamped_high: finish.clamped_high.clone(),
+        notes: done.notes,
+    }
+}

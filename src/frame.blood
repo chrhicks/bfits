@@ -1,0 +1,81 @@
+namespace bfits.frame
+
+pub struct Job {
+    pub stats: bool
+    pub stars: Option<bfits.stars.Limits>
+    pub preview: Option<bfits.preview.Tone>
+    pub threads: u64
+}
+
+pub struct Product {
+    pub stats: Option<bfits.report.Stats>
+    pub png: Option<Vec<u8>>
+    pub watch: bfits.timing.Watch
+}
+
+pub enum Failure {
+    Refused { refusal: bfits.fits.Refusal }
+    Unreadable { reason: str }
+    TooSmall { least: u64 }
+    NotEncoded
+}
+
+pub fn Failure.message(failure: Failure) -> str {
+    match failure {
+        .Refused(refusal) => refusal.message(),
+        .Unreadable(reason) => "cannot read: $reason",
+        .TooSmall(least) => "too small for a preview: needs at least $least x $least pixels at this --bin",
+        .NotEncoded => "cannot encode the result",
+    }
+}
+
+pub fn read(path: str, job: Job) -> Product needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    try { mapped(path, job)? } catch {
+        std.sys.IoError { kind, .. } => fail Failure.Unreadable("$kind"),
+        std.os.Errno { code } => fail Failure.Unreadable("system error $code"),
+        _ => ?,
+    }
+}
+
+priv fn mapped(path: str, job: Job) -> Product needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, Failure } {
+    let watch = bfits.timing.Watch.start()
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer std.ReadMap.close(move map)?
+    watch.lap("open")
+    process(map.view_of(), job, move watch)?
+}
+
+pub fn process(file: [u8], job: Job, move watch: bfits.timing.Watch) -> Product needs { std.tasks.Tasks } fails { Failure } {
+    let header = try { bfits.fits.parse(file)? } catch { refusal => fail Failure.Refused(refusal) }
+    let bin: Option<u64> = if job.preview is .Some(tone) { .Some(tone.bin) } else { .None }
+    let plan = bfits.sweep.Plan.of(header, bin, job.stats)
+    if plan.shrink && (plan.across() == 0 || plan.down() == 0) { fail Failure.TooSmall(plan.cell()) }
+    let pixels = file[header.data_at..header.data_at + header.data_len]
+    let bands = bfits.sweep.bands(plan, job.threads)
+    bfits.sweep.run(pixels, plan, job.threads, mut bands)
+    watch.lap("sweep")
+    let stats: Option<bfits.report.Stats> = .None
+    if job.stats {
+        let sites = bfits.sweep.site_levels(bands)
+        let all = bfits.sweep.all_levels(sites)
+        let sky = bfits.levels.median(all, .Upper)
+        let noise = if header.sensor == .Mono { bfits.levels.mono_noise(all) } else { bfits.levels.site_noise(sites) }
+        watch.lap("levels")
+        let catalogue: Option<bfits.stars.Catalogue> = .None
+        if job.stars is .Some(limits) {
+            if header.light {
+                catalogue = .Some(bfits.stars.find(pixels, header, limits, job.threads))
+                watch.lap("stars")
+            }
+        }
+        stats = .Some(bfits.report.Stats { catalogue, arcsec_per_pixel: header.arcsec_per_pixel, sky, noise })
+    }
+    let png: Option<Vec<u8>> = .None
+    if job.preview is .Some(tone) {
+        let picture = bfits.preview.colour(bands, plan, tone, header.bottom_up, job.threads)
+        watch.lap("stretch")
+        png = .Some(try { image.png_encode(picture)? } catch { _ => fail Failure.NotEncoded })
+        watch.lap("png")
+    }
+    Product { stats, png, watch }
+}

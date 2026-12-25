@@ -1,0 +1,110 @@
+namespace bfits_bg
+
+pub const TEST_NOISE: f64 = 0.001
+pub const TEST_SKY: f64 = 0.1
+
+pub struct Synthetic {
+    width: u64
+    height: u64
+    planes: u64
+    texts: Vec<(str, str)> = []
+    numbers: Vec<(str, str)> = []
+}
+
+pub fn synthetic_fits(shape: Synthetic, pixel: (u64, u64, u64) -> f64) -> Vec<u8> {
+    let out = HeaderWriter.new()
+    out.logical("SIMPLE", true)
+    out.number("BITPIX", "-32")
+    out.whole("NAXIS", if shape.planes == 1 { 2 } else { 3 })
+    out.whole("NAXIS1", shape.width)
+    out.whole("NAXIS2", shape.height)
+    if shape.planes > 1 { out.whole("NAXIS3", shape.planes) }
+    for card in shape.texts { out.text(card.0, card.1) }
+    for card in shape.numbers { out.number(card.0, card.1) }
+    let bytes = HeaderWriter.finish(move out)
+    for plane in 0..shape.planes {
+        for y in 0..shape.height {
+            for x in 0..shape.width { bytes.push_u32_be(pixel(plane, x, y).to_f32().to_bits()) }
+        }
+    }
+    let padded = bytes.len() + padding_after(bytes.len())
+    bytes.resize(padded, 0)
+    bytes.view_of().to_vec()
+}
+
+pub fn steady_noise(plane: u64, x: u64, y: u64) -> f64 {
+    let rng = std.rand.seeded(plane * 1_000_003 + y * 100_003 + x)
+    rng.normal()
+}
+
+pub struct Flattened {
+    frame: Frame
+    analysis: Analysis
+    rendered: Rendered
+    data: Vec<u8>
+}
+
+pub fn flatten_bytes(file: [u8], config: Config, workers: u64) -> Flattened needs { std.tasks.Tasks, std.sys.Clock } fails { Refusal } {
+    let header = read_header(file)?
+    let frame = read_frame(header, file.len())?
+    let analysis = analyse(file, frame, config, workers)?
+    let correction = Correction { frame, coverage: analysis.coverage.clone(), lattice: analysis.lattice.clone(), bases: analysis.levels.bases.clone(), config: config.clone(), wants_preview: true }
+    let renderer = Renderer.new(correction, workers)
+    let data: Vec<u8> = []
+    while renderer.advance(file, correction) {
+        for band in renderer.bands { data.append_copy(band.bytes) }
+    }
+    Flattened { frame, analysis, rendered: renderer.rendered, data }
+}
+
+pub fn Flattened.pixel(flat: Flattened, plane: u64, x: u64, y: u64) -> f32 { sample_at(flat.data, flat.frame.row_at(plane, y) - flat.frame.data_at + x * SAMPLE_BYTES) }
+
+pub fn Flattened.corners_and_middle(flat: Flattened, plane: u64, side: u64) -> Vec<f64> {
+    let right = flat.frame.width - side
+    let bottom = flat.frame.height - side
+    let levels: Vec<f64> = []
+    for start in [(0u64, 0u64), (right, 0), (0, bottom), (right, bottom), (right / 2, bottom / 2)] {
+        let sum: f64 = 0.0
+        for y in start.1..start.1 + side {
+            for x in start.0..start.0 + side { sum += flat.pixel(plane, x, y).to_f64() }
+        }
+        levels.push(sum / (side * side).to_f64())
+    }
+    levels
+}
+
+pub fn widest_gap(levels: [f64]) -> f64 {
+    let lowest = std.f64.INFINITY
+    let highest = std.f64.NEG_INFINITY
+    for level in levels {
+        lowest = std.f64.min(lowest, level)
+        highest = std.f64.max(highest, level)
+    }
+    highest - lowest
+}
+
+pub fn wide_frame() -> Frame { Frame { width: 6144, height: 4096, planes: 1, axes: 2, data_at: BLOCK_BYTES, row_order: .Some(.TopDown) } }
+
+pub fn made_boxes(frame: Frame, config: Config, level: (BoxPlace, u64) -> f64) -> Vec<SkyBox> fails { Refusal } {
+    let grid = box_grid(frame, config)?
+    let boxes: Vec<SkyBox> = []
+    for i in 0..grid.places.len() {
+        let place = grid.places[i]
+        boxes.push(SkyBox { place, is_covered: true, level: level(place, i), noise: 1.0, kept_pixels: grid.side * grid.side, state: .Usable })
+    }
+    boxes
+}
+
+pub fn worst_miss(channel: Channel, boxes: [SkyBox], truth: (BoxPlace) -> f64) -> f64 {
+    let .Some(sky) = channel.sky else { return std.f64.INFINITY }
+    let worst: f64 = 0.0
+    for sampled in boxes { worst = std.f64.max(worst, (sky.at(sampled.place.u, sampled.place.v) - truth(sampled.place)).abs()) }
+    worst
+}
+
+pub fn present<T>(move value: Option<T>) -> T fails { Refusal } {
+    match move value {
+        .Some(found) => found,
+        .None => fail Refusal { reason: "nothing was found" },
+    }
+}

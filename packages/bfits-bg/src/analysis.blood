@@ -1,0 +1,45 @@
+namespace bfits_bg
+
+pub struct StageTimes {
+    open_ns: u64 = 0
+    mask_ns: u64 = 0
+    sample_ns: u64 = 0
+    fit_ns: u64 = 0
+    lattice_ns: u64 = 0
+    correct_ns: u64 = 0
+    write_ns: u64 = 0
+    extras_ns: u64 = 0
+    total_ns: u64 = 0
+}
+
+pub struct Analysis {
+    coverage: Coverage
+    boxes: Vec<Vec<SkyBox>>
+    channels: Vec<Channel>
+    levels: Levels
+    lattice: Lattice
+    times: StageTimes
+}
+
+pub fn analyse(file: [u8], frame: Frame, config: Config, workers: u64) -> Analysis needs { std.tasks.Tasks, std.sys.Clock } fails { Refusal } {
+    let grid = box_grid(frame, config)?
+    let started = std.sys.Clock.now()
+    let coverage = find_coverage(file, frame, config, workers)
+    let masked = std.sys.Clock.now()
+    let boxes = sample_boxes(file, frame, coverage, grid, config, workers)
+    let sampled = std.sys.Clock.now()
+    let area = SkyAxes.of(frame).area
+    let channels = std.tasks.for_n_bounded(frame.planes, std.num.min(frame.planes, workers)) { c => fit_channel(boxes[c], area, config) }
+    let levels = settle_levels(channels, boxes, config)
+    let fitted = std.sys.Clock.now()
+    let lattice = draw_lattice(channels, frame, config, workers)
+    let drawn = std.sys.Clock.now()
+    Analysis {
+        coverage,
+        boxes,
+        channels,
+        levels,
+        lattice,
+        times: StageTimes { mask_ns: masked - started, sample_ns: sampled - masked, fit_ns: fitted - sampled, lattice_ns: drawn - fitted },
+    }
+}

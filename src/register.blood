@@ -1,0 +1,237 @@
+namespace bfits.register
+
+pub struct Plan {
+    pub settings: bfits.transforms.Settings
+    pub files: u64
+    pub threads: u64
+    pub load: Option<str>
+    pub save: Option<str>
+}
+
+pub struct Registered {
+    pub lights: Vec<Option<bfits.transforms.Measured>>
+    pub unreadable: Vec<bool>
+    pub reference_name: str
+    pub reference: bfits.normal.Levels
+    pub reused: u64
+    pub notes: Vec<str>
+}
+
+@derive(Copy)
+pub struct NoReference {}
+
+@derive(Copy, Eq)
+pub struct Split { pub files: u64, pub threads: u64 }
+
+pub fn split(threads: u64, files: u64, frames: u64) -> Split {
+    let at_once = std.num.max(std.num.min(std.num.min(files, frames), threads), 1u64)
+    Split { files: at_once, threads: threads / at_once }
+}
+
+struct Scan {
+    stars: Vec<bfits.pose.Star>
+    count: u64
+    hfd: Option<f64>
+    elongation: Option<f64>
+    tiles: Vec<bfits.normal.Tile>
+}
+
+struct Chosen {
+    index: Option<u64>
+    name: str
+    id: str
+    levels: Option<bfits.normal.Levels>
+}
+
+pub fn run(night: bfits.sets.Night, masters: bfits.cal.Masters, plan: Plan, mut watch: bfits.timing.Watch) -> Registered needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken, NoReference, std.sys.IoError } {
+    let notes: Vec<str> = []
+    let ids: Option<bfits.transforms.Identities> = if plan.load.is_some() || plan.save.is_some() { .Some(bfits.transforms.identify(night, plan.settings)?) } else { .None }
+    if ids.is_some() { watch.lap("identify") }
+    let known: Vec<Option<bfits.transforms.Measured>> = [Option<bfits.transforms.Measured>.None for _ in night.lights]
+    let chosen = Chosen { index: night.reference, name: "", id: "", levels: .None }
+    let reference_record: Option<bfits.transforms.SavedFrame> = .None
+    if plan.load is .Some(path) {
+        if ids is .Some(own) {
+            let saved = bfits.transforms.load(path)?
+            match objection(saved, night, own) {
+                .Some(reason) => notes.push("${bfits.paths.file_name(path)} not used: $reason. Measuring every frame again"),
+                .None => {
+                    known = [remembered(saved, night, own, i) for i in 0..night.lights.len()]
+                    chosen = Chosen { index: place_of(own, saved.reference.id), name: saved.reference.name.clone(), id: saved.reference.id.clone(), levels: .Some(saved.reference.levels()) }
+                    reference_record = saved.record(saved.reference.id)
+                }
+            }
+        }
+    }
+    let reused: u64 = 0
+    for one in known { if one.is_some() { reused += 1 } }
+    let missing = [i for i in 0..night.lights.len() if night.lights[i].excluded.is_none() && known[i].is_none()]
+    let unreadable = Vec.filled<bool>(night.lights.len(), false)
+    if !missing.is_empty() {
+        let wanted = missing.clone()
+        if chosen.index is .Some(index) {
+            if !missing.contains(index) { wanted.push(index) }
+        } else if chosen.levels.is_some() {
+            fail bfits.paths.Refusal { reason: "new lights must be aligned to ${chosen.name}, which is not among the lights. Give it with --ref" }
+        }
+        let scans = scan_all(night, masters, plan, wanted)
+        watch.lap("stars")
+        let lead = match chosen.index {
+            .Some(index) => position(wanted, index),
+            .None => best_reference(scans),
+        }
+        let .Some(first) = lead else { fail NoReference {} }
+        let .Some(reference) = scans[first] else { fail bfits.sets.Broken { reason: "cannot read the reference ${night.lights[wanted[first]].name}" } }
+        let shapes = bfits.pose.Shapes.of(reference.stars)
+        let answers = std.tasks.for_n_bounded(wanted.len(), plan.threads) { i => aligned(reference, shapes, scans[i], night.header, i == first) }
+        for i in 0..wanted.len() {
+            unreadable[wanted[i]] = answers[i].is_none()
+            known[wanted[i]] = answers[i].clone()
+        }
+        watch.lap("align")
+        chosen.index = .Some(wanted[first])
+        chosen.name = night.lights[wanted[first]].name.clone()
+        if ids is .Some(own) { chosen.id = own.lights[wanted[first]].clone() ?? "" }
+        if known[wanted[first]] is .Some(measured) {
+            if measured.found is .Some(found) { chosen.levels = .Some(found.levels) }
+        }
+    }
+    let .Some(levels) = chosen.levels else { fail NoReference {} }
+    if plan.save is .Some(path) {
+        if ids is .Some(own) { save(path, night, own, known, reference_record, chosen, levels)? }
+    }
+    Registered { lights: known, unreadable, reference_name: chosen.name, reference: levels, reused, notes }
+}
+
+priv fn position(all: Vec<u64>, wanted: u64) -> Option<u64> {
+    for i in 0..all.len() {
+        if all[i] == wanted { return .Some(i) }
+    }
+    .None
+}
+
+priv fn place_of(ids: bfits.transforms.Identities, id: str) -> Option<u64> {
+    for i in 0..ids.lights.len() {
+        if ids.lights[i] == .Some(id.clone()) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn objection(saved: bfits.transforms.Saved, night: bfits.sets.Night, ids: bfits.transforms.Identities) -> Option<str> {
+    if saved.version != bfits.transforms.VERSION { return .Some("it comes from another version of bfits") }
+    if saved.settings != ids.settings { return .Some("the calibration frames or the measuring options changed") }
+    let place = place_of(ids, saved.reference.id)
+    if night.reference is .Some(index) {
+        if place != .Some(index) { return .Some("--ref is another frame than its reference ${saved.reference.name}") }
+    }
+    if place is .Some(index) {
+        if saved.record(saved.reference.id) is .Some(record) {
+            if record.darks != ids.dark_of(night.lights[index]) { return .Some("the darks of its reference changed") }
+        }
+    }
+    .None
+}
+
+priv fn remembered(saved: bfits.transforms.Saved, night: bfits.sets.Night, ids: bfits.transforms.Identities, i: u64) -> Option<bfits.transforms.Measured> {
+    if night.lights[i].excluded.is_some() { return .None }
+    let .Some(id) = ids.lights[i] else { return .None }
+    saved.find(id, ids.dark_of(night.lights[i]), night.header)
+}
+
+priv fn save(path: str, night: bfits.sets.Night, ids: bfits.transforms.Identities, known: Vec<Option<bfits.transforms.Measured>>, reference_record: Option<bfits.transforms.SavedFrame>, chosen: Chosen, levels: bfits.normal.Levels) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let frames: Vec<bfits.transforms.SavedFrame> = []
+    for i in 0..known.len() {
+        if known[i] is .Some(measured) {
+            frames.push(bfits.transforms.SavedFrame.of(night.lights[i].name, ids.lights[i].clone() ?? "", ids.dark_of(night.lights[i]), measured))
+        }
+    }
+    if reference_record is .Some(record) {
+        if !(frames.any { frame => frame.id == record.id }) { frames.push(record.clone()) }
+    }
+    bfits.transforms.store(path, bfits.transforms.Saved {
+        version: bfits.transforms.VERSION,
+        settings: ids.settings.clone(),
+        reference: bfits.transforms.SavedReference { name: chosen.name.clone(), id: chosen.id.clone(), sky: levels.sky.to_vec(), noise: levels.noise.to_vec() },
+        frames,
+    })?
+}
+
+priv fn scan_all(night: bfits.sets.Night, masters: bfits.cal.Masters, plan: Plan, wanted: Vec<u64>) -> Vec<Option<Scan>> needs { std.sys.Fs, std.tasks.Tasks } {
+    let split = split(plan.threads, plan.files, wanted.len())
+    std.tasks.for_n_bounded(wanted.len(), split.files) { i =>
+        let light = night.lights[wanted[i]]
+        try { scan(light, masters, plan.settings.stars, split.threads)? } catch {
+            std.sys.IoError { .. } => .None
+            std.os.Errno { .. } => .None
+        }
+    }
+}
+
+priv fn scan(light: bfits.sets.Light, masters: bfits.cal.Masters, limits: bfits.stars.Limits, threads: u64) -> Option<Scan> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
+    let .Some(shot) = light.shot else { return .None }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(shot.path))?
+    defer std.ReadMap.close(move map)?
+    let file = map.view_of()
+    if file.len() < shot.header.data_at + shot.header.data_len { return .None }
+    let pixels = file[shot.header.data_at..shot.header.data_at + shot.header.data_len]
+    let catalogue = bfits.stars.find(pixels, shot.header, limits, threads)
+    .Some(Scan {
+        stars: bfits.normal.without_vignetting(bfits.pose.brightest(catalogue), masters),
+        count: catalogue.stars.len(),
+        hfd: catalogue.hfd,
+        elongation: catalogue.elongation,
+        tiles: bfits.normal.tiles(file, shot.header, masters, light.dark, threads),
+    })
+}
+
+priv fn best_reference(scans: Vec<Option<Scan>>) -> Option<u64> {
+    let counts: Vec<u64> = []
+    for scan in scans {
+        if scan is .Some(one) { counts.push(one.count) }
+    }
+    if counts.is_empty() { return .None }
+    counts.sort()
+    let least = counts[counts.len() / 2]
+    let best: Option<u64> = .None
+    let smallest = std.f64.INFINITY
+    let roundest = std.f64.INFINITY
+    for i in 0..scans.len() {
+        if scans[i] is .Some(one) {
+            let blur = (one.hfd ?? std.f64.INFINITY) * (one.elongation ?? std.f64.INFINITY)
+            let shape = one.elongation ?? std.f64.INFINITY
+            if 2 * one.count >= least && (blur < smallest || blur == smallest && shape < roundest) {
+                best = .Some(i)
+                smallest = blur
+                roundest = shape
+            }
+        }
+    }
+    best
+}
+
+priv fn aligned(reference: Scan, shapes: bfits.pose.Shapes, scan: Option<Scan>, header: bfits.fits.Header, is_reference: bool) -> Option<bfits.transforms.Measured> {
+    let .Some(frame) = scan else { return .None }
+    let measured = bfits.transforms.Measured { stars: frame.count, hfd: frame.hfd, elongation: frame.elongation, votes: 0, pairs: 0, failure: .None, found: .None }
+    if is_reference {
+        let map = bfits.align.Homography.identity(header.width, header.height)
+        measured.pairs = frame.stars.len()
+        measured.found = .Some(bfits.transforms.Found { map, rms: 0.0, star_gain: .Some(1.0), levels: bfits.normal.levels(frame.tiles, map, header.width, header.height) })
+        return .Some(measured)
+    }
+    let identity = bfits.align.Homography.identity(header.width, header.height)
+    let vote = bfits.pose.vote(shapes, bfits.pose.Shapes.of(frame.stars), identity.centre_x, identity.centre_y)
+    measured.votes = vote.votes
+    match bfits.align.refine(reference.stars, frame.stars, vote, header.width, header.height) {
+        .Aligned { alignment } => {
+            measured.pairs = alignment.pairs.len()
+            measured.found = .Some(bfits.transforms.Found {
+                map: alignment.map,
+                rms: alignment.rms,
+                star_gain: bfits.normal.star_gain(alignment.pairs),
+                levels: bfits.normal.levels(frame.tiles, alignment.map, header.width, header.height),
+            })
+        }
+        .Failed { why } => { measured.failure = .Some(why) }
+    }
+    .Some(measured)
+}

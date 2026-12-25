@@ -1,0 +1,52 @@
+namespace bfits.labels
+
+@derive(Copy, Eq)
+pub enum Kind { Light, Dark, Flat, Bias, Other, Unstated }
+
+pub struct Labels {
+    pub kind: Kind
+    pub exposure: Option<f64>
+    pub temperature: Option<f64>
+    pub gain: Option<f64>
+    pub offset: Option<f64>
+    pub across_binning: Option<f64>
+    pub down_binning: Option<f64>
+    pub filter: Option<str>
+    pub object: Option<str>
+    pub instrument: Option<str>
+}
+
+pub fn read(cards: [u8]) -> Labels fails { bfits.fits.Refusal } {
+    Labels {
+        kind: kind(cards)?,
+        exposure: bfits.fits.number(cards, "EXPTIME")?,
+        temperature: bfits.fits.number(cards, "CCD-TEMP")?,
+        gain: bfits.fits.number(cards, "GAIN")?,
+        offset: bfits.fits.number(cards, "OFFSET")?,
+        across_binning: bfits.fits.number(cards, "XBINNING")?,
+        down_binning: bfits.fits.number(cards, "YBINNING")?,
+        filter: bfits.fits.text(cards, "FILTER")?,
+        object: bfits.fits.text(cards, "OBJECT")?,
+        instrument: bfits.fits.text(cards, "INSTRUME")?,
+    }
+}
+
+pub fn kind(cards: [u8]) -> Kind fails { bfits.fits.Refusal } {
+    let .Some(stated) = bfits.fits.text(cards, "IMAGETYP")? else { return .Unstated }
+    match first_word(stated) {
+        "light" => .Light,
+        "dark" => .Dark,
+        "flat" => .Flat,
+        "bias" => .Bias,
+        _ => .Other,
+    }
+}
+
+priv fn first_word(text: str) -> str {
+    let word = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(text) {
+        if c == ' ' { break }
+        word.push_byte(if c >= 'A' && c <= 'Z' { c | 0x20 } else { c })
+    }
+    word.to_str() ?? ""
+}

@@ -1,0 +1,318 @@
+namespace bfits_bg
+
+const RAMP_PER_ROW: f64 = 1.328125
+const RAMP_END_ROW: f64 = 10.5
+const COLUMNS: u64 = 24
+const ROWS: u64 = 16
+
+priv fn area() -> f64 { SkyAxes.of(wide_frame()).area }
+
+priv fn channel_from(boxes: [SkyBox], config: Config) -> Channel { fit_channel(boxes, area(), config) }
+
+priv fn ramp(row: u64, is_mirrored: bool) -> f64 {
+    let along = if is_mirrored { ROWS - 1 - row } else { row }
+    std.f64.max(0.0, RAMP_END_ROW - along.to_f64()) * RAMP_PER_ROW
+}
+
+test "an emission ramp over flat sky leaves flat sky, both ways up, with and without noise" {
+    let config = Config {}
+    let config_uneven = Config { mode: .Uneven }
+    for is_mirrored in [false, true] {
+        for noise in [0.0f64, 0.02f64] {
+            for seed in 0..24 {
+                let rng = std.rand.seeded(seed)
+                let boxes = made_boxes(wide_frame(), config) { _place, i => ramp(i / COLUMNS, is_mirrored) + noise * rng.normal() }?
+                let gradient = channel_from(boxes, config)
+                assert gradient.used is .Gradient
+                assert gradient.is_ambiguous
+                assert present(gradient.rival_distance)? > config.rival_separation_quiet_noise
+                assert worst_miss(gradient, boxes) { _place => 0.0 } < 0.1
+                if seed == 0 { assert worst_miss(channel_from(boxes, config_uneven), boxes) { _place => 0.0 } < 0.1 }
+            }
+        }
+    }
+}
+
+test "an emission ramp over a tilted sky is flagged and the tilt survives" {
+    let config = Config {}
+    for is_mirrored in [false, true] {
+        let boxes = made_boxes(wide_frame(), config) { place, i => 2.0 * place.u + ramp(i / COLUMNS, is_mirrored) }?
+        let channel = channel_from(boxes, config)
+        assert channel.is_ambiguous
+        assert worst_miss(channel, boxes) { place => 2.0 * place.u } < 0.1
+    }
+}
+
+test "a tilted sky is recovered" {
+    let config = Config {}
+    for seed in 0..12 {
+        let rng = std.rand.seeded(seed)
+        let turn = rng.range_f64(0.0, 6.28)
+        let tilt = rng.range_f64(1.0, 8.0)
+        let boxes = made_boxes(wide_frame(), config) { place, _i => tilt * (turn.cos() * place.u + turn.sin() * place.v) + 0.02 * rng.normal() }?
+        let channel = channel_from(boxes, config)
+        assert channel.used is .Gradient
+        assert channel.is_settled
+        assert channel.kept.len() == COLUMNS * ROWS
+        assert worst_miss(channel, boxes) { place => tilt * (turn.cos() * place.u + turn.sin() * place.v) } < 0.05
+    }
+}
+
+test "a nebula over 68 percent of the frame does not bend the sky" {
+    let config = Config {}
+    for seed in 0..12 {
+        let rng = std.rand.seeded(100 + seed)
+        let turn = rng.range_f64(0.0, 6.28)
+        let boxes = made_boxes(wide_frame(), config) { place, _i =>
+            let sky = 4.0 * (turn.cos() * place.u + turn.sin() * place.v)
+            let nebula = if std.f64.hypot(place.u, place.v / 0.667) < 0.93 { 8.0 + 3.0 * rng.normal().abs() } else { 0.0 }
+            sky + nebula + 0.02 * rng.normal()
+        }?
+        assert worst_miss(channel_from(boxes, config), boxes) { place => 4.0 * (turn.cos() * place.u + turn.sin() * place.v) } < 0.1
+    }
+}
+
+test "a bright core with a wide halo leaves no ring" {
+    let config = Config {}
+    let config_uneven = Config { mode: .Uneven }
+    let boxes = made_boxes(wide_frame(), config) { place, _i =>
+        let r = std.f64.hypot(place.u, place.v / 0.667)
+        3.0 * place.u + 3000.0 * (-(r / 0.08) * (r / 0.08)).exp() + 30.0 * (-r / 0.25).exp()
+    }?
+    assert worst_miss(channel_from(boxes, config), boxes) { place => 3.0 * place.u } < 0.8
+    let uneven = channel_from(boxes, config_uneven)
+    assert uneven.used is .Uneven
+    let sky = present(uneven.sky)?
+    let errors: Vec<f64> = []
+    for sampled in boxes {
+        let modelled = sky.at(sampled.place.u, sampled.place.v)
+        assert sampled.level - modelled > -0.3
+        errors.push(modelled - 3.0 * sampled.place.u)
+    }
+    let common = present(median(errors.clone()))?
+    for error in errors { assert (error - common).abs() < 1.0 }
+}
+
+test "a bowl is recovered by the uneven model and the scale of the flux does not matter" {
+    let config = Config { mode: .Uneven }
+    let boxes = made_boxes(wide_frame(), config) { place, _i => 5.0 - 6.0 * (place.u * place.u + place.v * place.v) }?
+    let channel = channel_from(boxes, config)
+    assert channel.used is .Uneven
+    let gap = worst_miss(channel, boxes) { place => 5.0 - 6.0 * (place.u * place.u + place.v * place.v) }
+    assert gap < 1.3
+    let scaled: Vec<SkyBox> = []
+    for sky in boxes { scaled.push(SkyBox { level: sky.level * 1024.0, noise: sky.noise * 1024.0, ..sky.clone() }) }
+    let large = channel_from(scaled, config)
+    assert large.kept == channel.kept
+    let small_sky = present(channel.sky)?
+    let large_sky = present(large.sky)?
+    for sky in boxes { assert (large_sky.at(sky.place.u, sky.place.v) - 1024.0 * small_sky.at(sky.place.u, sky.place.v)).abs() < 0.000001 }
+}
+
+test "a level sky stays exact" {
+    let boxes = made_boxes(wide_frame(), Config {}) { _place, _i => 0.0625 }?
+    let channel = channel_from(boxes, Config {})
+    assert channel.used is .Gradient
+    assert !channel.is_ambiguous
+    assert worst_miss(channel, boxes) { _place => 0.0625 } == 0.0
+}
+
+test "boxes without sky fall back to a constant" {
+    let config = Config {}
+    let none = channel_from([], config)
+    assert none.used is .Constant && none.sky.is_none() && none.constant_level.is_none() && none.quiet.is_none() && none.fallback.is_some()
+    let empty = made_boxes(wide_frame(), config) { _place, _i => 0.0 }?
+    for sky in mut empty {
+        sky.state = .Uncovered
+        sky.kept_pixels = 0
+    }
+    let nothing = channel_from(empty, config)
+    assert nothing.used is .Constant && nothing.constant_level.is_none()
+    let few = made_boxes(wide_frame(), config) { _place, _i => 3.0 }?
+    for i in 11..few.len() { few[i].state = .Stars }
+    let eleven = channel_from(few, config)
+    assert eleven.used is .Constant && eleven.usable == 11
+    assert eleven.constant_level == Option.Some(3.0)
+}
+
+test "boxes on one line fall back to a constant" {
+    let config = Config {}
+    for is_column in [false, true] {
+        let boxes = made_boxes(wide_frame(), config) { place, _i => place.u + place.v }?
+        for i in 0..boxes.len() {
+            let is_off = if is_column { i % COLUMNS != 7 } else { i / COLUMNS != 7 }
+            if is_off { boxes[i].state = .Uncovered }
+        }
+        let channel = channel_from(boxes, config)
+        assert channel.used is .Constant
+        assert channel.fallback.is_some()
+        assert present(channel.constant_level)?.is_finite()
+    }
+}
+
+test "plane fitting refuses points it can't use" {
+    let config = Config {}
+    let line: Vec<Point> = []
+    for i in 0..20 { line.push(Point { u: i.to_f64() / 20.0, v: i.to_f64() / 20.0, height: i.to_f64(), error: 0.02, seed_cell: i }) }
+    let ones: Vec<f64> = Vec.filled(20, 1.0)
+    let nothing: Vec<f64> = Vec.filled(20, 0.0)
+    assert fit_plane(line, ones, config).is_none()
+    assert fit_plane(line, nothing, config).is_none()
+    assert fit_plane([], [], config).is_none()
+    assert relative_spread(line, ones, config).is_none()
+    assert relative_spread([], [], config).is_none()
+    assert choose_plane([], area(), config).is_none()
+    let single: Vec<Point> = Vec.filled(20, line[0])
+    assert fit_plane(single, ones, config).is_none()
+}
+
+test "the solver finds known answers and refuses singular systems" {
+    let config = Config {}
+    let answer = present(solve([0.0, 2.0, 1.0, 1.0, 0.0, 3.0, 4.0, 1.0, 0.0], [7.0, 10.0, 6.0], config))?
+    for pair in [(answer[0], 1.0f64), (answer[1], 2.0f64), (answer[2], 3.0f64)] { assert (pair.0 - pair.1).abs() < 0.000000001 }
+    assert solve([1.0, 2.0, 2.0, 4.0], [1.0, 2.0], config).is_none()
+    assert solve([0.0], [1.0], config).is_none()
+}
+
+test "the surface keeps its side conditions and passes through a plane" {
+    let config = Config {}
+    let boxes = made_boxes(wide_frame(), config) { place, _i => 1.0 + 2.0 * place.u - 3.0 * place.v }?
+    let points: Vec<Point> = []
+    for sky in boxes { points.push(Point { u: sky.place.u, v: sky.place.v, height: sky.level, error: 0.02, seed_cell: 0 }) }
+    let weights: Vec<f64> = Vec.filled(points.len(), 1.0)
+    let sky = present(fit_surface(points, kernel_table(points), weights, stiffness(area(), 0.5), config))?
+    for point in points { assert (sky.at(point.u, point.v) - point.height).abs() < 0.000001 }
+    for i in 0..points.len() { points[i].height += (points[i].u * 5.0).sin() }
+    let bent = present(fit_surface(points, kernel_table(points), weights, stiffness(area(), 0.5), config))?
+    let sums: [f64; 3] = [0.0, 0.0, 0.0]
+    let size: f64 = 0.0
+    if bent is .Curved { centres, .. } {
+        for centre in centres {
+            sums[0] += centre.pull
+            sums[1] += centre.pull * centre.u
+            sums[2] += centre.pull * centre.v
+            size += centre.pull.abs()
+        }
+    }
+    assert size > 0.0
+    for sum in sums { assert sum.abs() < 0.000000001 * size }
+    let thin: Vec<f64> = Vec.filled(points.len(), 0.0)
+    assert fit_surface(points, kernel_table(points), thin, 0.001, config).is_none()
+}
+
+test "weights fade above the sky and never vanish below it" {
+    let config = Config {}
+    assert weight(0.0, config) == 1.0
+    assert weight(1.0, config) == 1.0
+    assert weight(2.0, config) == 0.5625
+    assert weight(3.0, config) == 0.0
+    assert weight(1000.0, config) == 0.0
+    assert weight(-3.0, config) == 1.0
+    assert weight(-6.0, config) == 0.5
+}
+
+test "a box with few pixels counts as less certain" {
+    let many = Point { u: 0.0, v: 0.0, height: 0.0, error: MEDIAN_ERROR_AT_ONE_SAMPLE / 64.0, seed_cell: 0 }
+    let few = Point { error: MEDIAN_ERROR_AT_ONE_SAMPLE / 16.0, ..many }
+    let config = Config {}
+    assert (scatter_floor([many], config) - 0.0979).abs() < 0.001
+    assert (scatter_floor([few], config) - 0.3917).abs() < 0.001
+    assert scatter_floor([], config) == 0.0
+}
+
+priv fn slope(place: BoxPlace, turn: f64) -> f64 { 4.0 * (turn.cos() * place.u + turn.sin() * place.v) }
+
+test "a sky that only one plane fits is not flagged, however its starting planes scatter" {
+    let config = Config {}
+    let contested_starts: u64 = 0
+    for noise in [0.02f64, 0.1, 0.3] {
+        for seed in 0..12 {
+            let rng = std.rand.seeded(500 + seed)
+            let turn = rng.range_f64(0.0, 6.28)
+            for has_nebula in [false, true] {
+                let boxes = made_boxes(wide_frame(), config) { place, _i =>
+                    let is_nebula = has_nebula && turn.cos() * place.u + turn.sin() * place.v > 0.0
+                    slope(place, turn) + noise * rng.normal() + (if is_nebula { 8.0 + 3.0 * rng.normal().abs() } else { 0.0 })
+                }?
+                let points = points_of(boxes)
+                if !present(choose_plane(points, area(), config))?.rivals.is_empty() { contested_starts += 1 }
+                let channel = channel_from(boxes, config)
+                assert !channel.is_ambiguous
+                assert !channel.is_flatter_used
+                assert present(channel.rival_distance)? < config.rival_separation_quiet_noise
+                assert worst_miss(channel, boxes) { place => slope(place, turn) } < 0.6
+            }
+        }
+    }
+    assert contested_starts >= 12
+}
+
+priv fn points_of(boxes: [SkyBox]) -> Vec<Point> {
+    let points: Vec<Point> = []
+    for sky in boxes { points.push(Point { u: sky.place.u, v: sky.place.v, height: sky.level, error: MEDIAN_ERROR_AT_ONE_SAMPLE / 64.0, seed_cell: sky.place.seed_cell }) }
+    points
+}
+
+test "the flatter plane is reported as used only when it replaced the best-scoring one" {
+    let config = Config {}
+    let replaced: u64 = 0
+    let kept: u64 = 0
+    for is_mirrored in [false, true] {
+        for seed in 0..24 {
+            let rng = std.rand.seeded(seed)
+            let boxes = made_boxes(wide_frame(), config) { _place, i => ramp(i / COLUMNS, is_mirrored) + 0.02 * rng.normal() }?
+            let choice = present(choose_plane(points_of(boxes), area(), config))?
+            let is_best_steep = choice.best.relief > 1.0
+            let channel = channel_from(boxes, config)
+            assert channel.is_ambiguous
+            assert channel.is_flatter_used == is_best_steep
+            if is_best_steep { replaced += 1 } else { kept += 1 }
+        }
+    }
+    assert replaced > 0 && kept > 0
+}
+
+test "sky left only along the rim still carries the plane" {
+    let config = Config {}
+    for noise in [0.02f64, 0.1] {
+        for seed in 0..12 {
+            let rng = std.rand.seeded(77 + seed)
+            let turn = rng.range_f64(0.0, 6.28)
+            let boxes = made_boxes(wide_frame(), config) { place, _i =>
+                let nebula = if std.f64.hypot(place.u, place.v / 0.667) < 1.15 { 8.0 + 3.0 * rng.normal().abs() } else { 0.0 }
+                slope(place, turn) + nebula + noise * rng.normal()
+            }?
+            let channel = channel_from(boxes, config)
+            assert !channel.is_ambiguous
+            assert worst_miss(channel, boxes) { place => slope(place, turn) } < 0.25
+        }
+    }
+}
+
+test "emission ramps that start faint do not lift the plane when the boxes scatter" {
+    let config = Config {}
+    for per_row in [1.0f64, RAMP_PER_ROW] {
+        for is_mirrored in [false, true] {
+            for noise in [0.05f64, 0.1] {
+                for seed in 0..12 {
+                    let rng = std.rand.seeded(77 + seed)
+                    let boxes = made_boxes(wide_frame(), config) { _place, i => ramp(i / COLUMNS, is_mirrored) * per_row / RAMP_PER_ROW + noise * rng.normal() }?
+                    let channel = channel_from(boxes, config)
+                    assert channel.is_ambiguous
+                    assert worst_miss(channel, boxes) { _place => 0.0 } < 0.4
+                }
+            }
+        }
+    }
+}
+
+test "a deep bowl leaves the uneven model its own starting plane" {
+    let config = Config { mode: .Uneven }
+    for seed in 0..6 {
+        let rng = std.rand.seeded(77 + seed)
+        let boxes = made_boxes(wide_frame(), config) { place, _i => -6.0 * (place.u * place.u + place.v * place.v) + 0.1 * rng.normal() }?
+        let channel = channel_from(boxes, config)
+        assert channel.used is .Uneven
+        assert worst_miss(channel, boxes) { place => -6.0 * (place.u * place.u + place.v * place.v) } < 1.5
+    }
+}

@@ -1,0 +1,69 @@
+namespace bfits.kernel
+
+@budget(max_heap_allocs: 0)
+priv fn everything_without_heap(src: [u8], mut row: [u16], mut hist: [u32], mut sums: [u32], mut total: [u32], mut plane: [u16]) {
+    decode_row(src, .Unsigned, mut row)
+    decode_row(src, .Signed, mut row)
+    count_sites(row, mut hist)
+    for bin in 1..5 { add_columns(row, bin, mut sums[..row.len() / (2 * bin) * 2]) }
+    add_site(sums, 1, mut total)
+    round_mean(total, 4, mut plane)
+    round_mean(total, 9, mut plane)
+    count_plane(plane, mut hist[..LEVELS])
+}
+
+test "the kernel never allocates" {
+    let width: u64 = 6248
+    let src = Vec.filled<u8>(width * 2, 7)
+    let row = Vec.filled<u16>(width, 0)
+    let hist = Vec.filled<u32>(2 * LEVELS, 0)
+    let sums = Vec.filled<u32>(width, 0)
+    let total = Vec.filled<u32>(width / 2, 0)
+    let plane = Vec.filled<u16>(width / 2, 0)
+    everything_without_heap(src, mut row, mut hist, mut sums, mut total, mut plane)
+    assert row[0] == 0x0707
+}
+
+test "decode" {
+    let row = Vec.filled<u16>(4, 0)
+    let src: Vec<u8> = [0x80, 0x00, 0xff, 0xff, 0x00, 0x00, 0x7f, 0xff]
+    decode_row(src, .Unsigned, mut row)
+    assert row == [0u16, 32767, 32768, 65535]
+    decode_row(src, .Signed, mut row)
+    assert row == [0u16, 0, 0, 32767]
+}
+
+test "counting sites of an odd row" {
+    let hist = Vec.filled<u32>(2 * LEVELS, 0)
+    count_sites([5u16, 6, 5, 7, 9], mut hist)
+    assert hist[5] == 2
+    assert hist[9] == 1
+    assert hist[LEVELS + 6] == 1
+    assert hist[LEVELS + 7] == 1
+}
+
+test "columns at every bin" {
+    let row: Vec<u16> = [(65535 - x * 37).to_u16() for x in 0..100]
+    for bin in 1..9 {
+        let cells = 100 / (2 * bin)
+        let sums = Vec.filled<u32>(cells * 2, 1)
+        add_columns(row, bin, mut sums)
+        for cell in 0..cells {
+            for odd in 0..2 {
+                let want: u32 = 1
+                for i in 0..bin { want += row[cell * 2 * bin + 2 * i + odd].to_u32() }
+                assert sums[cell * 2 + odd] == want
+            }
+        }
+    }
+}
+
+test "means round halves up" {
+    let plane = Vec.filled<u16>(4, 0)
+    round_mean([5u32, 6, 7, 262140], 4, mut plane)
+    assert plane == [1u16, 2, 2, 65535]
+    round_mean([13u32, 14, 4, 0], 9, mut plane)
+    assert plane == [1u16, 2, 0, 0]
+    round_mean([13u32, 14, 4, 0], 1, mut plane)
+    assert plane == [13u16, 14, 4, 0]
+}

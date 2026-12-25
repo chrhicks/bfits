@@ -1,0 +1,279 @@
+namespace bfits_bg
+
+pub const BLOCK_BYTES: u64 = 2880
+pub const CARD_BYTES: u64 = 80
+pub const KEYWORD_BYTES: u64 = 8
+pub const SAMPLE_BYTES: u64 = 4
+
+pub struct Refusal { reason: str }
+
+@derive(Eq)
+pub enum CardValue {
+    Number { text: str }
+    Text { text: str }
+    Logical { value: bool }
+    Unusable
+}
+
+pub struct Card {
+    name: str
+    value: CardValue
+}
+
+pub struct Header {
+    cards: Vec<Card>
+    data_at: u64
+}
+
+@derive(Copy, Eq)
+pub enum RowOrder {
+    TopDown
+    BottomUp
+}
+
+pub fn RowOrder.name(order: RowOrder) -> str {
+    match order {
+        .TopDown => "TOP-DOWN",
+        .BottomUp => "BOTTOM-UP",
+    }
+}
+
+pub fn row_order_from(text: str) -> Option<RowOrder> {
+    let given = std.bytes.of_str(std.text.trim_view(text))
+    for order in [RowOrder.TopDown, RowOrder.BottomUp] {
+        if std.bytes.eq_ignore_ascii_case(given, 0, given.len(), order.name()) { return .Some(order) }
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct Frame {
+    width: u64
+    height: u64
+    planes: u64
+    axes: u64
+    data_at: u64
+    row_order: Option<RowOrder>
+}
+
+pub fn read_header(file: [u8]) -> Header fails { Refusal } {
+    let cards: Vec<Card> = []
+    let at: u64 = 0
+    loop {
+        if file.len() - at < CARD_BYTES { fail Refusal { reason: "the FITS header has no END card" } }
+        let raw = file[at..at + CARD_BYTES]
+        at += CARD_BYTES
+        let name = keyword(raw)?
+        if at == CARD_BYTES && name != "SIMPLE" { fail Refusal { reason: "the file is not FITS: SIMPLE is not its first card" } }
+        if name == "END" { break }
+        if name == "CONTINUE" && !cards.is_empty() {
+            let last = cards.len() - 1
+            cards[last].value = CardValue.Unusable
+        }
+        let has_value = raw[KEYWORD_BYTES] == '=' && raw[KEYWORD_BYTES + 1] == ' '
+        let value = if has_value { card_value(raw[KEYWORD_BYTES + 2..]) } else { CardValue.Unusable }
+        cards.push(Card { name, value })
+    }
+    Header { cards, data_at: at + padding_after(at) }
+}
+
+priv fn keyword(raw: [u8]) -> str fails { Refusal } {
+    for c in raw[0..KEYWORD_BYTES] {
+        if !is_printable(c) { fail Refusal { reason: "the FITS header holds bytes that are not text" } }
+    }
+    ascii_text(raw[0..KEYWORD_BYTES])
+}
+
+priv fn is_printable(c: u8) -> bool { c >= ' ' && c <= '~' }
+
+priv fn ascii_text(bytes: [u8]) -> str {
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] == ' ' { end -= 1 }
+    std.text.from_utf8_slice(bytes[0..end]) ?? ""
+}
+
+pub fn card_value(field: [u8]) -> CardValue {
+    let at: u64 = 0
+    while at < field.len() && field[at] == ' ' { at += 1 }
+    if at == field.len() { return .Unusable }
+    if field[at] == '\'' { return quoted_value(field[at + 1..]) }
+    let end = at
+    while end < field.len() && field[end] != '/' { end += 1 }
+    let token = ascii_text(field[at..end])
+    if token == "T" { return .Logical(true) }
+    if token == "F" { return .Logical(false) }
+    if number_value(token).is_some() { .Number(token) } else { .Unusable }
+}
+
+priv fn quoted_value(field: [u8]) -> CardValue {
+    let text = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        if at == field.len() { return .Unusable }
+        let c = field[at]
+        if !is_printable(c) { return .Unusable }
+        at += 1
+        if c == '\'' {
+            if at == field.len() || field[at] != '\'' { break }
+            at += 1
+        }
+        text.push_byte(c)
+    }
+    while at < field.len() && field[at] == ' ' { at += 1 }
+    if at < field.len() && field[at] != '/' { return .Unusable }
+    .Text(ascii_text(text.view_of()))
+}
+
+pub fn number_value(text: str) -> Option<f64> {
+    let has_digit = false
+    for c in std.bytes.of_str(text) {
+        if is_digit(c) { has_digit = true } else if !(c == '+' || c == '-' || c == '.' || c == 'E' || c == 'D' || c == 'e' || c == 'd') { return .None }
+    }
+    if !has_digit { return .None }
+    let plain = text.replace("D", "E").replace("d", "e")
+    let unsigned = if plain.starts_with("+") { plain.replace("+", "") } else { plain }
+    let parsed = try std.num.parse_f64(unsigned)
+    let .Ok(value) = parsed else { return .None }
+    if value.is_finite() { .Some(value) } else { .None }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+pub fn find_card(cards: [Card], name: str) -> Option<u64> {
+    for i in 0..cards.len() {
+        if cards[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn card_number(cards: [Card], name: str) -> Option<f64> {
+    let .Some(at) = find_card(cards, name) else { return .None }
+    match cards[at].value {
+        .Number(text) => number_value(text),
+        _ => .None,
+    }
+}
+
+pub fn card_text(cards: [Card], name: str) -> Option<str> {
+    let .Some(at) = find_card(cards, name) else { return .None }
+    match cards[at].value {
+        .Text(text) => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+pub fn card_whole(cards: [Card], name: str) -> Option<u64> {
+    let .Some(at) = find_card(cards, name) else { return .None }
+    match cards[at].value {
+        .Number(text) => (try std.num.parse_u64(text)).ok(),
+        _ => .None,
+    }
+}
+
+pub fn read_frame(header: Header, file_bytes: u64) -> Frame fails { Refusal } {
+    let cards = header.cards.view_of()
+    let simple = find_card(cards, "SIMPLE")
+    if !(simple is .Some(at) && cards[at].value is .Logical(true)) { fail Refusal { reason: "SIMPLE is not T" } }
+    if card_number(cards, "BITPIX") != Option.Some(-32.0) { fail Refusal { reason: "BITPIX is not -32: only 32-bit float stacks are read" } }
+    refuse_scaling(cards, "BZERO", 0.0)?
+    refuse_scaling(cards, "BSCALE", 1.0)?
+    let axes = card_whole(cards, "NAXIS") ?? 0
+    if axes != 2 && axes != 3 { fail Refusal { reason: "NAXIS is not 2 or 3" } }
+    let width = card_whole(cards, "NAXIS1") ?? 0
+    let height = card_whole(cards, "NAXIS2") ?? 0
+    if width == 0 || height == 0 { fail Refusal { reason: "NAXIS1 and NAXIS2 must be whole numbers above 0" } }
+    let planes = if axes == 3 { card_whole(cards, "NAXIS3") ?? 0 } else { 1 }
+    if planes != 1 && planes != 3 { fail Refusal { reason: "NAXIS3 is not 1 or 3" } }
+    let end = data_end(header.data_at, width, height, planes) catch {
+        std.Overflow { .. } => fail Refusal { reason: "NAXIS1, NAXIS2 and NAXIS3 describe more data than a file can hold" },
+    }
+    if file_bytes < end { fail Refusal { reason: "the file ends before its last pixel" } }
+    Frame { width, height, planes, axes, data_at: header.data_at, row_order: row_order_from(card_text(cards, "ROWORDER") ?? "") }
+}
+
+priv fn refuse_scaling(cards: [Card], name: str, neutral: f64) fails { Refusal } {
+    if find_card(cards, name).is_none() { return }
+    if card_number(cards, name) != Option.Some(neutral) { fail Refusal { reason: "$name is not $neutral: scaled pixels are not read" } }
+}
+
+pub fn data_end(data_at: u64, width: u64, height: u64, planes: u64) -> u64 fails { std.Overflow } {
+    let bytes = width.checked_mul(height)?.checked_mul(planes)?.checked_mul(SAMPLE_BYTES)?
+    data_at.checked_add(bytes)?.checked_add(BLOCK_BYTES)? - BLOCK_BYTES
+}
+
+pub fn padding_after(bytes: u64) -> u64 { (BLOCK_BYTES - bytes % BLOCK_BYTES) % BLOCK_BYTES }
+
+pub fn Frame.plane_bytes(frame: Frame) -> u64 { frame.width * frame.height * SAMPLE_BYTES }
+
+pub fn Frame.data_bytes(frame: Frame) -> u64 { frame.plane_bytes() * frame.planes }
+
+pub fn Frame.row_at(frame: Frame, plane: u64, row: u64) -> u64 {
+    frame.data_at + plane * frame.plane_bytes() + row * frame.width * SAMPLE_BYTES
+}
+
+pub fn sample_at(file: [u8], at: u64) -> f32 {
+    std.f32.from_bits(file[at].to_u32() << 24 | file[at + 1].to_u32() << 16 | file[at + 2].to_u32() << 8 | file[at + 3].to_u32())
+}
+
+pub struct HeaderWriter { priv bytes: std.bytes.Bytes }
+
+pub fn HeaderWriter.new() -> HeaderWriter { HeaderWriter { bytes: std.bytes.Bytes.with_capacity(BLOCK_BYTES) } }
+
+priv fn pad_to(mut bytes: std.bytes.Bytes, len: u64) {
+    while bytes.len() < len { bytes.push_byte(' ') }
+}
+
+const FIXED_VALUE_BYTES: u64 = 20
+const SHORTEST_TEXT_BYTES: u64 = 8
+const LONGEST_TEXT_BYTES: u64 = 68
+
+priv fn begin_card(mut out: HeaderWriter, name: str) -> u64 {
+    let start = out.bytes.len()
+    out.bytes.push_str(name)
+    pad_to(mut out.bytes, start + KEYWORD_BYTES)
+    out.bytes.push_str("= ")
+    start
+}
+
+pub fn HeaderWriter.number(mut out: HeaderWriter, name: str, text: str) {
+    let start = begin_card(mut out, name)
+    if text.len() < FIXED_VALUE_BYTES {
+        let filled = out.bytes.len() + FIXED_VALUE_BYTES - text.len()
+        pad_to(mut out.bytes, filled)
+    }
+    out.bytes.push_str(text)
+    pad_to(mut out.bytes, start + CARD_BYTES)
+}
+
+pub fn HeaderWriter.whole(mut out: HeaderWriter, name: str, value: u64) { out.number(name, "$value") }
+
+pub fn HeaderWriter.logical(mut out: HeaderWriter, name: str, value: bool) { out.number(name, if value { "T" } else { "F" }) }
+
+pub fn HeaderWriter.text(mut out: HeaderWriter, name: str, text: str) {
+    let escaped = text.replace("'", "''")
+    if escaped.len() > LONGEST_TEXT_BYTES { return }
+    let start = begin_card(mut out, name)
+    out.bytes.push_byte('\'')
+    let begun = out.bytes.len()
+    out.bytes.push_str(escaped)
+    pad_to(mut out.bytes, begun + SHORTEST_TEXT_BYTES)
+    out.bytes.push_byte('\'')
+    pad_to(mut out.bytes, start + CARD_BYTES)
+}
+
+pub fn HeaderWriter.history(mut out: HeaderWriter, text: str) {
+    let start = out.bytes.len()
+    out.bytes.push_str("HISTORY ")
+    let room = CARD_BYTES - KEYWORD_BYTES
+    out.bytes.push_str_range(text, 0, std.num.min(text.len(), room))
+    pad_to(mut out.bytes, start + CARD_BYTES)
+}
+
+pub fn HeaderWriter.finish(move out: HeaderWriter) -> std.bytes.Bytes {
+    let start = out.bytes.len()
+    out.bytes.push_str("END")
+    pad_to(mut out.bytes, start + CARD_BYTES)
+    let whole_blocks = out.bytes.len() + padding_after(out.bytes.len())
+    pad_to(mut out.bytes, whole_blocks)
+    out.bytes
+}

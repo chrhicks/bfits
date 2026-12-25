@@ -1,0 +1,221 @@
+namespace bfits.live_serve
+
+@derive(Copy, Eq)
+enum Verb { Add, Picture, Crop, Save, Status, Reset, Quit }
+
+struct Line {
+    cmd: Option<str>
+    path: Option<str>
+    out: Option<str>
+    bin: Option<u64>
+    x: Option<u64>
+    y: Option<u64>
+    width: Option<u64>
+    height: Option<u64>
+    unknown: Option<str>
+    given: Vec<str>
+}
+
+priv fn verb(name: str) -> Option<Verb> {
+    match name {
+        "add" => .Some(.Add),
+        "picture" => .Some(.Picture),
+        "crop" => .Some(.Crop),
+        "save" => .Some(.Save),
+        "status" => .Some(.Status),
+        "reset" => .Some(.Reset),
+        "quit" => .Some(.Quit),
+        _ => .None,
+    }
+}
+
+priv fn Verb.fields(verb: Verb) -> Vec<str> {
+    match verb {
+        .Add => ["path"],
+        .Picture => ["out", "bin"],
+        .Crop => ["out", "x", "y", "width", "height"],
+        .Save => ["out"],
+        .Status | .Reset | .Quit => [],
+    }
+}
+
+pub fn run(move session: bfits.live_session.Session) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let reader = std.io.StdinLineReader.new(std.io.Options {})
+    loop {
+        let next = try { reader.next_line_bytes()? } catch {
+            std.io.TooLong { .. } => return stopped("a command line is too long")
+            std.sys.IoError { kind, .. } => return stopped("cannot read standard input: $kind")
+        }
+        let .Some(line) = next else { return 0 }
+        if !is_blank(line) {
+            let answer = answer(mut session, line)
+            try { std.sys.Stdio.write_out(answer.text)? } catch { std.sys.IoError { kind, .. } => return stopped("cannot write to standard output: $kind") }
+            if answer.last { return 0 }
+        }
+    }
+}
+
+priv fn stopped(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bfits: $reason")
+    1
+}
+
+priv fn is_blank(line: [u8]) -> bool {
+    for byte in line { if byte != ' ' && byte != '\t' && byte != '\r' { return false } }
+    true
+}
+
+struct Answer { text: str, last: bool }
+
+priv fn answer(mut session: bfits.live_session.Session, bytes: [u8]) -> Answer needs { std.sys.Fs, std.tasks.Tasks } {
+    let name: Option<str> = .None
+    try {
+        let line = read(bytes)?
+        name = line.cmd.clone()
+        let .Some(cmd) = line.cmd else { fail bfits.live_output.problem("bad-json", "cmd is missing") }
+        let .Some(verb) = verb(cmd) else { fail bfits.live_output.problem("unknown-command", "there is no command $cmd") }
+        check_fields(line, verb, cmd)?
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("cmd", cmd)
+        act(mut session, line, verb, mut w)?
+        w.end_object()
+        Answer { text: "${std.json.Writer.finish(move w)}\n", last: verb == .Quit }
+    } catch { bfits.live_output.Problem { code, message } => Answer { text: refusal(name, code, message), last: false } }
+}
+
+priv fn refusal(cmd: Option<str>, code: str, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", false)
+    bfits.live_output.text_or_null(mut w, "cmd", cmd)
+    w.field_str("error", code)
+    w.field_str("message", message)
+    w.end_object()
+    "${std.json.Writer.finish(move w)}\n"
+}
+
+priv fn read(bytes: [u8]) -> Line fails { bfits.live_output.Problem } {
+    let line = Line { cmd: .None, path: .None, out: .None, bin: .None, x: .None, y: .None, width: .None, height: .None, unknown: .None, given: [] }
+    try {
+        std.bytes.validate_utf8(bytes)?
+        let whole = std.json.Cursor.new(bytes)
+        whole.raw()?
+        if whole.kind()? != .Object { fail bfits.live_output.problem("bad-json", "a command must be a JSON object") }
+        while whole.next_field()? is .Some(field) { line.take(field)? }
+        if !whole.at_end() { fail bfits.live_output.problem("bad-json", "there is text after the command") }
+    } catch {
+        std.json.Bad { .. } => fail bfits.live_output.problem("bad-json", "the line is not valid JSON")
+        std.Malformed { .. } => fail bfits.live_output.problem("bad-json", "the line is not UTF-8")
+        bfits.live_output.Problem { code, message } => fail bfits.live_output.problem(code, message)
+    }
+    line
+}
+
+priv fn Line.take(mut line: Line, field: std.json.Field) fails { std.json.Bad, bfits.live_output.Problem } {
+    let name = field.key_str()?
+    if line.given.contains(name) { fail bfits.live_output.problem("bad-field", "$name is given twice") }
+    line.given.push(name.clone())
+    match name {
+        "cmd" => { line.cmd = .Some(text(name, field.value)?) }
+        "path" => { line.path = .Some(text(name, field.value)?) }
+        "out" => { line.out = .Some(text(name, field.value)?) }
+        "bin" => { line.bin = .Some(whole(name, field.value)?) }
+        "x" => { line.x = .Some(whole(name, field.value)?) }
+        "y" => { line.y = .Some(whole(name, field.value)?) }
+        "width" => { line.width = .Some(whole(name, field.value)?) }
+        "height" => { line.height = .Some(whole(name, field.value)?) }
+        _ => { if line.unknown.is_none() { line.unknown = .Some(name) } }
+    }
+}
+
+priv fn text(name: str, value: std.json.Cursor) -> str fails { bfits.live_output.Problem } {
+    let found = try { value.as_str()? } catch { _ => fail bfits.live_output.problem("bad-field", "$name must be text") }
+    if found.is_empty() { fail bfits.live_output.problem("bad-field", "$name is empty") }
+    found
+}
+
+priv fn whole(name: str, value: std.json.Cursor) -> u64 fails { bfits.live_output.Problem } {
+    try { value.as_u64()? } catch { _ => fail bfits.live_output.problem("bad-field", "$name must be a whole number, 0 or more") }
+}
+
+priv fn check_fields(line: Line, verb: Verb, cmd: str) fails { bfits.live_output.Problem } {
+    let known = verb.fields()
+    for name in line.given {
+        if name != "cmd" && !known.contains(name) { fail bfits.live_output.problem("unknown-field", "$cmd has no field $name") }
+    }
+    for name in known {
+        if name != "bin" && !line.given.contains(name) { fail bfits.live_output.problem("bad-field", "$cmd needs $name") }
+    }
+}
+
+priv fn act(mut session: bfits.live_session.Session, line: Line, verb: Verb, mut w: std.json.Writer) needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.live_output.Problem } {
+    let out = line.out ?? ""
+    match verb {
+        .Add => {
+            let path = line.path ?? ""
+            let added = try { session.add(path)? } catch { bfits.live_session.Failure { reason } => fail bfits.live_output.problem("calibration", reason) }
+            bfits.live_output.describe(mut w, added)
+            bfits.live_output.add_costs(mut w, added.costs)
+        }
+        .Picture => {
+            let drawn = bfits.live_output.picture(mut session, out, line.bin ?? bfits.live_output.PICTURE_BIN)?
+            tell_drawn(mut w, session, out, drawn)
+        }
+        .Crop => {
+            let area = bfits.live_render.Box { x: line.x ?? 0, y: line.y ?? 0, width: line.width ?? 0, height: line.height ?? 0 }
+            let drawn = bfits.live_output.crop(mut session, out, area)?
+            w.field_u64("x", area.x)
+            w.field_u64("y", area.y)
+            tell_drawn(mut w, session, out, drawn)
+        }
+        .Save => {
+            let saved = bfits.live_output.save(session, out)?
+            w.field_str("out", out)
+            w.field_u64("width", saved.width)
+            w.field_u64("height", saved.height)
+            w.field_u64("frames", session.frames)
+            w.field_f64("aduScale", saved.scale)
+            w.field_f64("pedestal", saved.pedestal)
+            w.key("ms")
+            w.begin_object()
+            bfits.live_output.milliseconds(mut w, "total", saved.nanoseconds)
+            w.end_object()
+        }
+        .Status => tell_status(mut w, session),
+        .Reset => {
+            session.reset()
+            w.field_u64("frames", 0)
+            w.field_u64("leftOut", 0)
+        }
+        .Quit => {}
+    }
+}
+
+priv fn tell_drawn(mut w: std.json.Writer, session: bfits.live_session.Session, out: str, drawn: bfits.live_output.Drawn) {
+    w.field_str("out", out)
+    w.field_u64("width", drawn.width)
+    w.field_u64("height", drawn.height)
+    w.field_u64("frames", session.frames)
+    bfits.live_output.draw_costs(mut w, drawn.costs)
+}
+
+priv fn tell_status(mut w: std.json.Writer, session: bfits.live_session.Session) {
+    let facts = session.facts()
+    w.field_u64("frames", session.frames)
+    w.field_u64("leftOut", session.left_out)
+    if session.reference() is .Some(shot) {
+        w.field_str("reference", shot.name)
+        w.field_u64("width", facts.width)
+        w.field_u64("height", facts.height)
+    } else {
+        for name in ["reference", "width", "height"] { w.field_null(name) }
+    }
+    bfits.live_output.number_or_null(mut w, "exposureSeconds", facts.exposure)
+    bfits.live_output.number_or_null(mut w, "liveSeconds", facts.live)
+    bfits.live_output.settings(mut w, session.settings)
+    w.field_u64("threads", session.settings.threads)
+    w.field_u64("accumulatorBytes", session.canvas.bytes())
+    w.field_u64("peakResidentBytes", std.perf.peak_rss_bytes() ?? 0)
+}

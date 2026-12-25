@@ -1,0 +1,46 @@
+namespace bfits_bg
+
+priv fn frame_of(width: u64, height: u64) -> Frame { Frame { width, height, planes: 1, axes: 2, data_at: BLOCK_BYTES, row_order: .Some(.TopDown) } }
+
+test "every box lies inside frames of any shape" {
+    let config = Config {}
+    for size in [(1u64, 1u64), (1, 5000), (15, 15), (16, 16), (17, 400), (400, 17), (33, 47), (6248, 4176), (4176, 6248), (20000, 16)] {
+        let grid = box_grid(frame_of(size.0, size.1), config)?
+        for place in grid.places {
+            assert place.x + grid.side <= size.0
+            assert place.y + grid.side <= size.1
+        }
+        assert grid.places.is_empty() == (std.num.min(size.0, size.1) < config.box_side_min_pixels)
+    }
+}
+
+test "the usual frame gets 24 by 16 boxes of 64 pixels" {
+    let grid = box_grid(frame_of(6248, 4176), Config {})?
+    assert grid.side == 64
+    assert grid.places.len() == 384
+}
+
+test "a box size larger than the short side is refused" {
+    let answer = try box_grid(frame_of(500, 100), Config { box_side_pixels: .Some(128) })
+    assert answer is .Err(_)
+    let small = try box_grid(frame_of(500, 8), Config { box_side_pixels: .Some(16) })
+    assert small is .Err(_)
+}
+
+test "lattice nodes start at the first pixel and end at the last" {
+    for shape in [(1u64, 32u64), (2, 32), (32, 32), (33, 32), (34, 32), (6248, 32), (100, 1), (4176, 32)] {
+        let axis = NodeAxis.of(shape.0, shape.1)
+        assert axis.position(0) == 0
+        assert axis.position(axis.count - 1) == shape.0 - 1
+        assert axis.count == (shape.0 - 1 + shape.1 - 1) / shape.1 + 1
+        for i in 1..axis.count { assert axis.position(i) > axis.position(i - 1) }
+    }
+}
+
+test "the lattice step follows the frame size" {
+    let config = Config {}
+    assert lattice_step(frame_of(6248, 4176), config) == 32
+    assert lattice_step(frame_of(100, 50), config) == 1
+    assert lattice_step(frame_of(1, 1), config) == 1
+    assert lattice_step(frame_of(9600, 6400), config) == 50
+}

@@ -1,0 +1,28 @@
+namespace bfits_bg
+
+pub const GAUSSIAN_SPREAD_OF_MEDIAN_DEVIATION: f64 = 1.4826
+pub const GAUSSIAN_SPREAD_OF_MEAN_DEVIATION: f64 = 1.253_314_137_315_500_3
+pub const MEDIAN_ERROR_AT_ONE_SAMPLE: f64 = 1.253_314_137_315_500_3
+
+pub fn quantile_of_sorted(sorted: [f64], share: f64) -> Option<f64> {
+    if sorted.is_empty() { return .None }
+    let last = sorted.len() - 1
+    .Some(sorted[std.num.min((share * last.to_f64()).floor().to_u64(), last)])
+}
+
+pub fn median_of_sorted(sorted: [f64]) -> Option<f64> {
+    let count = sorted.len()
+    if count == 0 { return .None }
+    if count % 2 == 1 { return .Some(sorted[count / 2]) }
+    .Some(sorted[count / 2 - 1] * 0.5 + sorted[count / 2] * 0.5)
+}
+
+pub fn quantile(move values: Vec<f64>, share: f64) -> Option<f64> {
+    std.slice.sort_f64(mut values)
+    quantile_of_sorted(values, share)
+}
+
+pub fn median(move values: Vec<f64>) -> Option<f64> {
+    std.slice.sort_f64(mut values)
+    median_of_sorted(values)
+}

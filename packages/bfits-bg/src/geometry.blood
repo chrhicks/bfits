@@ -1,0 +1,95 @@
+namespace bfits_bg
+
+@derive(Copy)
+pub struct SkyAxes {
+    middle_x: f64
+    middle_y: f64
+    half_long_side: f64
+    area: f64
+}
+
+pub fn SkyAxes.of(frame: Frame) -> SkyAxes {
+    let width = frame.width.to_f64()
+    let height = frame.height.to_f64()
+    let long = std.f64.max(width, height)
+    SkyAxes { middle_x: (width - 1.0) / 2.0, middle_y: (height - 1.0) / 2.0, half_long_side: long / 2.0, area: 4.0 * (width / long) * (height / long) }
+}
+
+pub fn SkyAxes.u(axes: SkyAxes, x: f64) -> f64 { (x - axes.middle_x) / axes.half_long_side }
+
+pub fn SkyAxes.v(axes: SkyAxes, y: f64) -> f64 { (y - axes.middle_y) / axes.half_long_side }
+
+@derive(Copy)
+pub struct BoxPlace {
+    x: u64
+    y: u64
+    u: f64
+    v: f64
+    seed_cell: u64
+}
+
+pub struct BoxGrid {
+    side: u64
+    places: Vec<BoxPlace>
+}
+
+pub fn box_grid(frame: Frame, config: Config) -> BoxGrid fails { Refusal } {
+    let long = std.num.max(frame.width, frame.height)
+    let short = std.num.min(frame.width, frame.height)
+    if config.box_side_pixels is .Some(asked) && asked > short { fail Refusal { reason: "--box-size $asked does not fit a frame whose short side is $short pixels" } }
+    if short < config.box_side_min_pixels { return BoxGrid { side: 0, places: [] } }
+    let along_long = std.num.max(std.num.min(config.boxes_long_side, long / config.box_long_side_pixels_each), 1)
+    let share = short.to_f64() / long.to_f64()
+    let along_short = std.num.max((along_long.to_f64() * share).round().to_u64(), 1)
+    let pitch = long.to_f64() / along_long.to_f64()
+    let steps = (pitch / (config.box_pitch_per_side * config.box_side_step_pixels.to_f64())).round().to_u64()
+    let automatic = std.num.clamp(steps * config.box_side_step_pixels, config.box_side_min_pixels, config.box_side_max_pixels)
+    let side = std.num.min(config.box_side_pixels ?? automatic, short)
+    let is_wide = frame.width >= frame.height
+    let columns = if is_wide { along_long } else { along_short }
+    let rows = if is_wide { along_short } else { along_long }
+    let cell_columns = std.num.min(if is_wide { config.seed_cells_long_side } else { config.seed_cells_short_side }, columns)
+    let cell_rows = std.num.min(if is_wide { config.seed_cells_short_side } else { config.seed_cells_long_side }, rows)
+    let axes = SkyAxes.of(frame)
+    let to_centre = (side - 1).to_f64() / 2.0
+    let places: Vec<BoxPlace> = []
+    for row in 0..rows {
+        for column in 0..columns {
+            let x = box_start(column, columns, frame.width, side)
+            let y = box_start(row, rows, frame.height, side)
+            places.push(BoxPlace {
+                x,
+                y,
+                u: axes.u(x.to_f64() + to_centre),
+                v: axes.v(y.to_f64() + to_centre),
+                seed_cell: (row * cell_rows / rows) * cell_columns + column * cell_columns / columns,
+            })
+        }
+    }
+    BoxGrid { side, places }
+}
+
+priv fn box_start(index: u64, count: u64, length: u64, side: u64) -> u64 {
+    let centre = (2 * index + 1) * length / (2 * count)
+    let start = centre - std.num.min(centre, side / 2)
+    std.num.min(start, length - side)
+}
+
+@derive(Copy)
+pub struct NodeAxis {
+    step: u64
+    count: u64
+    last: u64
+}
+
+pub fn NodeAxis.of(length: u64, step: u64) -> NodeAxis {
+    let last = length - 1
+    let cells = last / step + (if last % step == 0 { 0 } else { 1 })
+    NodeAxis { step, count: cells + 1, last }
+}
+
+pub fn NodeAxis.position(axis: NodeAxis, index: u64) -> u64 { std.num.min(index * axis.step, axis.last) }
+
+pub fn lattice_step(frame: Frame, config: Config) -> u64 {
+    std.num.max(std.num.max(frame.width, frame.height) / config.lattice_cells_long_side, 1)
+}

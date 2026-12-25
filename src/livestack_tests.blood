@@ -1,0 +1,65 @@
+namespace bfits.livestack_tests
+
+test "wrong options are refused before anything is read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = bfits.stack_tests.night(dir, 1)?
+        let root = night.root.clone()
+        let light = night.lights[0].clone()
+        let before = std.sys.Fs.list(root)?.len()
+        let ways: Vec<Vec<str>> = [
+            ["--accumulate-bin", "3"], ["--accumulate-bin", "0"], ["--warp", "nearest"], ["--threads", "0"], ["--max-rms", "0"], ["--snr", "nan"],
+            ["--hot-fraction", "2"], ["--target", "1"], ["--lone-sigma", "0"], ["--bias", "$root/dark-flats"], ["--reject", "sigma"],
+            ["--darks", "$root/nowhere"], ["--darks", "$root/flats/f0.fits", "--flats", "$root/flats", "--dark-flats", "$root/dark-flats", "--bias", "$root/dark-flats"],
+        ]
+        for way in ways {
+            for verb in ["serve", "run"] {
+                let words: Vec<str> = ["livestack", verb.clone()]
+                for word in way { words.push(word.clone()) }
+                if verb == "run" { words.push(light.clone()) }
+                assert bfits.run(words) == 2
+            }
+        }
+        let more: Vec<Vec<str>> = [
+            ["--bin", "9", "--out-png", "$root/a.png"], ["--bin", "3", "--accumulate-bin", "4", "--out-png", "$root/a.png"], ["--crop", "1,2,3:$root/a.png"], ["--crop", "1,2,3,-4:$root/a.png"], ["--crop", "1,2,3,4"],
+            ["--out-png", "$light.png"], ["--out-png", "$root/a.jpg"], ["--out-fits", light.clone()], ["--json", "$light.stats.json"], ["--json", light.clone()],
+            ["--out-png", "$root/a.png", "--crop", "0,0,5,5:$root/a.png"], ["--out-png", "$root/none/a.png"],
+        ]
+        for way in more {
+            let words: Vec<str> = ["livestack", "run", light.clone()]
+            for word in way { words.push(word.clone()) }
+            assert bfits.run(words) == 2
+        }
+        assert bfits.run(["livestack", "run"]) == 2
+        assert std.sys.Fs.list(root)?.len() == before
+        assert std.sys.Fs.list("$root/lights")?.len() == 1
+    }
+}
+
+test "an outside crop, or no usable light, fails and writes nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = bfits.stack_tests.night(dir, 1)?
+        let root = night.root.clone()
+        let before = std.sys.Fs.list(root)?.len()
+        assert bfits.run(["livestack", "run", night.lights[0].clone(), "--out-png", "$root/b.png", "--crop", "600,0,41,5:$root/a.png"]) == 1
+        assert bfits.run(["livestack", "run", "$root/darks", "--out-png", "$root/a.png"]) == 1
+        assert std.sys.Fs.list(root)?.len() == before
+    }
+}
+
+test "a folder of lights is taken in order and reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = bfits.stack_tests.night(dir, 2)?
+        let root = night.root.clone()
+        assert bfits.run(["livestack", "run", "$root/lights", "--warp", "bilinear", "--json", "$root/a.json"]) == 0
+        let report = std.sys.Fs.read_text("$root/a.json")?
+        for part in ["\"warp\":\"bilinear\"", "\"reference\":\"l10.fits\"", "\"frames\":2", "\"leftOut\":0"] { assert report.contains(part) }
+        assert !report.contains(root)
+        assert !report.contains("\"ms\"")
+    }
+}

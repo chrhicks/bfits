@@ -1,0 +1,284 @@
+namespace bfits.pose
+
+pub const KEPT_STARS: u64 = 2000
+const CORNER_STARS: u64 = 300
+const NEIGHBOURS: u64 = 6
+const SHORTEST_SIDE: f64 = 30.0
+const LEAST_DIFFERENCE: f64 = 3.0
+const THINNEST: f64 = 0.1
+const SAME_SIDE: f64 = 0.8
+const SCALE_ERROR: f64 = 0.02
+const VOTE_DEGREES: f64 = 1.0
+const VOTE_PIXELS: f64 = 24.0
+const CLEARLY_DIFFERENT: f64 = 3.0
+const FEWEST_VOTES: u64 = 10
+const LEAST_LEAD: u64 = 5
+const CELLS_ACROSS: i64 = 16777216
+const PIECES_PER_THREAD: u64 = 4
+
+@derive(Copy)
+pub struct Star { pub x: f64, pub y: f64, pub flux: f64, pub snr: f64 }
+
+pub fn brightest(catalogue: bfits.stars.Catalogue) -> Vec<Star> {
+    let from = catalogue.stars.view_of()
+    let stars = [Star { x: from.x[i], y: from.y[i], flux: from.flux[i], snr: from.snr[i] } for i in 0..catalogue.stars.len()]
+    in_order(mut stars)
+    if stars.len() > KEPT_STARS { stars.truncate(KEPT_STARS) }
+    stars
+}
+
+pub fn in_order(mut stars: Vec<Star>) { stars.sort_by { a, b => b.flux.cmp(a.flux).then(a.y.cmp(b.y)).then(a.x.cmp(b.x)) } }
+
+@derive(Copy)
+struct Triangle {
+    longest: f64
+    middle: f64
+    shortest: f64
+    turns_left: bool
+    corners: [u64; 3]
+}
+
+pub struct Shapes {
+    stars: Vec<Star>
+    triangles: Vec<Triangle>
+}
+
+pub fn Shapes.of(stars: Vec<Star>) -> Shapes {
+    let triangles: Vec<Triangle> = []
+    for corners in local_triples(stars) {
+        if triangle(stars, corners) is .Some(one) { triangles.push(one) }
+    }
+    triangles.sort_by { a, b => a.longest.cmp(b.longest).then(a.corners[0].cmp(b.corners[0])).then(a.corners[1].cmp(b.corners[1])).then(a.corners[2].cmp(b.corners[2])) }
+    Shapes { stars: stars.clone(), triangles }
+}
+
+priv fn local_triples(stars: Vec<Star>) -> Vec<[u64; 3]> {
+    let count = std.num.min(stars.len(), CORNER_STARS)
+    if count < 3 { return [] }
+    let keys: Vec<u64> = []
+    for i in 0..count {
+        let near = nearest(stars, i, count)
+        for a in 0..near.len() {
+            for b in a + 1..near.len() {
+                let trio: [u64; 3] = [i, near[a], near[b]]
+                std.slice.sort_u64(mut trio)
+                keys.push((trio[0] * CORNER_STARS + trio[1]) * CORNER_STARS + trio[2])
+            }
+        }
+    }
+    std.slice.sort_u64(mut keys)
+    let triples: Vec<[u64; 3]> = []
+    for i in 0..keys.len() {
+        if i == 0 || keys[i] != keys[i - 1] {
+            triples.push([keys[i] / (CORNER_STARS * CORNER_STARS), keys[i] / CORNER_STARS % CORNER_STARS, keys[i] % CORNER_STARS])
+        }
+    }
+    triples
+}
+
+priv fn nearest(stars: Vec<Star>, of: u64, count: u64) -> Vec<u64> {
+    let near: [u64; 6] = [0; 6]
+    let away: [f64; 6] = [std.f64.INFINITY; 6]
+    for i in 0..count {
+        let distance = squared(stars[of], stars[i])
+        if i != of && distance < away[NEIGHBOURS - 1] {
+            let at = NEIGHBOURS - 1
+            while at > 0 && away[at - 1] > distance {
+                near[at] = near[at - 1]
+                away[at] = away[at - 1]
+                at -= 1
+            }
+            near[at] = i
+            away[at] = distance
+        }
+    }
+    near[..std.num.min(count - 1, NEIGHBOURS)].to_vec()
+}
+
+priv fn squared(a: Star, b: Star) -> f64 { (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) }
+
+priv fn triangle(stars: Vec<Star>, corners: [u64; 3]) -> Option<Triangle> {
+    let sides: [f64; 3] = [0.0; 3]
+    for i in 0..3 { sides[i] = squared(stars[corners[(i + 1) % 3]], stars[corners[(i + 2) % 3]]).sqrt() }
+    let order: [u64; 3] = [0, 1, 2]
+    for pass in [0u64, 1, 0] {
+        if sides[order[pass]] < sides[order[pass + 1]] {
+            let held = order[pass]
+            order[pass] = order[pass + 1]
+            order[pass + 1] = held
+        }
+    }
+    let longest = sides[order[0]]
+    let middle = sides[order[1]]
+    let shortest = sides[order[2]]
+    if shortest < SHORTEST_SIDE || longest - middle < LEAST_DIFFERENCE || middle - shortest < LEAST_DIFFERENCE { return .None }
+    let named: [u64; 3] = [corners[order[0]], corners[order[1]], corners[order[2]]]
+    let a = stars[named[0]]
+    let b = stars[named[1]]
+    let c = stars[named[2]]
+    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if area.abs() < THINNEST * longest * longest { return .None }
+    .Some(Triangle { longest, middle, shortest, turns_left: area > 0.0, corners: named })
+}
+
+@derive(Copy)
+pub struct Pair { pub from: Star, pub to: Star }
+
+@derive(Copy)
+struct Guess {
+    degrees: f64
+    x: f64
+    y: f64
+    reference: u64
+    frame: u64
+}
+
+pub struct Vote {
+    pub votes: u64
+    pub runner_up: u64
+    pub pairs: Vec<Pair>
+}
+
+pub fn Vote.is_clear(vote: Vote) -> bool { vote.votes >= FEWEST_VOTES && vote.votes >= LEAST_LEAD * vote.runner_up }
+
+pub fn vote_in_parallel(reference: Shapes, frame: Shapes, centre_x: f64, centre_y: f64, threads: u64) -> Vote needs { std.tasks.Tasks } {
+    let guesses = guesses(reference, frame, centre_x, centre_y)
+    if guesses.is_empty() { return Vote { votes: 0, runner_up: 0, pairs: [] } }
+    let cells = Cells.of(guesses)
+    let pieces = std.num.min(threads * PIECES_PER_THREAD, guesses.len())
+    let counted = std.tasks.for_n_bounded(pieces, threads) { piece =>
+        [cells.count(guesses, i) for i in guesses.len() * piece / pieces..guesses.len() * (piece + 1) / pieces]
+    }
+    let votes: Vec<u64> = []
+    for part in counted { for count in part { votes.push(count) } }
+    elected(reference, frame, guesses, cells, votes)
+}
+
+pub fn vote(reference: Shapes, frame: Shapes, centre_x: f64, centre_y: f64) -> Vote {
+    let guesses = guesses(reference, frame, centre_x, centre_y)
+    if guesses.is_empty() { return Vote { votes: 0, runner_up: 0, pairs: [] } }
+    let cells = Cells.of(guesses)
+    elected(reference, frame, guesses, cells, [cells.count(guesses, i) for i in 0..guesses.len()])
+}
+
+priv fn elected(reference: Shapes, frame: Shapes, guesses: Vec<Guess>, cells: Cells, votes: Vec<u64>) -> Vote {
+    let best: u64 = 0
+    for i in 0..votes.len() {
+        if votes[i] > votes[best] { best = i }
+    }
+    let runner_up: u64 = 0
+    for i in 0..votes.len() {
+        if apart(guesses[i], guesses[best]) > CLEARLY_DIFFERENT * CLEARLY_DIFFERENT { runner_up = std.num.max(runner_up, votes[i]) }
+    }
+    let pairs: Vec<Pair> = []
+    for i in cells.agreeing(guesses, best) {
+        for corner in 0..3 {
+            pairs.push(Pair {
+                from: reference.stars[reference.triangles[guesses[i].reference].corners[corner]],
+                to: frame.stars[frame.triangles[guesses[i].frame].corners[corner]],
+            })
+        }
+    }
+    Vote { votes: votes[best], runner_up, pairs }
+}
+
+priv fn guesses(reference: Shapes, frame: Shapes, centre_x: f64, centre_y: f64) -> Vec<Guess> {
+    let found: Vec<Guess> = []
+    for j in 0..frame.triangles.len() {
+        let seen = frame.triangles[j]
+        let i = std.slice.partition_point(reference.triangles) { known => known.longest < seen.longest - SAME_SIDE }
+        while i < reference.triangles.len() && reference.triangles[i].longest <= seen.longest + SAME_SIDE {
+            let known = reference.triangles[i]
+            let alike = (known.middle - seen.middle).abs() <= SAME_SIDE && (known.shortest - seen.shortest).abs() <= SAME_SIDE
+            if alike && known.turns_left == seen.turns_left {
+                if guess(reference, frame, i, j, centre_x, centre_y) is .Some(one) { found.push(one) }
+            }
+            i += 1
+        }
+    }
+    found
+}
+
+priv fn guess(reference: Shapes, frame: Shapes, i: u64, j: u64, centre_x: f64, centre_y: f64) -> Option<Guess> {
+    let from = [reference.stars[corner] for corner in reference.triangles[i].corners]
+    let to = [frame.stars[corner] for corner in frame.triangles[j].corners]
+    let from_x = (from[0].x + from[1].x + from[2].x) / 3.0
+    let from_y = (from[0].y + from[1].y + from[2].y) / 3.0
+    let to_x = (to[0].x + to[1].x + to[2].x) / 3.0
+    let to_y = (to[0].y + to[1].y + to[2].y) / 3.0
+    let along: f64 = 0.0
+    let across: f64 = 0.0
+    let size: f64 = 0.0
+    for corner in 0..3 {
+        let x = from[corner].x - from_x
+        let y = from[corner].y - from_y
+        let u = to[corner].x - to_x
+        let v = to[corner].y - to_y
+        along += u * x + v * y
+        across += v * x - u * y
+        size += x * x + y * y
+    }
+    let cosine = along / size
+    let sine = across / size
+    if ((cosine * cosine + sine * sine).sqrt() - 1.0).abs() > SCALE_ERROR { return .None }
+    .Some(Guess {
+        degrees: std.f64.atan2(sine, cosine) * 180.0 / std.f64.PI,
+        x: to_x + cosine * (centre_x - from_x) - sine * (centre_y - from_y) - centre_x,
+        y: to_y + sine * (centre_x - from_x) + cosine * (centre_y - from_y) - centre_y,
+        reference: i,
+        frame: j,
+    })
+}
+
+priv fn apart(a: Guess, b: Guess) -> f64 {
+    let turn = (a.degrees - b.degrees).abs()
+    let angle = std.f64.min(turn, 360.0 - turn) / VOTE_DEGREES
+    let x = (a.x - b.x) / VOTE_PIXELS
+    let y = (a.y - b.y) / VOTE_PIXELS
+    angle * angle + x * x + y * y
+}
+
+struct Cells {
+    keys: Vec<i64>
+    order: Vec<u64>
+}
+
+priv fn cell(guess: Guess, right: i64, down: i64) -> i64 {
+    ((guess.y / VOTE_PIXELS).floor().to_i64() + down) * CELLS_ACROSS + (guess.x / VOTE_PIXELS).floor().to_i64() + right
+}
+
+priv fn Cells.of(guesses: Vec<Guess>) -> Cells {
+    let order: Vec<u64> = [i for i in 0..guesses.len()]
+    let cells = [cell(guess, 0, 0) for guess in guesses]
+    order.sort_by { a, b => cells[a].cmp(cells[b]).then(a.cmp(b)) }
+    Cells { keys: [cells[i] for i in order], order }
+}
+
+priv fn Cells.count(cells: Cells, guesses: Vec<Guess>, of: u64) -> u64 {
+    let found: u64 = 0
+    for down in -1i64..2 {
+        let last = cell(guesses[of], 1, down)
+        let first = cell(guesses[of], -1, down)
+        let at = std.slice.partition_point(cells.keys) { key => key < first }
+        while at < cells.keys.len() && cells.keys[at] <= last {
+            if apart(guesses[of], guesses[cells.order[at]]) <= 1.0 { found += 1 }
+            at += 1
+        }
+    }
+    found
+}
+
+priv fn Cells.agreeing(cells: Cells, guesses: Vec<Guess>, of: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for down in -1i64..2 {
+        let last = cell(guesses[of], 1, down)
+        let first = cell(guesses[of], -1, down)
+        let at = std.slice.partition_point(cells.keys) { key => key < first }
+        while at < cells.keys.len() && cells.keys[at] <= last {
+            if apart(guesses[of], guesses[cells.order[at]]) <= 1.0 { found.push(cells.order[at]) }
+            at += 1
+        }
+    }
+    found.sort()
+    found
+}

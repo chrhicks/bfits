@@ -1,0 +1,131 @@
+namespace bfits.night_sky
+
+pub const WIDTH: u64 = 640
+pub const HEIGHT: u64 = 512
+pub const PEDESTAL: f64 = 500.0
+pub const NOISE: f64 = 8.0
+pub const SKY: [f64; 3] = [300.0, 460.0, 280.0]
+pub const HOT: [u64; 5] = [64200, 64202, 130111, 200333, 327039]
+
+@derive(Copy)
+pub struct Spot { pub x: f64, pub y: f64, pub height: f64 }
+
+const WIDE: f64 = 1.6
+
+pub fn stars(seed: u64) -> Vec<Spot> {
+    let dice = std.rand.seeded(seed)
+    let all: Vec<Spot> = []
+    for i in 0u64..154 {
+        let x = 28.0 + 45.0 * (i % 14).to_f64() + 24.0 * (dice.unit() - 0.5)
+        let y = 28.0 + 45.0 * (i / 14).to_f64() + 24.0 * (dice.unit() - 0.5)
+        all.push(Spot { x, y, height: 600.0 / std.f64.max(dice.unit(), 0.03) })
+    }
+    all
+}
+
+pub fn turned(degrees: f64, right: f64, down: f64) -> bfits.align.Homography {
+    let angle = degrees * std.f64.PI / 180.0
+    let scale = WIDTH.to_f64() / 2.0
+    bfits.align.Homography.new(WIDTH, HEIGHT, [angle.cos(), -angle.sin(), right / scale, angle.sin(), angle.cos(), down / scale, 0.0, 0.0])
+}
+
+pub fn seen(stars: Vec<Spot>, map: bfits.align.Homography) -> Vec<f64> {
+    let light = Vec.filled<f64>(WIDTH * HEIGHT, 0.0)
+    for star in stars {
+        let at = map.apply(star.x, star.y)
+        for i in 0i64..441 {
+            let x = at.x.floor().to_i64() + i % 21 - 10
+            let y = at.y.floor().to_i64() + i / 21 - 10
+            if x >= 0 && y >= 0 && x < WIDTH.to_i64() && y < HEIGHT.to_i64() {
+                let dx = x.to_f64() - at.x
+                let dy = y.to_f64() - at.y
+                light[y.to_u64() * WIDTH + x.to_u64()] += star.height * (-(dx * dx + dy * dy) / (2.0 * WIDE * WIDE)).exp()
+            }
+        }
+    }
+    light
+}
+
+pub fn dimming(i: u64) -> f64 {
+    let x = (i % WIDTH).to_f64() / 320.0 - 1.0
+    let y = (i / WIDTH).to_f64() / 256.0 - 1.0
+    1.0 - 0.2 * (x * x + y * y)
+}
+
+pub fn exposed(light: Vec<f64>, brightness: f64) -> Vec<f64> {
+    [PEDESTAL + brightness * dimming(i) * (SKY[bfits.night.colour(WIDTH, i)] + light[i]) for i in 0..light.len()]
+}
+
+pub fn heated(move levels: Vec<f64>) -> Vec<f64> {
+    for at in HOT { levels[at] += 3000.0 }
+    levels
+}
+
+pub struct Night {
+    pub root: str
+    pub lights: Vec<str>
+    pub calibration: Vec<str>
+}
+
+pub fn Night.command(night: Night, out: str, more: Vec<str>) -> Vec<str> {
+    let words: Vec<str> = ["stack"]
+    for path in night.lights { words.push(path.clone()) }
+    for word in night.calibration { words.push(word.clone()) }
+    words.push("--out")
+    words.push("${night.root}/$out")
+    for word in more { words.push(word.clone()) }
+    words
+}
+
+pub fn calibrate(dir: std.r#test.TempDir) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let panel: [f64; 3] = [13000.0, 20000.0, 11600.0]
+    for k in 0u64..6 {
+        let flicker = 1.0 + 0.01 * k.to_f64()
+        let flat = [PEDESTAL + flicker * panel[bfits.night.colour(WIDTH, i)] * dimming(i) for i in 0..WIDTH * HEIGHT]
+        bfits.night.write(dir, "darks/d$k.fits", bfits.night.taken("Dark Frame", 60.0), WIDTH, bfits.night.shaken(heated(bfits.night.even(WIDTH, HEIGHT, PEDESTAL)), 3.0, 100 + k))?
+        bfits.night.write(dir, "flats/f$k.fits", bfits.night.taken("Flat Field", 0.5), WIDTH, bfits.night.shaken(flat, 60.0, 200 + k))?
+        bfits.night.write(dir, "dark-flats/b$k.fits", bfits.night.taken("Dark Frame", 0.5), WIDTH, bfits.night.shaken(bfits.night.even(WIDTH, HEIGHT, PEDESTAL), 3.0, 300 + k))?
+    }
+    let root = dir.path()
+    ["--darks", "$root/darks", "--flats", "$root/flats", "--dark-flats", "$root/dark-flats"]
+}
+
+pub struct Picture {
+    pub cards: Vec<str>
+    pub planes: Vec<Vec<f64>>
+    pub bytes: Vec<u8>
+}
+
+pub fn Picture.value(picture: Picture, name: str) -> str {
+    for card in picture.cards {
+        if card.starts_with("$name ") || card.starts_with("$name=") {
+            let value: view str = card[10..80]
+            return value.trim()
+        }
+    }
+    ""
+}
+
+pub fn read(path: str) -> Picture needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let cards: Vec<str> = []
+    for i in 0u64..36 { cards.push(card(bytes[i * 80..(i + 1) * 80])) }
+    let picture = Picture { cards, planes: [], bytes }
+    let size = number(picture.value("NAXIS1")).to_u64() * number(picture.value("NAXIS2")).to_u64()
+    let scale = number(picture.value("ADUSCALE"))
+    let pedestal = number(picture.value("PEDESTAL"))
+    for colour in 0u64..3 {
+        let plane: Vec<f64> = []
+        for i in 0..size {
+            let at = 2880 + (colour * size + i) * 4
+            let bits = picture.bytes[at].to_u32() << 24 | picture.bytes[at + 1].to_u32() << 16 | picture.bytes[at + 2].to_u32() << 8 | picture.bytes[at + 3].to_u32()
+            plane.push(std.f32.from_bits(bits).to_f64() * scale - pedestal)
+        }
+        picture.planes.push(plane)
+    }
+    picture
+}
+
+pub fn number(text: str) -> f64 { try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => std.f64.NAN } }
+
+priv fn card(bytes: [u8]) -> str { try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => "not text" } }

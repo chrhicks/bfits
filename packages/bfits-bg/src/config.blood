@@ -1,0 +1,92 @@
+namespace bfits_bg
+
+@derive(Copy, Eq, cli.Value)
+pub enum Mode {
+    Gradient
+    Uneven
+}
+
+pub fn Mode.name(mode: Mode) -> str {
+    match mode {
+        .Gradient => "gradient",
+        .Uneven => "uneven",
+    }
+}
+
+@derive(Copy, Eq, cli.Value)
+pub enum SkyLevel {
+    Neutralize
+    Preserve
+}
+
+pub fn SkyLevel.name(level: SkyLevel) -> str {
+    match level {
+        .Neutralize => "neutralize",
+        .Preserve => "preserve",
+    }
+}
+
+pub struct Config {
+    mode: Mode = Mode.Gradient
+    sky_level: SkyLevel = SkyLevel.Neutralize
+
+    boxes_long_side: u64 = 24
+    box_side_pixels: Option<u64> = Option.None
+    box_side_min_pixels: u64 = 16
+    box_side_max_pixels: u64 = 128
+    box_side_step_pixels: u64 = 8
+    box_pitch_per_side: f64 = 4.0
+    box_long_side_pixels_each: u64 = 16
+
+    hole_min_pixels: u64 = 64
+
+    star_cut_box_noise: f64 = 3.0
+    star_rounds: u64 = 8
+    covered_share_min: f64 = 0.5
+    zero_share_limit: f64 = 0.5
+    clipped_share_max: f64 = 0.25
+    noise_max_quiet: f64 = 3.0
+    quiet_noise_quantile: f64 = 0.25
+    quiet_noise_floor_of_level: f64 = 0.000_000_953_674_316_406_25
+
+    seed_cells_long_side: u64 = 6
+    seed_cells_short_side: u64 = 4
+    seed_quantile: f64 = 0.1
+    triangle_min_frame_area: f64 = 0.05
+    hug_quantile: f64 = 0.15
+    below_quantile: f64 = 0.05
+    rival_score_ratio: f64 = 1.5
+    rival_separation_quiet_noise: f64 = 1.0
+
+    tolerance_scatter: f64 = 3.0
+    low_limit_scatter: f64 = 3.0
+    scatter_floor_box_errors: f64 = 5.0
+    scatter_boxes_min: u64 = 6
+    plane_start_scatter_quiet_noise: f64 = 0.25
+    plane_start_spread_min: f64 = 0.2
+    tilt_scatter_quiet_noise: f64 = 1.5
+    tilt_sky_share_max: f64 = 0.3
+    fit_rounds: u64 = 20
+    settle_of_scatter_floor: f64 = 0.01
+    kept_weight: f64 = 0.5
+    solved_weight_min: f64 = 0.001
+
+    plane_boxes_min: u64 = 12
+    surface_boxes_min: u64 = 30
+    plane_spread_min: f64 = 0.05
+    surface_spread_min: f64 = 0.2
+    smoothing_long_side: f64 = 0.5
+    ridge_of_diagonal: f64 = 0.000_000_000_001
+    pivot_floor_of_largest: f64 = 0.000_000_000_001
+    residual_limit: f64 = 0.000_000_001
+
+    lattice_cells_long_side: u64 = 192
+    band_rows: u64 = 64
+    sky_margin_box_noise: f64 = 5.0
+
+    preview_block_pixels: u64 = 4
+    preview_sky_shown: f64 = 0.25
+    preview_shadow_scatter: f64 = 2.8
+
+    output_file_mode: u32 = 0o644
+}

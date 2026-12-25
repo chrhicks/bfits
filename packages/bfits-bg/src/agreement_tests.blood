@@ -1,0 +1,282 @@
+namespace bfits_bg
+
+const FIELD_WIDTH: u64 = 480
+const FIELD_HEIGHT: u64 = 320
+const ONE_SIDED_NEBULA_FROM: f64 = 0.35
+const CENTRED_NEBULA_RADIUS: f64 = 0.455
+const NEBULA_FADES_IN_OVER: f64 = 0.1
+const NEBULA_NOISE_UNITS: f64 = 8.0
+const DARK_SHARE: f64 = 0.15
+const ENVELOPE_QUANTILE: f64 = 0.05
+const ENVELOPE_ROUNDS: u64 = 200
+const ENVELOPE_SMALLEST_MISS: f64 = 0.0001
+
+@derive(Copy, Eq)
+enum NebulaPlace {
+    Centred
+    OneSided
+}
+
+priv fn nebula(place: NebulaPlace, x: f64, y: f64) -> f64 {
+    let along = x / FIELD_WIDTH.to_f64()
+    let down = y / FIELD_HEIGHT.to_f64()
+    let depth = match place {
+        .Centred => CENTRED_NEBULA_RADIUS - std.f64.hypot(along - 0.5, down - 0.5),
+        .OneSided => along - ONE_SIDED_NEBULA_FROM,
+    }
+    if depth <= 0.0 { return 0.0 }
+    let texture = 1.0 + 0.3 * (along * 17.0).sin() * (down * 11.0).cos()
+    TEST_NOISE * NEBULA_NOISE_UNITS * texture * std.f64.min(1.0, depth / NEBULA_FADES_IN_OVER)
+}
+
+priv fn cast_and_tilt(plane: u64, x: f64, y: f64) -> f64 {
+    let across = x / FIELD_WIDTH.to_f64() - 0.5
+    let up = y / FIELD_HEIGHT.to_f64() - 0.5
+    if plane == 0 { return 0.100 + 0.012 * across - 0.004 * up }
+    if plane == 1 { return 0.300 - 0.006 * across + 0.008 * up }
+    0.120 + 0.003 * across + 0.005 * up
+}
+
+priv fn red_nebula_stack(place: NebulaPlace) -> Vec<u8> {
+    synthetic_fits(Synthetic { width: FIELD_WIDTH, height: FIELD_HEIGHT, planes: 3 }) { p, x, y =>
+        cast_and_tilt(p, x.to_f64(), y.to_f64()) + (if p == 0 { nebula(place, x.to_f64(), y.to_f64()) } else { 0.0 }) + TEST_NOISE * steady_noise(p, x, y)
+    }
+}
+
+priv fn lower_envelope(points: [Point], config: Config) -> Plane fails { Refusal } {
+    let weights: Vec<f64> = Vec.filled(points.len(), 1.0)
+    let plane = present(fit_plane(points, weights, config))?
+    for _round in 0..ENVELOPE_ROUNDS {
+        for i in 0..points.len() {
+            let above = points[i].height - plane.at(points[i].u, points[i].v)
+            let side = if above > 0.0 { ENVELOPE_QUANTILE } else { 1.0 - ENVELOPE_QUANTILE }
+            weights[i] = side / std.f64.max(above.abs(), ENVELOPE_SMALLEST_MISS)
+        }
+        plane = present(fit_plane(points, weights, config))?
+    }
+    plane
+}
+
+priv fn darkest_boxes(planes: [Vec<SkyBox>], config: Config) -> Vec<u64> fails { Refusal } {
+    let highest_excess: Vec<f64> = Vec.filled(planes[0].len(), std.f64.NEG_INFINITY)
+    for boxes in planes {
+        let noises: Vec<f64> = []
+        for sampled in boxes { noises.push(sampled.noise) }
+        let noise = present(median(move noises))?
+        let points: Vec<Point> = []
+        for sampled in boxes { points.push(Point { u: sampled.place.u, v: sampled.place.v, height: sampled.level / noise, error: 0.0, seed_cell: 0 }) }
+        let envelope = lower_envelope(points, config)?
+        for i in 0..points.len() { highest_excess[i] = std.f64.max(highest_excess[i], points[i].height - envelope.at(points[i].u, points[i].v)) }
+    }
+    let ranked: Vec<u64> = []
+    for i in 0..highest_excess.len() { ranked.push(i) }
+    ranked.sort_by { a, b => highest_excess[a].cmp(highest_excess[b]) }
+    ranked.truncate((DARK_SHARE * ranked.len().to_f64()).floor().to_u64())
+    ranked
+}
+
+priv fn box_means(flat: Flattened, plane: u64, members: [u64], side: u64) -> Vec<f64> {
+    let means: Vec<f64> = []
+    for i in members {
+        let place = flat.analysis.boxes[plane][i].place
+        let sum: f64 = 0.0
+        for y in place.y..place.y + side {
+            for x in place.x..place.x + side { sum += flat.pixel(plane, x, y).to_f64() }
+        }
+        means.push(sum / (side * side).to_f64())
+    }
+    means
+}
+
+priv fn nebula_in_box(nebula_place: NebulaPlace, at: BoxPlace, side: u64) -> f64 {
+    let sum: f64 = 0.0
+    for y in at.y..at.y + side {
+        for x in at.x..at.x + side { sum += nebula(nebula_place, x.to_f64(), y.to_f64()) }
+    }
+    sum / (side * side).to_f64()
+}
+
+test "a red nebula over 65 percent of the frame stays red over a neutral dark sky" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let config = Config {}
+        for nebula_place in [NebulaPlace.Centred, NebulaPlace.OneSided] {
+            let flat = flatten_bytes(red_nebula_stack(nebula_place), config, 8)?
+            assert flat.analysis.levels.policy is .Neutralize
+            let side = box_grid(flat.frame, config)?.side
+            let everywhere: Vec<u64> = []
+            let sky: Vec<u64> = []
+            let emission: Vec<u64> = []
+            let truth: Vec<f64> = []
+            for i in 0..flat.analysis.boxes[0].len() {
+                let light = nebula_in_box(nebula_place, flat.analysis.boxes[0][i].place, side)
+                everywhere.push(i)
+                if light == 0.0 {
+                    sky.push(i)
+                } else {
+                    emission.push(i)
+                    truth.push(light)
+                }
+            }
+            assert emission.len().to_f64() > 0.65 * everywhere.len().to_f64()
+
+            let darkest = darkest_boxes(flat.analysis.boxes, config)?
+            assert darkest.len() == 57
+            if nebula_place is .Centred {
+                for i in darkest { assert nebula_in_box(nebula_place, flat.analysis.boxes[0][i].place, side) < 0.2 * TEST_NOISE }
+            }
+            let dark = if nebula_place is .Centred { darkest } else { sky }
+            let dark_levels: Vec<f64> = []
+            for plane in 0..3 { dark_levels.push(present(median(box_means(flat, plane, dark, side)))?) }
+            assert widest_gap(dark_levels) < 0.1 * TEST_NOISE
+
+            let red = box_means(flat, 0, emission, side)
+            let mean_change: f64 = 0.0
+            for k in 0..emission.len() {
+                let change = red[k] - dark_levels[0] - truth[k]
+                assert change.abs() < 0.8 * TEST_NOISE
+                mean_change += change / emission.len().to_f64()
+            }
+            assert mean_change.abs() < 0.5 * TEST_NOISE
+
+            let broad_red = present(median(box_means(flat, 0, everywhere, side)))?
+            let broad_green = present(median(box_means(flat, 1, everywhere, side)))?
+            assert broad_red - broad_green > 4.0 * TEST_NOISE
+        }
+    }
+}
+
+test "the reference positions move the common level but never one colour against another" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let config = Config {}
+        let analysis = flatten_bytes(red_nebula_stack(.OneSided), config, 8)?.analysis
+        let only_kept: Vec<Vec<SkyBox>> = []
+        for plane in 0..3 {
+            let boxes = analysis.boxes[plane].clone()
+            for i in 0..boxes.len() { boxes[i].is_covered = false }
+            for i in analysis.channels[plane].kept { boxes[i].is_covered = true }
+            only_kept.push(boxes)
+        }
+        let from_all = analysis.levels
+        let from_kept = settle_levels(analysis.channels, only_kept, config)
+        assert (present(from_all.references[0])? - present(from_kept.references[0])?).abs() > 2.0 * TEST_NOISE
+        for levels in [from_all, from_kept] {
+            assert levels.policy is .Neutralize
+            assert levels.bases[0] == levels.bases[1] && levels.bases[1] == levels.bases[2]
+        }
+    }
+}
+
+const GAP_LIMIT_NOISE_UNITS: f64 = 0.25
+const EMISSION_SHARE: f64 = 0.7
+const FAINTEST_EMISSION: f64 = 0.8
+const BRIGHTEST_EMISSION: f64 = 3.0
+const VIGNETTING_AT_CORNER: f64 = 1.5
+const BAND_HALF_WIDTH: f64 = 0.35
+const STEP_HEIGHT: f64 = 0.5
+
+struct ColourScene {
+    planes: Vec<Vec<SkyBox>>
+    channels: Vec<Channel>
+    clear: Vec<u64>
+}
+
+priv fn colour_scene(config: Config, scatter: f64, mut rng: std.rand.Rng, emission: [f64], bend: (u64, BoxPlace) -> f64) -> ColourScene fails { Refusal } {
+    let scene = ColourScene { planes: [], channels: [], clear: [] }
+    for i in 0..emission.len() {
+        if emission[i] == 0.0 { scene.clear.push(i) }
+    }
+    for colour in 0..3 {
+        let turn = rng.range_f64(0.0, std.f64.TAU)
+        let boxes = made_boxes(wide_frame(), config) { place, i =>
+            let tilt = 1.5 * (turn.cos() * place.u + turn.sin() * place.v)
+            10.0 + tilt + bend(colour, place) + (if colour == 0 { emission[i] } else { 0.0 }) + scatter * rng.normal()
+        }?
+        scene.channels.push(fit_channel(boxes, SkyAxes.of(wide_frame()).area, config))
+        scene.planes.push(boxes)
+    }
+    scene
+}
+
+priv fn colour_gap(scene: ColourScene, members: [u64]) -> f64 fails { Refusal } {
+    let levels: Vec<f64> = []
+    for colour in 0..3 {
+        let sky = present(scene.channels[colour].sky.clone())?
+        let flattened: Vec<f64> = []
+        for i in members {
+            let sampled = scene.planes[colour][i]
+            flattened.push(sampled.level - sky.at(sampled.place.u, sampled.place.v))
+        }
+        levels.push(present(median(move flattened))?)
+    }
+    widest_gap(levels)
+}
+
+priv fn short_side_position(place: BoxPlace) -> f64 { place.v * 1.5 }
+
+priv fn diffuse_emission(places: [SkyBox], across: f64, down: f64) -> Vec<f64> {
+    let texture: Vec<f64> = []
+    for sampled in places {
+        let u = sampled.place.u
+        let v = short_side_position(sampled.place)
+        texture.push((3.1 * u + across).sin() * (2.7 * v + down).cos() + 0.4 * (5.3 * u - 2.0 * v + down).sin())
+    }
+    let emission: Vec<f64> = []
+    for value in texture {
+        let lower: u64 = 0
+        for other in texture {
+            if other < value { lower += 1 }
+        }
+        let lit = (lower.to_f64() / texture.len().to_f64() - (1.0 - EMISSION_SHARE)) / EMISSION_SHARE
+        emission.push(if lit > 0.0 { FAINTEST_EMISSION + (BRIGHTEST_EMISSION - FAINTEST_EMISSION) * lit } else { 0.0 })
+    }
+    emission
+}
+
+test "faint red emission over 70 percent of a vignetted sky does not lift the red plane" {
+    let config = Config {}
+    let places = made_boxes(wide_frame(), config) { _place, _i => 0.0 }?
+    for green_share in [1.0f64, 0.67] {
+        for seed in 0..12 {
+            let rng = std.rand.seeded(900 + seed)
+            let emission = diffuse_emission(places, rng.range_f64(0.0, std.f64.TAU), rng.range_f64(0.0, std.f64.TAU))
+            let scene = colour_scene(config, 0.03, mut rng, emission) { colour, place =>
+                let v = short_side_position(place)
+                -VIGNETTING_AT_CORNER * (place.u * place.u + v * v) / 2.0 * (if colour == 1 { green_share } else { 1.0 })
+            }?
+            let darkest = darkest_boxes(scene.planes, config)?
+            assert colour_gap(scene, darkest)? < GAP_LIMIT_NOISE_UNITS
+            assert colour_gap(scene, scene.clear)? < GAP_LIMIT_NOISE_UNITS
+        }
+    }
+}
+
+test "a quiet side does not outvote a mildly different sky on the other side" {
+    let config = Config {}
+    let places = made_boxes(wide_frame(), config) { _place, _i => 0.0 }?
+    let emission: Vec<f64> = []
+    for sampled in places {
+        let depth = BAND_HALF_WIDTH - sampled.place.u.abs()
+        emission.push(if depth > 0.0 { FAINTEST_EMISSION + 6.0 * depth } else { 0.0 })
+    }
+    for scatter in [0.02f64, 0.05] {
+        for seed in 0..12 {
+            let rng = std.rand.seeded(300 + seed)
+            let scene = colour_scene(config, scatter, mut rng, emission) { colour, place =>
+                let step = STEP_HEIGHT * (1.0 + (6.0 * (place.u - 0.3)).tanh()) / 2.0
+                step * (if colour == 0 { 1.0 } else if colour == 1 { -0.6 } else { 0.2 })
+            }?
+            let red = scene.channels[0]
+            assert present(red.spread)? > 0.9
+            let truth: Vec<Point> = []
+            for i in scene.clear {
+                let sampled = scene.planes[0][i]
+                truth.push(Point { u: sampled.place.u, v: sampled.place.v, height: sampled.level, error: 0.0, seed_cell: 0 })
+            }
+            let evenly: Vec<f64> = Vec.filled(truth.len(), 1.0)
+            let balanced = present(fit_plane(truth, evenly, config))?
+            assert worst_miss(red, scene.planes[0]) { place => balanced.at(place.u, place.v) } < GAP_LIMIT_NOISE_UNITS
+            assert colour_gap(scene, darkest_boxes(scene.planes, config)?)? < GAP_LIMIT_NOISE_UNITS
+            assert colour_gap(scene, scene.clear)? < GAP_LIMIT_NOISE_UNITS
+        }
+    }
+}

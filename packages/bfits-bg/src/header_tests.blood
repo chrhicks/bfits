@@ -1,0 +1,66 @@
+namespace bfits_bg
+
+priv fn plain_shape(width: u64, height: u64, planes: u64) -> Synthetic { Synthetic { width, height, planes } }
+
+priv fn frame_from(shape: Synthetic) -> Result<Frame, Refusal> {
+    let file = synthetic_fits(shape) { _p, _x, _y => 0.5 }
+    try {
+        let header = read_header(file)?
+        read_frame(header, file.len())?
+    }
+}
+
+test "shapes of one and three planes are read" {
+    let mono = frame_from(plain_shape(5, 4, 1))?
+    assert mono.planes == 1 && mono.axes == 2 && mono.row_order.is_none()
+    let colour = frame_from(Synthetic { width: 5, height: 4, planes: 3, texts: [("ROWORDER", "TOP-DOWN")] })?
+    assert colour.planes == 3 && colour.axes == 3 && colour.row_order is .Some(.TopDown)
+    assert colour.data_at == BLOCK_BYTES
+}
+
+test "other shapes and scaled pixels are refused" {
+    assert frame_from(plain_shape(5, 4, 2)) is .Err(_)
+    assert frame_from(plain_shape(0, 4, 1)) is .Err(_)
+    assert frame_from(Synthetic { width: 5, height: 4, planes: 1, numbers: [("BZERO", "32768.0")] }) is .Err(_)
+    assert frame_from(Synthetic { width: 5, height: 4, planes: 1, numbers: [("BSCALE", "2.0")] }) is .Err(_)
+    assert frame_from(Synthetic { width: 5, height: 4, planes: 1, numbers: [("BZERO", "0.0"), ("BSCALE", "1")] }) is .Ok(_)
+}
+
+test "sizes that overflow are caught before any arithmetic on them" {
+    assert (try data_end(2880, 1 << 32, 1 << 32, 3)) is .Err(_)
+    assert (try data_end(2880, std.u64.MAX, 1, 1)) is .Err(_)
+    assert (try data_end(2880, 6248, 4176, 3)) == Result.Ok(313_102_656)
+}
+
+test "a file without its last pixel is refused" {
+    let file = synthetic_fits(plain_shape(100, 100, 1)) { _p, _x, _y => 0.5 }
+    let header = read_header(file)?
+    assert (try read_frame(header, 2880 + 40_000)) is .Ok(_)
+    assert (try read_frame(header, 2880 + 39_999)) is .Err(_)
+}
+
+test "files that are not FITS are refused" {
+    assert (try read_header([])) is .Err(_)
+    let blank: Vec<u8> = Vec.filled(2880, ' ')
+    assert (try read_header(blank)) is .Err(_)
+    let binary: Vec<u8> = Vec.filled(2880, 7)
+    assert (try read_header(binary)) is .Err(_)
+}
+
+test "card values follow the FITS rules" {
+    assert card_value(std.bytes.of_str(" 'it''s  '  / note")) == CardValue.Text("it's")
+    assert card_value(std.bytes.of_str("   1.5D2 / note")) == CardValue.Number("1.5D2")
+    assert card_value(std.bytes.of_str("   T")) == CardValue.Logical(true)
+    assert card_value(std.bytes.of_str("   nonsense")) == CardValue.Unusable
+    assert card_value(std.bytes.of_str(" 'open")) == CardValue.Unusable
+    assert number_value("1.5D2") == Option.Some(150.0)
+    assert number_value("+2") == Option.Some(2.0)
+    assert number_value("nan").is_none()
+    assert number_value("").is_none()
+}
+
+test "ROWORDER is read without regard to case or outer spaces" {
+    for text in ["TOP-DOWN", "top-down", "Top-Down", " tOP-dOWN  "] { assert row_order_from(text) is .Some(.TopDown) }
+    for text in ["BOTTOM-UP", "bottom-up", "Bottom-Up", "  bottom-UP"] { assert row_order_from(text) is .Some(.BottomUp) }
+    for text in ["", " ", "TOP", "TOP-DOWN-UP", "TOPDOWN", "TOP DOWN"] { assert row_order_from(text).is_none() }
+}

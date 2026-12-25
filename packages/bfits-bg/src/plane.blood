@@ -1,0 +1,247 @@
+namespace bfits_bg
+
+@derive(Copy)
+pub struct Point {
+    u: f64
+    v: f64
+    height: f64
+    error: f64
+    seed_cell: u64
+}
+
+@derive(Copy)
+pub struct Plane {
+    at_centre: f64
+    per_u: f64
+    per_v: f64
+}
+
+pub fn Plane.at(plane: Plane, u: f64, v: f64) -> f64 { std.f64.fma(plane.per_u, u, std.f64.fma(plane.per_v, v, plane.at_centre)) }
+
+@derive(Copy)
+pub struct Candidate {
+    plane: Plane
+    score: f64
+    relief: f64
+}
+
+pub struct PlaneChoice {
+    start: Candidate
+    best: Candidate
+    rivals: Vec<Candidate>
+}
+
+pub fn Plane.turned_like(plane: Plane, wanted: Plane, points: [Point], weights: [f64], config: Config) -> Plane {
+    let .Some(sky) = spread_of(points, weights) else { return plane }
+    let pivot_height = plane.at(sky.mean_u, sky.mean_v)
+    let turned = Plane { at_centre: pivot_height - wanted.per_u * sky.mean_u - wanted.per_v * sky.mean_v, per_u: wanted.per_u, per_v: wanted.per_v }
+    let turn = separation(points, turned, plane)
+    if !(turn > config.rival_separation_quiet_noise) { return turned }
+    let share = config.rival_separation_quiet_noise / turn
+    Plane {
+        at_centre: std.f64.lerp(plane.at_centre, turned.at_centre, share),
+        per_u: std.f64.lerp(plane.per_u, turned.per_u, share),
+        per_v: std.f64.lerp(plane.per_v, turned.per_v, share),
+    }
+}
+
+pub fn scatter_floor(points: [Point], config: Config) -> f64 {
+    let errors: Vec<f64> = []
+    for point in points { errors.push(point.error) }
+    config.scatter_floor_box_errors * (median(move errors) ?? 0.0)
+}
+
+pub fn choose_plane(points: [Point], frame_area: f64, config: Config) -> Option<PlaneChoice> {
+    let candidates = candidate_planes(points, frame_area, config)
+    let .Some(best) = lowest_score(candidates) else { return .None }
+    let score_limit = std.f64.max(best.score, scatter_floor(points, config)) * config.rival_score_ratio
+    let supported = candidates.filter { candidate => candidate.score <= score_limit }
+    let start = flattest_supported(points, supported, best, config)
+    .Some(PlaneChoice { start, best, rivals: distinct_rivals(points, supported, start, config) })
+}
+
+priv fn flattest_supported(points: [Point], supported: [Candidate], best: Candidate, config: Config) -> Candidate {
+    let is_contested = false
+    let flattest = best
+    for rival in supported {
+        if separation(points, rival.plane, best.plane) > config.rival_separation_quiet_noise { is_contested = true }
+        if rival.relief < flattest.relief { flattest = rival }
+    }
+    if !is_contested { return best }
+    let near_flattest = supported.to_vec().filter { candidate => separation(points, candidate.plane, flattest.plane) <= config.rival_separation_quiet_noise }
+    lowest_score(near_flattest) ?? flattest
+}
+
+priv fn distinct_rivals(points: [Point], supported: [Candidate], start: Candidate, config: Config) -> Vec<Candidate> {
+    let rivals: Vec<Candidate> = []
+    for candidate in supported {
+        let is_new = separation(points, candidate.plane, start.plane) > config.rival_separation_quiet_noise
+        for rival in rivals {
+            if separation(points, candidate.plane, rival.plane) <= config.rival_separation_quiet_noise { is_new = false }
+        }
+        if is_new { rivals.push(candidate) }
+    }
+    rivals
+}
+
+priv fn lowest_score(candidates: [Candidate]) -> Option<Candidate> {
+    if candidates.is_empty() { return .None }
+    let best = candidates[0]
+    for candidate in candidates {
+        if candidate.score < best.score || (candidate.score == best.score && candidate.relief < best.relief) { best = candidate }
+    }
+    .Some(best)
+}
+
+priv fn separation(points: [Point], a: Plane, b: Plane) -> f64 {
+    let most: f64 = 0.0
+    for point in points { most = std.f64.max(most, (a.at(point.u, point.v) - b.at(point.u, point.v)).abs()) }
+    most
+}
+
+priv fn candidate_planes(points: [Point], frame_area: f64, config: Config) -> Vec<Candidate> {
+    let seeds = seed_points(points, config)
+    let count = seeds.len()
+    let above: Vec<f64> = Vec.filled(points.len(), 0.0)
+    let distance: Vec<f64> = Vec.filled(points.len(), 0.0)
+    let candidates: Vec<Candidate> = []
+    for seed in seeds { candidates.push(score_plane(Plane { at_centre: seed.height, per_u: 0.0, per_v: 0.0 }, points, config, mut above, mut distance)) }
+    for i in 0..count {
+        for j in i + 1..count {
+            for k in j + 1..count {
+                let .Some(plane) = plane_through(seeds[i], seeds[j], seeds[k], config.triangle_min_frame_area * frame_area) else { continue }
+                candidates.push(score_plane(plane, points, config, mut above, mut distance))
+            }
+        }
+    }
+    candidates
+}
+
+priv fn seed_points(points: [Point], config: Config) -> Vec<Point> {
+    let cells: u64 = 0
+    for point in points { cells = std.num.max(cells, point.seed_cell + 1) }
+    let seeds: Vec<Point> = []
+    for cell in 0..cells {
+        let members: Vec<Point> = []
+        for point in points {
+            if point.seed_cell == cell { members.push(point) }
+        }
+        if members.is_empty() { continue }
+        members.sort_by { a, b => a.height.cmp(b.height) }
+        let rank = (config.seed_quantile * members.len().to_f64()).floor().to_u64()
+        seeds.push(members[std.num.min(rank, members.len() - 1)])
+    }
+    seeds
+}
+
+priv fn plane_through(a: Point, b: Point, c: Point, doubled_area_min: f64) -> Option<Plane> {
+    let bu = b.u - a.u
+    let bv = b.v - a.v
+    let cu = c.u - a.u
+    let cv = c.v - a.v
+    let doubled_area = bu * cv - cu * bv
+    if doubled_area == 0.0 || doubled_area.abs() < doubled_area_min { return .None }
+    let bh = b.height - a.height
+    let ch = c.height - a.height
+    let per_u = (bh * cv - ch * bv) / doubled_area
+    let per_v = (ch * bu - bh * cu) / doubled_area
+    let at_centre = a.height - per_u * a.u - per_v * a.v
+    if per_u.is_finite() && per_v.is_finite() && at_centre.is_finite() { .Some(Plane { at_centre, per_u, per_v }) } else { .None }
+}
+
+priv fn score_plane(plane: Plane, points: [Point], config: Config, mut above: Vec<f64>, mut distance: Vec<f64>) -> Candidate {
+    let lowest = std.f64.INFINITY
+    let highest = std.f64.NEG_INFINITY
+    for i in 0..points.len() {
+        let modelled = plane.at(points[i].u, points[i].v)
+        lowest = std.f64.min(lowest, modelled)
+        highest = std.f64.max(highest, modelled)
+        above[i] = points[i].height - modelled
+        distance[i] = above[i].abs()
+    }
+    std.slice.sort_f64(mut above)
+    std.slice.sort_f64(mut distance)
+    let hug = quantile_of_sorted(distance, config.hug_quantile) ?? std.f64.INFINITY
+    let below = -(quantile_of_sorted(above, config.below_quantile) ?? std.f64.NEG_INFINITY)
+    Candidate { plane, score: std.f64.max(hug, below), relief: highest - lowest }
+}
+
+@derive(Copy)
+struct Spread {
+    total: f64
+    mean_u: f64
+    mean_v: f64
+    uu: f64
+    uv: f64
+    vv: f64
+}
+
+priv fn spread_of(points: [Point], weights: [f64]) -> Option<Spread> {
+    let total: f64 = 0.0
+    let sum_u: f64 = 0.0
+    let sum_v: f64 = 0.0
+    for i in 0..points.len() {
+        total += weights[i]
+        sum_u += weights[i] * points[i].u
+        sum_v += weights[i] * points[i].v
+    }
+    if !(total > 0.0) { return .None }
+    let mean_u = sum_u / total
+    let mean_v = sum_v / total
+    let uu: f64 = 0.0
+    let uv: f64 = 0.0
+    let vv: f64 = 0.0
+    for i in 0..points.len() {
+        let du = points[i].u - mean_u
+        let dv = points[i].v - mean_v
+        uu += weights[i] * du * du
+        uv += weights[i] * du * dv
+        vv += weights[i] * dv * dv
+    }
+    .Some(Spread { total, mean_u, mean_v, uu, uv, vv })
+}
+
+priv fn Spread.narrowest(spread: Spread) -> f64 {
+    let half_difference = (spread.uu - spread.vv) / 2.0
+    let radius = std.f64.hypot(half_difference, spread.uv)
+    std.f64.max((spread.uu + spread.vv) / 2.0 - radius, 0.0) / spread.total
+}
+
+pub fn relative_spread(points: [Point], weights: [f64], config: Config) -> Option<f64> {
+    let everywhere: Vec<f64> = Vec.filled(points.len(), 1.0)
+    let kept: Vec<f64> = []
+    for weight in weights { kept.push(if weight > config.kept_weight { 1.0 } else { 0.0 }) }
+    let .Some(all) = spread_of(points, everywhere) else { return .None }
+    let .Some(some) = spread_of(points, kept) else { return .None }
+    let available = all.narrowest()
+    if available <= config.pivot_floor_of_largest * (all.uu + all.vv) / all.total || available == 0.0 { return .None }
+    .Some(some.narrowest() / available)
+}
+
+pub fn fit_plane(points: [Point], weights: [f64], config: Config) -> Option<Plane> {
+    let .Some(spread) = spread_of(points, weights) else { return .None }
+    let mean_height: f64 = 0.0
+    for i in 0..points.len() { mean_height += weights[i] * points[i].height }
+    mean_height = mean_height / spread.total
+    let uh: f64 = 0.0
+    let vh: f64 = 0.0
+    for i in 0..points.len() {
+        let dh = points[i].height - mean_height
+        uh += weights[i] * (points[i].u - spread.mean_u) * dh
+        vh += weights[i] * (points[i].v - spread.mean_v) * dh
+    }
+    let diagonal = spread.uu + spread.vv
+    if !(diagonal > 0.0) { return .None }
+    let ridge = config.ridge_of_diagonal * diagonal
+    let uu = spread.uu + ridge
+    let vv = spread.vv + ridge
+    let determinant = uu * vv - spread.uv * spread.uv
+    if !(determinant > config.pivot_floor_of_largest * diagonal * diagonal) { return .None }
+    let per_u = (uh * vv - vh * spread.uv) / determinant
+    let per_v = (vh * uu - uh * spread.uv) / determinant
+    let miss = std.f64.max((uu * per_u + spread.uv * per_v - uh).abs(), (spread.uv * per_u + vv * per_v - vh).abs())
+    let scale = diagonal * (per_u.abs() + per_v.abs()) + uh.abs() + vh.abs()
+    if !(miss <= config.residual_limit * scale) { return .None }
+    let at_centre = mean_height - per_u * spread.mean_u - per_v * spread.mean_v
+    if at_centre.is_finite() { .Some(Plane { at_centre, per_u, per_v }) } else { .None }
+}

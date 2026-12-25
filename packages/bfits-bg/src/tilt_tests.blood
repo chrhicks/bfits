@@ -1,0 +1,169 @@
+namespace bfits_bg
+
+const CLEAR_SHARE: f64 = 0.3
+const SKY_MOTTLE: f64 = 0.6
+const SEEDS: u64 = 24
+
+priv fn mottled_sky_under_nebulae(turn: f64, mut rng: std.rand.Rng) -> Vec<SkyBox> fails { Refusal } {
+    made_boxes(wide_frame(), Config {}) { place, _i =>
+        let nebula = if rng.range_f64(0.0, 1.0) < CLEAR_SHARE { 0.0 } else { 8.0 + 3.0 * rng.normal().abs() }
+        slope(place, turn) + nebula + SKY_MOTTLE * rng.normal()
+    }?
+}
+
+priv fn patchy_soft_emission(turn: f64, mut rng: std.rand.Rng) -> Vec<SkyBox> fails { Refusal } {
+    let across = rng.range_f64(0.0, std.f64.TAU)
+    let down = rng.range_f64(0.0, std.f64.TAU)
+    made_boxes(wide_frame(), Config {}) { place, _i =>
+        let patch = (4.1 * place.u + across).sin() * (5.5 * place.v + down).cos() + 0.2
+        slope(place, turn) + 8.0 * std.f64.max(0.0, patch) + 0.1 * rng.normal()
+    }?
+}
+
+priv fn tilt_miss(channel: Channel, boxes: [SkyBox], turn: f64) -> f64 fails { Refusal } {
+    let sky = present(channel.sky.clone())?
+    let misses: Vec<f64> = []
+    for sampled in boxes { misses.push(sky.at(sampled.place.u, sampled.place.v) - slope(sampled.place, turn)) }
+    widest_gap(misses) / 2.0
+}
+
+priv fn models_agree(a: Channel, b: Channel, boxes: [SkyBox]) -> bool fails { Refusal } {
+    let first = present(a.sky.clone())?
+    let second = present(b.sky.clone())?
+    for sampled in boxes {
+        if first.at(sampled.place.u, sampled.place.v) != second.at(sampled.place.u, sampled.place.v) { return false }
+    }
+    true
+}
+
+test "scarce mottled sky gets its tilt from all of its boxes" {
+    let config = Config {}
+    let level_band_only = Config { tilt_sky_share_max: 0.0 }
+    let sum: f64 = 0.0
+    let sum_level_band: f64 = 0.0
+    let worst: f64 = 0.0
+    let judged: u64 = 0
+    for seed in 0..SEEDS {
+        let rng = std.rand.seeded(seed)
+        let turn = rng.range_f64(0.0, std.f64.TAU)
+        let boxes = mottled_sky_under_nebulae(turn, mut rng)?
+        let channel = fit_channel(boxes, area(), config)
+        assert channel.kept.len().to_f64() < config.tilt_sky_share_max * boxes.len().to_f64()
+        if channel.is_ambiguous { continue }
+        let miss = tilt_miss(channel, boxes, turn)?
+        judged += 1
+        sum += miss
+        sum_level_band += tilt_miss(fit_channel(boxes, area(), level_band_only), boxes, turn)?
+        worst = std.f64.max(worst, miss)
+    }
+    assert judged >= 20
+    assert sum < 0.75 * sum_level_band
+    assert worst < 0.6
+}
+
+test "turning the tilt leaves the level at the sky boxes alone" {
+    let config = Config {}
+    let level_band_only = Config { tilt_sky_share_max: 0.0 }
+    let turned: u64 = 0
+    for seed in 0..SEEDS {
+        let rng = std.rand.seeded(seed)
+        let turn = rng.range_f64(0.0, std.f64.TAU)
+        let boxes = mottled_sky_under_nebulae(turn, mut rng)?
+        let after = fit_channel(boxes, area(), config)
+        let before = fit_channel(boxes, area(), level_band_only)
+        assert after.kept == before.kept
+        if models_agree(after, before, boxes)? { continue }
+        turned += 1
+        let sky_after = present(after.sky.clone())?
+        let sky_before = present(before.sky.clone())?
+        let mean_change: f64 = 0.0
+        for i in after.kept { mean_change += (sky_after.at(boxes[i].place.u, boxes[i].place.v) - sky_before.at(boxes[i].place.u, boxes[i].place.v)) / after.kept.len().to_f64() }
+        assert mean_change.abs() < 0.05
+    }
+    assert turned >= 20
+}
+
+test "a turn stops at the distance that makes two planes different" {
+    let config = Config {}
+    let boxes = made_boxes(wide_frame(), config) { _place, _i => 0.0 }?
+    let points: Vec<Point> = []
+    for sky in boxes { points.push(Point { u: sky.place.u, v: sky.place.v, height: 0.0, error: 0.02, seed_cell: 0 }) }
+    let weights: Vec<f64> = []
+    for point in points { weights.push(if point.u < -0.5 { 1.0 } else { 0.0 }) }
+    let level = Plane { at_centre: 2.0, per_u: 0.5, per_v: -0.25 }
+    for per_u in [0.7f64, 1.5, 9.0] {
+        let wanted = Plane { at_centre: 40.0, per_u, per_v: 0.25 }
+        let turned = level.turned_like(wanted, points, weights, config)
+        let largest: f64 = 0.0
+        let at_sky: f64 = 0.0
+        let sky_boxes: f64 = 0.0
+        for i in 0..points.len() {
+            let change = turned.at(points[i].u, points[i].v) - level.at(points[i].u, points[i].v)
+            largest = std.f64.max(largest, change.abs())
+            at_sky += weights[i] * change
+            sky_boxes += weights[i]
+        }
+        assert (at_sky / sky_boxes).abs() < 0.000001
+        assert largest < config.rival_separation_quiet_noise + 0.000001
+        if per_u == 0.7 { assert turned.per_u == wanted.per_u && turned.per_v == wanted.per_v }
+        if per_u == 9.0 { assert largest > config.rival_separation_quiet_noise - 0.000001 }
+    }
+    let nowhere: Vec<f64> = Vec.filled(points.len(), 0.0)
+    let unmoved = level.turned_like(Plane { at_centre: 0.0, per_u: 9.0, per_v: 9.0 }, points, nowhere, config)
+    assert unmoved.per_u == level.per_u && unmoved.at_centre == level.at_centre
+}
+
+test "soft emission does not turn the plane where plenty of sky is left" {
+    let config = Config {}
+    let level_band_only = Config { tilt_sky_share_max: 0.0 }
+    let always = Config { tilt_sky_share_max: 1.0 }
+    let sum: f64 = 0.0
+    let sum_always: f64 = 0.0
+    for seed in 0..SEEDS {
+        let rng = std.rand.seeded(seed)
+        let turn = rng.range_f64(0.0, std.f64.TAU)
+        let boxes = patchy_soft_emission(turn, mut rng)?
+        let channel = fit_channel(boxes, area(), config)
+        assert models_agree(channel, fit_channel(boxes, area(), level_band_only), boxes)?
+        sum += tilt_miss(channel, boxes, turn)?
+        sum_always += tilt_miss(fit_channel(boxes, area(), always), boxes, turn)?
+    }
+    assert sum < 0.5 * sum_always
+}
+
+test "an ambiguous sky keeps its plane, however scarce the sky is" {
+    let always = Config { tilt_sky_share_max: 1.0 }
+    let level_band_only = Config { tilt_sky_share_max: 0.0 }
+    for seed in 0..SEEDS {
+        let rng = std.rand.seeded(seed)
+        let boxes = made_boxes(wide_frame(), always) { _place, i => std.f64.max(0.0, 10.5 - (i / 24).to_f64()) * 1.328125 + 0.02 * rng.normal() }?
+        let channel = fit_channel(boxes, area(), always)
+        assert channel.is_ambiguous
+        assert models_agree(channel, fit_channel(boxes, area(), level_band_only), boxes)?
+    }
+}
+
+test "the tilt settings leave the uneven model alone" {
+    let uneven = Config { mode: .Uneven }
+    let always = Config { mode: .Uneven, tilt_sky_share_max: 1.0, tilt_scatter_quiet_noise: 4.0 }
+    for seed in 0..6 {
+        let rng = std.rand.seeded(seed)
+        let turn = rng.range_f64(0.0, std.f64.TAU)
+        let boxes = mottled_sky_under_nebulae(turn, mut rng)?
+        assert models_agree(fit_channel(boxes, area(), uneven), fit_channel(boxes, area(), always), boxes)?
+    }
+}
+
+test "the band that settles the tilt keeps its width" {
+    let config = Config {}
+    let rng = std.rand.seeded(5)
+    let boxes = made_boxes(wide_frame(), config) { place, _i => slope(place, 1.0) + 0.05 * rng.normal() }?
+    let points: Vec<Point> = []
+    for sky in boxes { points.push(Point { u: sky.place.u, v: sky.place.v, height: sky.level, error: 0.02, seed_cell: 0 }) }
+    let width = config.tilt_scatter_quiet_noise
+    let start = Sky.Flat(Plane { at_centre: 0.0, per_u: 0.0, per_v: 0.0 })
+    let level = refine(points, start, width, .Narrows, config) { weights => flat_sky(points, weights, config) }
+    assert level.is_solved && level.scatter < 0.2 * width
+    let tilt = present(refine_tilt(points, level, config))?
+    assert tilt.is_solved && tilt.scatter == width
+}

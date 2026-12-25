@@ -1,0 +1,32 @@
+namespace bfits.warp_bench
+
+const SIDE: u64 = 400
+
+priv fn frame() -> bfits.cal.Patch {
+    let dice = std.rand.seeded(1)
+    let patch = bfits.cal.Patch.new()
+    patch.area = bfits.cal.Area { left: 0, top: 0, right: SIDE, bottom: SIDE }
+    for _ in 0..SIDE * SIDE { patch.values.push((500.0 + 10.0 * dice.normal()).to_f32()) }
+    patch
+}
+
+const RGGB: bfits.fits.Sensor = bfits.fits.Sensor.Bayer([.Red, .Green, .Green, .Blue])
+
+pub fn bench_debayer_160000_pixels(mut b: std.perf.Bencher) -> u64 {
+    let patch = frame()
+    let colours = bfits.debayer.Colours.new()
+    while b.step() { colours.fill(patch, RGGB) }
+    colours.stride
+}
+
+pub fn bench_warp_16384_pixels(mut b: std.perf.Bencher) -> u64 {
+    let colours = bfits.debayer.Colours.new()
+    colours.fill(frame(), RGGB)
+    let tile = bfits.warp.Tile { left: 64, top: 64, right: 320, bottom: 128 }
+    let map = bfits.align.Homography.new(SIDE, SIDE, [1.0, -0.004, 0.011, 0.004, 1.0, 0.013, 0.0, 0.0])
+    let source = bfits.warp.Source { map, area: bfits.cal.Area { left: 0, top: 0, right: SIDE, bottom: SIDE }, width: SIDE, height: SIDE, gain: [1.01; 3], add: [3.0; 3] }
+    let stacks = [Vec.filled<f32>(tile.blocks() * 160, 0.0) for _ in 0u64..3]
+    let drawn: u64 = 0
+    while b.step() { drawn += bfits.warp.draw(colours, source, tile, bfits.warp.Slot { frame: 3, frames: 10 }, mut stacks) }
+    drawn
+}

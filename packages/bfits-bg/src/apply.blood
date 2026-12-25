@@ -1,0 +1,198 @@
+namespace bfits_bg
+
+pub struct Lattice {
+    across: NodeAxis
+    down: NodeAxis
+    skies: Vec<Vec<f64>>
+}
+
+pub fn draw_lattice(channels: [Channel], frame: Frame, config: Config, workers: u64) -> Lattice needs { std.tasks.Tasks } {
+    let step = lattice_step(frame, config)
+    let across = NodeAxis.of(frame.width, step)
+    let down = NodeAxis.of(frame.height, step)
+    let axes = SkyAxes.of(frame)
+    let rows = std.tasks.for_n_bounded(channels.len() * down.count, workers) { i => lattice_row(channels[i / down.count], axes, across, down.position(i % down.count)) }
+    let skies: Vec<Vec<f64>> = []
+    for c in 0..channels.len() {
+        let nodes: Vec<f64> = Vec.with_capacity(across.count * down.count)
+        for row in c * down.count..(c + 1) * down.count { nodes.append_copy(rows[row]) }
+        skies.push(nodes)
+    }
+    Lattice { across, down, skies }
+}
+
+priv fn lattice_row(channel: Channel, axes: SkyAxes, across: NodeAxis, y: u64) -> Vec<f64> {
+    let nodes: Vec<f64> = Vec.with_capacity(across.count)
+    let v = axes.v(y.to_f64())
+    for i in 0..across.count {
+        nodes.push(match channel.sky {
+            .Some(sky) => sky.at(axes.u(across.position(i).to_f64()), v),
+            .None => 0.0,
+        })
+    }
+    nodes
+}
+
+pub fn Lattice.line(lattice: Lattice, plane: u64, y: u64, base: f64, mut line: Vec<f64>) {
+    let columns = lattice.across.count
+    let upper = std.num.min(y / lattice.down.step, lattice.down.count - 1)
+    let lower = std.num.min(upper + 1, lattice.down.count - 1)
+    let gap = lattice.down.position(lower) - lattice.down.position(upper)
+    let share = if gap == 0 { 0.0 } else { (y - lattice.down.position(upper)).to_f64() / gap.to_f64() }
+    let nodes = lattice.skies[plane].view_of()
+    line.clear()
+    for i in 0..columns {
+        let top = nodes[upper * columns + i]
+        line.push(std.f64.fma(nodes[lower * columns + i] - top, share, top) - base)
+    }
+}
+
+@derive(Copy)
+pub struct Tally {
+    negative: u64 = 0
+    overflowed: u64 = 0
+    replaced: u64 = 0
+}
+
+pub fn Tally.plus(a: Tally, b: Tally) -> Tally { Tally { negative: a.negative + b.negative, overflowed: a.overflowed + b.overflowed, replaced: a.replaced + b.replaced } }
+
+pub struct Band {
+    bytes: Vec<u8>
+    line: Vec<f64>
+    reduced: Vec<f32>
+    tally: Tally
+}
+
+pub struct Rendered {
+    tallies: Vec<Tally>
+    reduced: Vec<Vec<f32>>
+}
+
+pub struct Correction {
+    frame: Frame
+    coverage: Coverage
+    lattice: Lattice
+    bases: Vec<f64>
+    config: Config
+    wants_preview: bool
+}
+
+pub struct Renderer {
+    bands: Vec<Band>
+    first: u64
+    total: u64
+    rendered: Rendered
+}
+
+pub fn Renderer.new(correction: Correction, workers: u64) -> Renderer {
+    let planes = correction.frame.planes
+    let total = band_count(correction.frame.height, correction.config.band_rows) * planes
+    let bands: Vec<Band> = []
+    for _i in 0..std.num.min(workers, total) { bands.push(Band { bytes: [], line: [], reduced: [], tally: Tally {} }) }
+    Renderer { bands, first: 0, total, rendered: Rendered { tallies: Vec.filled(planes, Tally {}), reduced: Vec.filled(planes, []) } }
+}
+
+pub fn Renderer.advance(mut renderer: Renderer, file: [u8], correction: Correction) -> bool needs { std.tasks.Tasks } {
+    let first = renderer.first
+    let ready = std.num.min(renderer.bands.len(), renderer.total - first)
+    if ready == 0 { return false }
+    let per_plane = renderer.total / correction.frame.planes
+    renderer.bands.truncate(ready)
+    std.tasks.par_for_chunks_mut(mut renderer.bands, 1) { index, mut chunk => fill_band(file, correction, (first + index) / per_plane, (first + index) % per_plane, mut chunk[0]) }
+    for index in 0..ready {
+        let plane = (first + index) / per_plane
+        renderer.rendered.tallies[plane] = renderer.rendered.tallies[plane].plus(renderer.bands[index].tally)
+        renderer.rendered.reduced[plane].append_copy(renderer.bands[index].reduced)
+    }
+    renderer.first += ready
+    true
+}
+
+priv fn fill_band(file: [u8], correction: Correction, plane: u64, band: u64, mut out: Band) {
+    let frame = correction.frame
+    let first_row = band * correction.config.band_rows
+    let rows = rows_in_band(frame.height, correction.config.band_rows, band)
+    let row_bytes = frame.width * SAMPLE_BYTES
+    out.bytes.resize_u8(rows * row_bytes, 0)
+    out.tally = Tally {}
+    for row in 0..rows {
+        let y = first_row + row
+        let at = frame.row_at(plane, y)
+        correction.lattice.line(plane, y, correction.bases[plane], mut out.line)
+        let words = correction.coverage.row(y)
+        out.tally = out.tally.plus(correct_row(file[at..at + row_bytes], out.line, words, correction.lattice.across, row * row_bytes, mut out.bytes))
+    }
+    if correction.wants_preview { reduce_band(out.bytes, correction, first_row, rows, mut out.reduced) }
+}
+
+priv fn correct_row(source: [u8], line: [f64], words: [u64], across: NodeAxis, row_at: u64, mut bytes: Vec<u8>) -> Tally {
+    let is_clear = row_is_clear(words)
+    let tally = Tally {}
+    for i in 0..std.num.max(across.count - 1, 1) {
+        let next_node = std.num.min(i + 1, across.count - 1)
+        let start = across.position(i)
+        let gap = across.position(next_node) - start
+        let end = if next_node + 1 == across.count { across.last + 1 } else { start + gap }
+        let slope = if gap == 0 { 0.0 } else { (line[next_node] - line[i]) / gap.to_f64() }
+        let x = start
+        while x < end {
+            let is_uncovered = !is_clear && bit_is_set(words, x)
+            let stop = if is_clear { end } else { stretch_end(words, x, end) }
+            let target = bytes.slice_mut(row_at + x * SAMPLE_BYTES, row_at + stop * SAMPLE_BYTES)
+            if is_uncovered { target.fill(0) } else { tally = tally.plus(correct_run(source[x * SAMPLE_BYTES..stop * SAMPLE_BYTES], line[i], slope, x - start, mut target)) }
+            x = stop
+        }
+    }
+    tally
+}
+
+priv fn stretch_end(words: [u64], from: u64, end: u64) -> u64 {
+    let is_uncovered = bit_is_set(words, from)
+    let x = from + 1
+    while x < end && bit_is_set(words, x) == is_uncovered { x += 1 }
+    x
+}
+
+@overflow(wrap)
+priv fn correct_run(source: [u8], start: f64, slope: f64, steps_in: u64, mut target: [u8]) -> Tally {
+    let negative: u64 = 0
+    let overflowed: u64 = 0
+    let replaced: u64 = 0
+    for i in 0..target.len() / 4 {
+        let raw_bits = source[i * 4].to_u32() << 24 | source[i * 4 + 1].to_u32() << 16 | source[i * 4 + 2].to_u32() << 8 | source[i * 4 + 3].to_u32()
+        let is_broken = raw_bits & std.f32.INF == std.f32.INF
+        let wanted = (std.f32.from_bits(raw_bits).to_f64() - std.f64.fma(slope, (steps_in + i).to_f64(), start)).to_f32()
+        let wanted_bits = wanted.to_bits()
+        let is_over = !is_broken && wanted_bits & std.f32.INF == std.f32.INF
+        let bits = if is_broken { 0u32 } else if is_over { wanted_bits & std.f32.SIGN | std.f32.MAX.to_bits() } else { wanted_bits }
+        negative += if std.f32.from_bits(bits) < 0.0 { 1 } else { 0 }
+        overflowed += if is_over { 1 } else { 0 }
+        replaced += if is_broken { 1 } else { 0 }
+        target[i * 4] = (bits >> 24).to_u8()
+        target[i * 4 + 1] = (bits >> 16).to_u8()
+        target[i * 4 + 2] = (bits >> 8).to_u8()
+        target[i * 4 + 3] = bits.to_u8()
+    }
+    Tally { negative, overflowed, replaced }
+}
+
+priv fn reduce_band(bytes: [u8], correction: Correction, first_row: u64, rows: u64, mut reduced: Vec<f32>) {
+    let block = correction.config.preview_block_pixels
+    let width = correction.frame.width
+    reduced.clear()
+    for block_row in 0..rows / block {
+        for block_column in 0..width / block {
+            let sum: f64 = 0.0
+            let covered: u64 = 0
+            for row in block_row * block..(block_row + 1) * block {
+                let words = correction.coverage.row(first_row + row)
+                for x in block_column * block..(block_column + 1) * block {
+                    if bit_is_set(words, x) { continue }
+                    sum += sample_at(bytes, (row * width + x) * SAMPLE_BYTES).to_f64()
+                    covered += 1
+                }
+            }
+            reduced.push(if covered == 0 { std.f32.NAN } else { (sum / covered.to_f64()).to_f32() })
+        }
+    }
+}

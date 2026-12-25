@@ -1,0 +1,188 @@
+namespace bfits.stack_report
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Report {
+    pub program: str
+    pub stacked: u64
+    pub excluded: u64
+    pub reference: str
+    pub exposure_seconds: Option<f64>
+    pub live_seconds: Option<f64>
+    pub scale: str
+    pub output_norm: str
+    pub calibration: Calibration
+    pub frames: Vec<Frame>
+    pub rejected_low_percent: Vec<f64>
+    pub rejected_high_percent: Vec<f64>
+    pub coverage: Coverage
+    pub sky: Vec<f64>
+    pub noise: Vec<f64>
+    pub rgb_equal_shift: Vec<f64>
+    pub adu_scale: f64
+    pub pedestal: f64
+    pub clamped_low: Vec<u64>
+    pub clamped_high: Vec<u64>
+    pub notes: Vec<str>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Calibration {
+    pub darks: Vec<DarkGroup>
+    pub flats: u64
+    pub flat_exposure_seconds: Option<f64>
+    pub flat_offset: str
+    pub flat_offset_frames: u64
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct DarkGroup {
+    pub frames: u64
+    pub exposure_seconds: Option<f64>
+    pub temperature: Option<f64>
+    pub flagged_pixels: u64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Frame {
+    pub name: str
+    pub used: bool
+    pub reason: Option<str>
+    pub dark_group: Option<u64>
+    pub stars: Option<u64>
+    pub hfd_pixels: Option<f64>
+    pub elongation: Option<f64>
+    pub votes: Option<u64>
+    pub pairs: Option<u64>
+    pub rms_pixels: Option<f64>
+    pub rotation_degrees: Option<f64>
+    pub shift_pixels: Option<Vec<f64>>
+    pub homography: Option<Vec<f64>>
+    pub sky: Option<Vec<f64>>
+    pub noise: Option<Vec<f64>>
+    pub gain: Option<f64>
+    pub colour_gains: Option<Vec<f64>>
+    pub gain_measured: Option<bool>
+    pub weight: Option<Vec<f64>>
+    pub rejected_percent: Option<f64>
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Coverage {
+    pub least: u64
+    pub median: u64
+    pub most: u64
+    pub uncovered_pixels: u64
+}
+
+pub fn rounded(x: f64, decimals: u64) -> f64 {
+    let scale: f64 = 1.0
+    for _ in 0..decimals { scale *= 10.0 }
+    (x * scale).round() / scale
+}
+
+pub fn rounded_if(x: Option<f64>, decimals: u64) -> Option<f64> { if x is .Some(value) { .Some(rounded(value, decimals)) } else { .None } }
+
+pub fn percent(part: u64, whole: u64) -> f64 { if whole == 0 { 0.0 } else { rounded(100.0 * part.to_f64() / whole.to_f64(), 4) } }
+
+pub fn Frame.of(light: bfits.sets.Light, measured: Option<bfits.transforms.Measured>) -> Frame {
+    let frame = Frame {
+        name: light.name.clone(),
+        used: false,
+        reason: if light.excluded is .Some(why) { .Some(why.text()) } else { .None },
+        dark_group: light.dark,
+        stars: .None,
+        hfd_pixels: .None,
+        elongation: .None,
+        votes: .None,
+        pairs: .None,
+        rms_pixels: .None,
+        rotation_degrees: .None,
+        shift_pixels: .None,
+        homography: .None,
+        sky: .None,
+        noise: .None,
+        gain: .None,
+        colour_gains: .None,
+        gain_measured: .None,
+        weight: .None,
+        rejected_percent: .None,
+    }
+    if measured is .Some(one) {
+        frame.stars = .Some(one.stars)
+        frame.hfd_pixels = rounded_if(one.hfd, 3)
+        frame.elongation = rounded_if(one.elongation, 3)
+        frame.votes = .Some(one.votes)
+        frame.pairs = .Some(one.pairs)
+        if one.found is .Some(found) {
+            let shift = found.map.shift()
+            frame.rms_pixels = .Some(rounded(found.rms, 4))
+            frame.rotation_degrees = .Some(rounded(found.map.degrees(), 4))
+            frame.shift_pixels = .Some([rounded(shift.x, 3), rounded(shift.y, 3)])
+            frame.homography = .Some(found.map.h.to_vec())
+        }
+    }
+    frame
+}
+
+pub fn coverage(counts: Vec<u64>) -> Coverage {
+    let pixels: u64 = 0
+    for n in counts { pixels += n }
+    let found = Coverage { least: 0, median: 0, most: 0, uncovered_pixels: counts[0] }
+    let seen: u64 = 0
+    for frames in 0..counts.len() {
+        if counts[frames] > 0 {
+            if seen == 0 { found.least = frames }
+            if seen <= pixels / 2 { found.median = frames }
+            found.most = frames
+            seen += counts[frames]
+        }
+    }
+    found
+}
+
+pub fn Report.summary(report: Report) -> str {
+    let total = report.stacked + report.excluded
+    let lines = "stacked ${report.stacked} of $total lights on ${report.reference}"
+    for group in report.calibration.darks {
+        let temperature: str = if group.temperature is .Some(t) { "${bfits.report.number(t, 1)} C" } else { "no temperature" }
+        lines = "$lines\ndarks: ${group.frames} at ${bfits.sets.seconds(group.exposure_seconds)}, $temperature"
+    }
+    if report.calibration.flats > 0 { lines = "$lines\nflats: ${report.calibration.flats} at ${bfits.sets.seconds(report.calibration.flat_exposure_seconds)}, offset from ${report.calibration.flat_offset} (${report.calibration.flat_offset_frames})" }
+    for note in report.notes { lines = "$lines\nnote: $note" }
+    for frame in report.frames {
+        if frame.reason is .Some(reason) { lines = "$lines\nexcluded ${frame.name}: $reason" }
+    }
+    lines
+}
+
+pub struct Costs {
+    pub plan: bfits.budget.Plan
+    pub work: bfits.strips.Work
+    pub reused: u64
+}
+
+pub fn benchmark(watch: bfits.timing.Watch, costs: Costs) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    watch.write(mut w)?
+    w.key("stackWorkerMilliseconds")
+    w.begin_object()
+    w.field_raw("calibrate", bfits.timing.milliseconds(costs.work.calibrate))?
+    w.field_raw("debayer", bfits.timing.milliseconds(costs.work.debayer))?
+    w.field_raw("warp", bfits.timing.milliseconds(costs.work.warp))?
+    w.field_raw("combine", bfits.timing.milliseconds(costs.work.combine))?
+    w.end_object()
+    w.field_u64("tileRows", costs.plan.tile_rows)
+    w.field_u64("workers", costs.plan.workers)
+    w.field_u64("files", costs.plan.files)
+    w.field_u64("reusedTransforms", costs.reused)
+    w.field_u64("plannedBytes", costs.plan.bytes)
+    w.field_u64("peakResidentBytes", std.perf.peak_rss_bytes() ?? 0)
+    w.end_object()
+    std.json.Writer.finish(move w)
+}

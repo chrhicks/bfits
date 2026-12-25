@@ -1,0 +1,45 @@
+namespace bfits_bg
+
+test "statistics of nothing are absent" {
+    assert quantile_of_sorted([], 0.5).is_none()
+    assert median_of_sorted([]).is_none()
+    assert quantile([], 0.1).is_none()
+    assert median([]).is_none()
+}
+
+test "medians and quantiles of small sets" {
+    assert median([3.0, 1.0, 2.0]) == Option.Some(2.0)
+    assert median([4.0, 1.0, 2.0, 3.0]) == Option.Some(2.5)
+    assert quantile([5.0], 0.99) == Option.Some(5.0)
+    assert quantile([4.0, 3.0, 2.0, 1.0, 0.0], 0.25) == Option.Some(1.0)
+}
+
+test "a run of equal samples has a level and no noise" {
+    let values: Vec<f32> = Vec.filled(100, 0.25)
+    let estimate = present(estimate_sky(move values, Config {}))?
+    assert estimate.level == 0.25
+    assert estimate.noise == 0.0
+    assert estimate.kept == 100
+}
+
+test "no samples give no estimate" {
+    assert estimate_sky([], Config {}).is_none()
+}
+
+test "quantized samples keep a usable noise" {
+    let values: Vec<f32> = []
+    for i in 0..1000 { values.push(if i % 10 == 0 { 0.0 } else if i % 10 == 1 { 2.0 } else { 1.0 }) }
+    let estimate = present(estimate_sky(move values, Config {}))?
+    assert estimate.level == 1.0
+    assert estimate.noise > 0.05 && estimate.noise < 0.5
+}
+
+test "the estimate ignores a star and is taken again after the last cut" {
+    let rng = std.rand.seeded(11)
+    let values: Vec<f32> = []
+    for i in 0..4096 { values.push(if i % 20 == 0 { 50.0f32 } else { rng.normal_f32() }) }
+    let estimate = present(estimate_sky(move values, Config {}))?
+    assert estimate.level.abs() < 0.08
+    assert (estimate.noise - 1.0).abs() < 0.1
+    assert estimate.kept <= 3892
+}

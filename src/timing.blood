@@ -1,0 +1,42 @@
+namespace bfits.timing
+
+struct Stage {
+    name: str
+    nanoseconds: u64
+}
+
+pub struct Watch {
+    priv since: u64
+    priv stages: Vec<Stage>
+}
+
+pub fn Watch.start() -> Watch { Watch { since: std.perf.now_ns(), stages: [] } }
+
+pub fn Watch.lap(mut watch: Watch, name: str) {
+    let now = std.perf.now_ns()
+    watch.stages.push(Stage { name: name.clone(), nanoseconds: now - watch.since })
+    watch.since = now
+}
+
+pub fn Watch.json(watch: Watch, frame: str) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("frame", frame)
+    watch.write(mut w)?
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+pub fn Watch.write(watch: Watch, mut w: std.json.Writer) fails { std.json.Bad } {
+    let total: u64 = 0
+    w.key("milliseconds")
+    w.begin_object()
+    for stage in watch.stages {
+        w.field_raw(stage.name, milliseconds(stage.nanoseconds))?
+        total += stage.nanoseconds
+    }
+    w.field_raw("total", milliseconds(total))?
+    w.end_object()
+}
+
+pub fn milliseconds(nanoseconds: u64) -> str { bfits.report.number(nanoseconds.to_f64() / 1.0e6, 3) }

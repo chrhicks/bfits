@@ -1,0 +1,114 @@
+namespace bfits_bg
+
+pub const REPORT_SCHEMA_VERSION: u64 = 2
+const NANOSECONDS_PER_MILLISECOND: f64 = 1_000_000.0
+const MILLISECOND_DECIMALS: u8 = 3
+
+@derive(Copy)
+pub struct Workers {
+    requested: u64
+    effective: u64
+}
+
+pub fn report_text(frame: Frame, config: Config, workers: Workers, analysis: Analysis, rendered: Rendered, times: StageTimes, box_side: u64) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    let step = analysis.lattice.across.step
+    w.begin_object()
+    w.field_u64("schemaVersion", REPORT_SCHEMA_VERSION)
+    w.field_str("program", PROGRAM_NAME)
+    w.field_str("version", PROGRAM_VERSION)
+    w.field_u64("width", frame.width)
+    w.field_u64("height", frame.height)
+    w.field_u64("planes", frame.planes)
+    w.field_u64("requestedThreads", workers.requested)
+    w.field_u64("effectiveThreads", workers.effective)
+    w.key("settings")
+    w.begin_object()
+    w.field_str("mode", config.mode.name())
+    w.field_str("skyLevel", config.sky_level.name())
+    w.field_u64("boxes", config.boxes_long_side)
+    w.field_u64("boxSize", box_side)
+    w.field_bool("boxSizeAutomatic", config.box_side_pixels.is_none())
+    number_field(mut w, "tolerance", .Some(config.tolerance_scatter))?
+    number_field(mut w, "smoothing", if config.mode is .Uneven { Option.Some(config.smoothing_long_side) } else { Option<f64>.None })?
+    w.field_u64("latticeStep", step)
+    w.end_object()
+    w.key("skyLevelPolicy")
+    w.begin_object()
+    w.field_str("applied", analysis.levels.policy.name())
+    w.field_bool("fellBack", analysis.levels.fell_back)
+    number_field(mut w, "target", analysis.levels.target)?
+    w.end_object()
+    number_field(mut w, "lift", .Some(analysis.levels.lift))?
+    w.field_u64("uncoveredPixels", analysis.coverage.uncovered_pixels)
+    w.key("channels")
+    w.begin_array()
+    for c in 0..analysis.channels.len() { channel_entry(mut w, c, analysis, rendered)? }
+    w.end_array()
+    w.key("milliseconds")
+    w.begin_object()
+    for stage in [
+        ("open", times.open_ns), ("mask", times.mask_ns), ("sample", times.sample_ns), ("fit", times.fit_ns), ("lattice", times.lattice_ns),
+        ("correct", times.correct_ns), ("write", times.write_ns), ("extras", times.extras_ns), ("total", times.total_ns),
+    ] {
+        let text = ""
+        std.text.push_f64_trimmed(mut text, stage.1.to_f64() / NANOSECONDS_PER_MILLISECOND, MILLISECOND_DECIMALS)
+        w.field_raw(stage.0, text)?
+    }
+    w.end_object()
+    match std.perf.peak_rss_bytes() {
+        .Some(bytes) => w.field_u64("peakResidentBytes", bytes),
+        .None => w.field_null("peakResidentBytes"),
+    }
+    w.end_object()
+    let text = std.json.Writer.finish(move w)
+    text.push("\n")
+    text
+}
+
+priv fn channel_entry(mut w: std.json.Writer, c: u64, analysis: Analysis, rendered: Rendered) fails { std.json.Bad } {
+    let channel = analysis.channels[c]
+    let reference = analysis.levels.references[c]
+    let has_model = channel.sky.is_some()
+    let lowest = std.f64.INFINITY
+    let highest = std.f64.NEG_INFINITY
+    for node in analysis.lattice.skies[c] {
+        lowest = std.f64.min(lowest, node)
+        highest = std.f64.max(highest, node)
+    }
+    w.begin_object()
+    w.field_str("modelUsed", channel.used.name())
+    match channel.fallback {
+        .Some(reason) => w.field_str("fallbackReason", reason),
+        .None => w.field_null("fallbackReason"),
+    }
+    w.field_bool("ambiguousPlane", channel.is_ambiguous)
+    w.field_bool("flatterPlaneUsed", channel.is_flatter_used)
+    number_field(mut w, "rivalPlaneDistance", channel.rival_distance)?
+    number_field(mut w, "quietNoise", channel.quiet)?
+    number_field(mut w, "reference", reference)?
+    number_field(mut w, "constantLevel", if has_model { Option<f64>.None } else { channel.constant_level })?
+    number_field(mut w, "pedestal", if has_model { Option.Some(analysis.levels.bases[c]) } else { Option<f64>.None })?
+    number_field(mut w, "offset", if reference is .Some(level) { Option.Some(analysis.levels.bases[c] - level) } else { Option.Some(analysis.levels.lift) })?
+    number_field(mut w, "modelRange", if channel.quiet is .Some(noise) && has_model { Option.Some((highest - lowest) / noise) } else { Option<f64>.None })?
+    w.field_u64("boxesPlaced", analysis.boxes[c].len())
+    w.field_u64("boxesUsable", channel.usable)
+    w.field_u64("boxesKept", channel.kept.len())
+    number_field(mut w, "spread", channel.spread)?
+    w.field_u64("planeRounds", channel.plane_rounds)
+    w.field_u64("surfaceRounds", channel.surface_rounds)
+    w.field_bool("settled", channel.is_settled)
+    w.field_u64("nonFiniteInput", analysis.coverage.non_finite[c])
+    w.field_u64("nonFiniteReplaced", rendered.tallies[c].replaced)
+    w.field_u64("overflowedOutput", rendered.tallies[c].overflowed)
+    w.field_u64("negativeOutput", rendered.tallies[c].negative)
+    w.end_object()
+}
+
+priv fn number_field(mut w: std.json.Writer, name: str, value: Option<f64>) fails { std.json.Bad } {
+    let .Some(number) = value else {
+        w.field_null(name)
+        return
+    }
+    if number.is_finite() { w.field_raw(name, number_text(number))? } else { w.field_null(name) }
+}

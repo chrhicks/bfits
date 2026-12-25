@@ -1,0 +1,46 @@
+namespace bfits.options
+
+fn accepts_tone(bin: u64, black_sigmas: f64, target: f64) -> bool {
+    try {
+        tone(bin, black_sigmas, target)?
+        true
+    } catch { cli.Usage { .. } => false }
+}
+
+fn accepts_limits(snr: f64, shape_snr: f64, saturation: u64, hot_fraction: f64) -> bool {
+    try {
+        limits(snr, shape_snr, 300, saturation, hot_fraction)?
+        true
+    } catch { cli.Usage { .. } => false }
+}
+
+test "preview options" {
+    assert accepts_tone(1, 0.0, 0.01)
+    assert accepts_tone(8, 2.8, 0.99)
+    assert !accepts_tone(0, 2.8, 0.25)
+    assert !accepts_tone(9, 2.8, 0.25)
+    assert !accepts_tone(2, -0.1, 0.25)
+    assert !accepts_tone(2, std.f64.INFINITY, 0.25)
+    assert !accepts_tone(2, 2.8, 0.0)
+    assert !accepts_tone(2, 2.8, 1.0)
+    assert !accepts_tone(2, 2.8, std.f64.NAN)
+}
+
+test "star options" {
+    assert accepts_limits(0.0, 0.0, 1, 0.0)
+    assert accepts_limits(20.0, 25.0, 65535, 1.0)
+    assert !accepts_limits(-1.0, 25.0, 60000, 0.4)
+    assert !accepts_limits(20.0, std.f64.NAN, 60000, 0.4)
+    assert !accepts_limits(20.0, 25.0, 0, 0.4)
+    assert !accepts_limits(20.0, 25.0, 65536, 0.4)
+    assert !accepts_limits(20.0, 25.0, 60000, 1.1)
+}
+
+fn accepts_count(value: u64) -> bool {
+    try { at_least_one("--threads", value)? == value } catch { cli.Usage { .. } => false }
+}
+
+test "piece counts" {
+    assert accepts_count(1)
+    assert !accepts_count(0)
+}

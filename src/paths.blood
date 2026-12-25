@@ -1,0 +1,277 @@
+namespace bfits.paths
+
+pub struct Refusal { pub reason: str }
+
+pub struct Item {
+    pub input: str
+    pub name: str
+    pub stats: Option<str>
+    pub preview: Option<str>
+}
+
+@derive(Copy)
+pub struct Wanted {
+    pub stats: bool
+    pub previews: bool
+}
+
+struct Guard {
+    trees: Vec<str>
+    files: Set<str>
+    outputs: Set<str>
+}
+
+struct Found { input: str, name: str }
+
+pub fn stats_beside(path: str) -> str { "$path.stats.json" }
+pub fn preview_beside(path: str) -> str { "$path.png" }
+
+pub fn plan_batch(inputs: Vec<str>, out: str, wanted: Wanted) -> Vec<Item> needs { std.sys.Fs } fails { Refusal } {
+    let guard = Guard { trees: [], files: Set.new(), outputs: Set.new() }
+    let found: Vec<Found> = []
+    for input in inputs { gather(input, mut guard, mut found)? }
+    if found.is_empty() { fail Refusal { reason: "no .fits files in the given paths" } }
+    if guard.holds(canonical(out)?) { fail Refusal { reason: "--out $out is inside an input directory" } }
+    let items: Vec<Item> = []
+    for frame in move found {
+        let target = std.path.join(out, frame.name)
+        let item = Item {
+            input: frame.input,
+            name: frame.name,
+            stats: if wanted.stats { .Some(stats_beside(target)) } else { .None },
+            preview: if wanted.previews { .Some(preview_beside(target)) } else { .None },
+        }
+        if item.stats is .Some(path) { guard.claim(path)? }
+        if item.preview is .Some(path) { guard.claim(path)? }
+        items.push(move item)
+    }
+    items
+}
+
+pub fn protect_input(input: str, outputs: Vec<str>) needs { std.sys.Fs } fails { Refusal } {
+    let guard = Guard { trees: [], files: Set.new(), outputs: Set.new() }
+    guard.protect(input)?
+    for output in outputs { guard.claim(output)? }
+}
+
+priv fn Guard.holds(guard: Guard, path: str) -> bool { guard.trees.any { tree => is_under(path, tree) } }
+
+priv fn Guard.claim(mut guard: Guard, output: str) needs { std.sys.Fs } fails { Refusal } {
+    let places = standing_and_target(output)?
+    if (places.any { path => guard.files.contains(path) || guard.holds(path) }) { fail Refusal { reason: "writing $output would touch the input frames" } }
+    if (places.any { path => guard.outputs.contains(path) }) { fail Refusal { reason: "two results would be written to $output" } }
+    for path in places { guard.outputs.insert(path.clone()) }
+}
+
+priv fn Guard.protect(mut guard: Guard, input: str) needs { std.sys.Fs } fails { Refusal } {
+    for path in standing_and_target(input)? {
+        guard.files.insert(stats_beside(path))
+        guard.files.insert(preview_beside(path))
+        guard.files.insert(path.clone())
+    }
+}
+
+priv fn gather(input: str, mut guard: Guard, mut found: Vec<Found>) needs { std.sys.Fs } fails { Refusal } {
+    if !is_folder(input)? {
+        guard.protect(input)?
+        found.push(Found { input: input.clone(), name: file_name(input) })
+        return
+    }
+    guard.trees.push(canonical(input)?)
+    for frame in files_under(input, [".fits"])? {
+        guard.protect(frame.input)?
+        found.push(Found { input: frame.input.clone(), name: frame.name.clone() })
+    }
+}
+
+priv fn is_folder(input: str) -> bool needs { std.sys.Fs } fails { Refusal } {
+    let kind = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(input))?.kind } catch {
+        std.sys.IoError { kind, .. } => fail Refusal { reason: "cannot read $input: $kind" }
+    }
+    kind == .Dir
+}
+
+priv fn files_under(folder: str, endings: Vec<str>) -> Vec<Found> needs { std.sys.Fs } fails { Refusal } {
+    let walk = try { std.fs_ops.walk_dir_report(folder)? } catch {
+        std.sys.IoError { kind, .. } => fail Refusal { reason: "cannot list $folder: $kind" }
+    }
+    if !walk.skipped.is_empty() { fail Refusal { reason: "cannot list ${walk.skipped[0]}" } }
+    let inside: Vec<Found> = []
+    for entry in walk.entries {
+        if !entry.is_dir && (endings.any { ending => entry.path.ends_with(ending) }) {
+            inside.push(Found { input: entry.path.clone(), name: std.path.relative(folder, entry.path) })
+        }
+    }
+    inside.sort_by { a, b => a.name.cmp(b.name) }
+    inside
+}
+
+pub struct Source {
+    pub path: str
+    pub real: str
+    pub named: bool
+}
+
+pub fn sources(inputs: Vec<str>) -> Vec<Source> needs { std.sys.Fs } fails { Refusal } {
+    let seen: Set<str> = Set.new()
+    let distinct: Vec<Source> = []
+    for source in every_source(inputs)? {
+        if !seen.contains(source.real) {
+            seen.insert(source.real.clone())
+            distinct.push(source.clone())
+        }
+    }
+    distinct
+}
+
+pub fn every_source(inputs: Vec<str>) -> Vec<Source> needs { std.sys.Fs } fails { Refusal } {
+    let all: Vec<Source> = []
+    for input in inputs {
+        let named = !is_folder(input)?
+        let found: Vec<Found> = if named { [Found { input: input.clone(), name: file_name(input) }] } else { files_under(input, [".fits", ".fit"])? }
+        for one in found {
+            all.push(Source { path: one.input.clone(), real: canonical(one.input)?, named })
+        }
+    }
+    all
+}
+
+pub fn listed(list: str) -> Vec<str> needs { std.sys.Fs } fails { Refusal } {
+    let text = try { std.text.from_utf8_slice(std.sys.Fs.read(list)?)? } catch {
+        std.sys.IoError { kind, .. } => fail Refusal { reason: "cannot read $list: $kind" }
+        std.Malformed { .. } => fail Refusal { reason: "$list is not a text file" }
+    }
+    let base = folder(list)
+    [std.path.join(base, line.trim()) for line in std.text.split(text, "\n") if !line.trim().is_empty()]
+}
+
+pub fn protect_inputs(folders_and_files: Vec<str>, frames: Vec<Source>, outputs: Vec<str>) needs { std.sys.Fs } fails { Refusal } {
+    let guard = Guard { trees: [], files: Set.new(), outputs: Set.new() }
+    for input in folders_and_files {
+        if is_folder(input)? { guard.trees.push(canonical(input)?) } else { guard.protect_all_sidecars(input)? }
+    }
+    for frame in frames { guard.protect_all_sidecars(frame.path)? }
+    for output in outputs {
+        guard.claim(output)?
+        ready_for(output)?
+    }
+}
+
+pub struct Protected { priv guard: Guard }
+
+pub fn Protected.new() -> Protected { Protected { guard: Guard { trees: [], files: Set.new(), outputs: Set.new() } } }
+
+pub fn Protected.add_input(mut known: Protected, input: str) needs { std.sys.Fs } fails { Refusal } { known.guard.protect_all_sidecars(input)? }
+
+pub fn Protected.add_given(mut known: Protected, input: str) needs { std.sys.Fs } fails { Refusal } {
+    if is_folder(input)? { known.guard.trees.push(canonical(input)?) } else { known.guard.protect_all_sidecars(input)? }
+}
+
+@derive(Copy, Eq)
+pub enum Written { Png, Fits }
+
+pub fn Protected.check(known: Protected, output: str, written: Written) needs { std.sys.Fs } fails { Refusal } {
+    match written {
+        .Png => { if !output.ends_with(".png") { fail Refusal { reason: "$output must end in .png" } } }
+        .Fits => { if !output.ends_with(".fit") && !output.ends_with(".fits") { fail Refusal { reason: "$output must end in .fit or .fits" } } }
+    }
+    let places = standing_and_target(output)?
+    if (places.any { path => known.guard.files.contains(path) || known.guard.holds(path) }) { fail Refusal { reason: "writing $output would touch the input frames" } }
+    for path in places {
+        if is_preview_of_a_frame(path)? { fail Refusal { reason: "$output is the preview of a FITS frame" } }
+    }
+    ready_for(output)?
+    if written == .Fits && is_foreign(output)? { fail Refusal { reason: "$output was not written by bfits" } }
+}
+
+priv fn is_foreign(path: str) -> bool needs { std.sys.Fs } fails { Refusal } {
+    let start = try {
+        if !std.sys.Fs.exists(path)? { return false }
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let bytes = std.bytes.Bytes.new()
+        std.sys.Fs.read_at(file, 0, bfits.fits_out.BLOCK, mut bytes)?
+        bytes
+    } catch {
+        std.sys.IoError { kind, .. } => fail Refusal { reason: "cannot read $path: $kind" }
+    }
+    let program = try { bfits.fits.text(start.view_of(), "PROGRAM")? } catch { bfits.fits.Refusal.Invalid { .. } | bfits.fits.Refusal.Missing { .. } | bfits.fits.Refusal.NotFits | bfits.fits.Refusal.Truncated | bfits.fits.Refusal.Unsupported { .. } => .None }
+    !(program ?? "").starts_with("bfits ")
+}
+
+priv fn is_preview_of_a_frame(path: str) -> bool needs { std.sys.Fs } fails { Refusal } {
+    if !path.ends_with(".fits.png") && !path.ends_with(".fit.png") { return false }
+    let frame: view str = path[0..path.len() - 4]
+    try { std.sys.Fs.exists(frame.to_owned())? } catch {
+        std.sys.IoError { kind, .. } => fail Refusal { reason: "cannot read $frame: $kind" }
+    }
+}
+
+priv fn Guard.protect_all_sidecars(mut guard: Guard, input: str) needs { std.sys.Fs } fails { Refusal } {
+    guard.protect(input)?
+    for path in standing_and_target(input)? { guard.files.insert("$path.json") }
+}
+
+priv fn ready_for(output: str) needs { std.sys.Fs } fails { Refusal } {
+    if !is_folder(folder(output))? { fail Refusal { reason: "${folder(output)} is not a folder" } }
+    let kind = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(output))?.kind } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return
+        std.sys.IoError { kind, .. } => fail Refusal { reason: "cannot read $output: $kind" }
+    }
+    if kind != .File { fail Refusal { reason: "$output is not a file that can be replaced" } }
+}
+
+priv fn standing_and_target(path: str) -> Vec<str> needs { std.sys.Fs } fails { Refusal } {
+    [std.path.normalize(std.path.join(canonical(folder(path))?, file_name(path))), canonical(path)?]
+}
+
+priv fn canonical(written: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    let path = without_trailing_slashes(written)
+    try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => through_missing(path)?
+        std.sys.IoError { kind, .. } => fail Refusal { reason: "cannot resolve $path: $kind" }
+    }
+}
+
+priv fn through_missing(path: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    try {
+        let walk = std.path.resolve_start(std.sys.Fs.resolve(".")?, path)
+        while std.path.resolve_next(mut walk) is .Some(step) {
+            if link_target(step)? is .Some(target) { std.path.resolve_link(mut walk, target, path)? }
+        }
+        std.path.resolve_finish(walk)
+    } catch {
+        std.sys.IoError { kind, .. } => fail Refusal { reason: "cannot resolve $path: $kind" }
+    }
+}
+
+priv fn link_target(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.read_link(path)?) } catch {
+        std.sys.IoError { kind: .NotFound | .Invalid, .. } => .None
+        failure => fail failure
+    }
+}
+
+priv fn folder(path: str) -> str {
+    let parent = std.path.parent(without_trailing_slashes(path)) ?? "."
+    if parent.is_empty() { "." } else { parent }
+}
+
+pub fn file_name(path: str) -> str {
+    let plain = without_trailing_slashes(path)
+    let from: u64 = 0
+    for i in 0..plain.len() {
+        if plain.byte(i) == '/' { from = i + 1 }
+    }
+    let name: view str = plain[from..plain.len()]
+    name.to_owned()
+}
+
+priv fn without_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let kept: view str = path[0..end]
+    kept.to_owned()
+}
+
+priv fn is_under(path: str, tree: str) -> bool { path == tree || tree == "/" || path.starts_with("$tree/") }

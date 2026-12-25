@@ -1,0 +1,56 @@
+namespace bfits.live_hot_tests
+
+const WIDTH: u64 = 330
+const HEIGHT: u64 = 262
+const RULE: bfits.live_hot.Rule = bfits.live_hot.Rule { sigmas: 5.0, beside: 0.05, beside_sigmas: 3.0 }
+
+priv fn found(levels: Vec<f64>, cards: Vec<str>, threads: u64) -> bfits.plane.Mask needs { std.tasks.Tasks } fails { bfits.fits.Refusal } {
+    let raw = [std.f64.clamp(level, 0.0, 65535.0).to_u16() for level in levels]
+    let file = bfits.scene.file(bfits.scene.standard(WIDTH, HEIGHT, cards), raw, true)
+    let .Some(shot) = bfits.sets.look_at("light.fits", file).shot else { fail bfits.fits.Refusal.NotFits }
+    let tiles = bfits.normal.tiles_by(.Clipped, file, shot.header, bfits.live_session.uncalibrated(), .None, threads)
+    let mask = bfits.plane.Mask.new(WIDTH, HEIGHT)
+    bfits.live_hot.find(file, shot.header, tiles, RULE, threads, mut mask)
+    mask
+}
+
+priv fn starry(mono: bool, red: bool) -> Vec<f64> {
+    let sky = [bfits.night_sky.SKY[if mono { 1 } else { bfits.night.colour(WIDTH, i) }] for i in 0..WIDTH * HEIGHT]
+    for k in 0u64..30 {
+        let x = 25.0 + 47.3 * (k % 6).to_f64()
+        let y = 25.0 + 47.7 * (k / 6).to_f64()
+        for i in 0u64..441 {
+            let column = x.to_u64() + i % 21 - 10
+            let row = y.to_u64() + i / 21 - 10
+            let dx = column.to_f64() - x
+            let dy = row.to_f64() - y
+            let at = row * WIDTH + column
+            let share = if red && bfits.night.colour(WIDTH, at) > 0 { 0.15 } else { 1.0 }
+            sky[at] += share * 150.0 * (k + 1).to_f64() * (-(dx * dx + dy * dy) / (2.0 * 1.2 * 1.2)).exp()
+        }
+    }
+    sky
+}
+
+const LONE: [u64; 4] = [40 * WIDTH + 97, 97 * WIDTH + 42, 140 * WIDTH + 320, 200 * WIDTH + 141]
+
+test "lone bright pixels are found and star cores are not, whatever the threads" {
+    provide { std.tasks.PoolTasks } {
+        for scene in 0u64..3 {
+            let mono = scene == 2
+            let red = scene == 1
+            let levels = starry(mono, red)
+            for at in LONE { levels[at] += 900.0 }
+            let noisy = bfits.night.shaken(levels, 6.0, 9)
+            let cards: Vec<str> = if mono { [] } else { ["BAYERPAT= 'RGGB'"] }
+            let mask = found(noisy, cards, 1)?
+            for at in LONE { assert mask.has(at % WIDTH, at / WIDTH) }
+            assert mask.count() <= 6
+            assert found(noisy, cards, 7)?.bits == mask.bits
+        }
+    }
+}
+
+test "a flat frame has no lone pixels" {
+    provide { std.tasks.PoolTasks } { assert found(bfits.night.even(WIDTH, HEIGHT, 700.0), [], 3)?.count() == 0 }
+}

@@ -1,0 +1,166 @@
+namespace bfits_bg
+
+const EXIT_DONE: u8 = 0
+const EXIT_FAILED: u8 = 1
+const EXIT_REFUSED: u8 = 2
+const NOTE_DECIMALS: u8 = 1
+
+pub fn run_background(options: Background) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    try { flatten(options)? } catch {
+        Refusal { reason } => {
+            say(reason)
+            EXIT_REFUSED
+        },
+        std.sys.IoError { kind, .. } => {
+            say("${io_reason(kind)}. No result file was written")
+            EXIT_FAILED
+        },
+        std.os.Errno { code } => {
+            say("closing the input failed with system error $code")
+            EXIT_FAILED
+        },
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$PROGRAM_NAME: $text") }
+
+priv fn flatten(options: Background) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { Refusal, std.sys.IoError, std.os.Errno } {
+    let started = std.sys.Clock.now()
+    let config = config_from(options)?
+    let map = std.sys.Fs.mmap_ro_os(options.input)?
+    defer std.ReadMap.close(move map)?
+    let file = map.view_of()
+    let header = read_header(file)?
+    let frame = read_frame(header, file.len())?
+    let grid = box_grid(frame, config)?
+    let places = guard_paths(options)?
+    if file.len() - (frame.data_at + frame.data_bytes()) >= BLOCK_BYTES { say("only the first image of the file is read") }
+    let metadata = kept_metadata(header.cards)
+    for note in metadata.notes { say(note) }
+    let workers = Workers { requested: options.threads, effective: std.num.min(options.threads, std.num.max(std.tasks.Tasks.width(), 1)) }
+    let opened = std.sys.Clock.now()
+    let analysis = analyse(file, frame, config, workers.effective)?
+    let correction = Correction {
+        frame,
+        coverage: analysis.coverage.clone(),
+        lattice: analysis.lattice.clone(),
+        bases: analysis.levels.bases.clone(),
+        config: config.clone(),
+        wants_preview: places.preview.is_some(),
+    }
+    let head = result_header(header.cards, metadata, frame, analysis, config)
+    let correcting = std.sys.Clock.now()
+    let written = write_result(places.result.path, head.view_of(), file, correction, workers.effective)?
+    let finished = std.sys.Clock.now()
+    explain(analysis, frame)
+    let complete = true
+    if places.preview is .Some(place) { complete = extra_written(place.label, try write_preview(place.path, written.rendered, frame, config)) && complete }
+    if places.model is .Some(place) { complete = extra_written(place.label, try write_model(place.path, frame, analysis, config)) && complete }
+    let ended = std.sys.Clock.now()
+    let times = StageTimes {
+        open_ns: opened - started,
+        correct_ns: finished - correcting - written.write_ns,
+        write_ns: written.write_ns,
+        extras_ns: ended - finished,
+        total_ns: ended - started,
+        ..analysis.times
+    }
+    if options.json.is_some() { complete = extra_written("--json", try write_report(places.report, frame, config, workers, analysis, written.rendered, times, grid.side)) && complete }
+    if complete { EXIT_DONE } else { EXIT_FAILED }
+}
+
+struct Written {
+    rendered: Rendered
+    write_ns: u64
+}
+
+priv fn write_result(path: str, head: [u8], file: [u8], correction: Correction, workers: u64) -> Written needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let out = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(path), correction.config.output_file_mode)?
+    let written = try { stream_result(out, head, file, correction, workers)? } catch {
+        e => {
+            std.sys.AtomicFile.abort(move out)
+            fail e
+        },
+    }
+    let committing = std.sys.Clock.now()
+    std.sys.AtomicFile.commit(move out)?
+    written.write_ns += std.sys.Clock.now() - committing
+    written
+}
+
+priv fn stream_result(out: std.sys.AtomicFile, head: [u8], file: [u8], correction: Correction, workers: u64) -> Written needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let write_ns: u64 = 0
+    std.sys.AtomicFile.write_all(out, head)?
+    let renderer = Renderer.new(correction, workers)
+    while renderer.advance(file, correction) {
+        let started = std.sys.Clock.now()
+        for band in renderer.bands { std.sys.AtomicFile.write_all(out, band.bytes)? }
+        write_ns += std.sys.Clock.now() - started
+    }
+    let padding: Vec<u8> = Vec.filled(padding_after(correction.frame.data_bytes()), 0)
+    std.sys.AtomicFile.write_all(out, padding)?
+    Written { rendered: renderer.rendered, write_ns }
+}
+
+@derive(Eq)
+enum ExtraFault {
+    Encoding { reason: str }
+    Writing { reason: str }
+}
+
+priv fn write_preview(path: str, rendered: Rendered, frame: Frame, config: Config) needs { std.sys.Fs } fails { ExtraFault } {
+    if frame.width < config.preview_block_pixels || frame.height < config.preview_block_pixels { fail .Encoding("the frame is too small for a preview") }
+    let png = preview_png(rendered.reduced, frame, config) catch {
+        image.Error.Malformed => fail .Encoding("the picture could not be encoded"),
+        image.Error.Unsupported => fail .Encoding("the picture could not be encoded"),
+        image.Error.PixelLimit { w, h } => fail .Encoding("a $w x $h picture is too large for PNG"),
+    }
+    std.sys.Fs.write_atomic(path, png) catch { std.sys.IoError { kind, .. } => fail .Writing(io_reason(kind)) }
+}
+
+priv fn write_model(path: str, frame: Frame, analysis: Analysis, config: Config) needs { std.sys.Fs } fails { ExtraFault } {
+    std.sys.Fs.write_atomic(path, model_file(frame, analysis, config)) catch { std.sys.IoError { kind, .. } => fail .Writing(io_reason(kind)) }
+}
+
+priv fn write_report(place: Option<OutputPlace>, frame: Frame, config: Config, workers: Workers, analysis: Analysis, rendered: Rendered, times: StageTimes, box_side: u64) needs { std.sys.Fs, std.sys.Stdio } fails { ExtraFault } {
+    let text = report_text(frame, config, workers, analysis, rendered, times, box_side) catch { std.json.Bad { .. } => fail .Encoding("the statistics could not be written as JSON") }
+    try {
+        match place {
+            .Some(file) => std.sys.Fs.write_atomic(file.path, text)?,
+            .None => std.sys.Stdio.write_out(text)?,
+        }
+    } catch { std.sys.IoError { kind, .. } => fail .Writing(io_reason(kind)) }
+}
+
+priv fn extra_written(label: str, outcome: Result<(), ExtraFault>) -> bool needs { std.sys.Stdio } {
+    match outcome {
+        .Ok(_) => true,
+        .Err(fault) => {
+            let reason = match fault {
+                .Encoding(reason) => reason.clone(),
+                .Writing(reason) => reason.clone(),
+            }
+            say("the result file is complete, but $label failed: $reason")
+            false
+        },
+    }
+}
+
+priv fn ambiguity_note(channel: Channel) -> Option<str> {
+    if !channel.is_ambiguous { return .None }
+    let distance = ""
+    std.text.push_f64_trimmed(mut distance, channel.rival_distance ?? 0.0, NOTE_DECIMALS)
+    let choice = if channel.is_flatter_used { "The flatter one was used in place of the best-scoring one" } else { "The best-scoring one was kept" }
+    .Some("more than one tilt fits the sky, up to $distance times the noise apart. $choice, so check the result")
+}
+
+priv fn explain(analysis: Analysis, frame: Frame) needs { std.sys.Stdio } {
+    if analysis.coverage.uncovered_pixels == frame.width * frame.height { say("no pixel is covered: the result is all zeros") }
+    for c in 0..analysis.channels.len() {
+        let channel = analysis.channels[c]
+        say("plane ${c + 1}: ${channel.used.name()}, ${channel.kept.len()} of ${analysis.boxes[c].len()} boxes are sky")
+        if channel.fallback is .Some(reason) { say("plane ${c + 1}: fell back because $reason") }
+        if ambiguity_note(channel) is .Some(note) { say("plane ${c + 1}: $note") }
+    }
+    if analysis.levels.fell_back { say("the colours keep their own sky levels: at least one plane has no trustworthy sky level") }
+}

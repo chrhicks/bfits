@@ -1,0 +1,95 @@
+namespace bfits.scene
+
+pub struct Scene {
+    pub width: u64
+    pub height: u64
+    pub levels: Vec<f64>
+}
+
+@derive(Copy)
+pub struct Dice { state: u64 }
+
+pub fn Dice.new(seed: u64) -> Dice { Dice { state: seed } }
+
+@overflow(wrap)
+priv fn Dice.unit(mut dice: Dice) -> f64 {
+    dice.state = dice.state * 6364136223846793005 + 1442695040888963407
+    (dice.state >> 11).to_f64() / 9007199254740992.0
+}
+
+priv fn Dice.normal(mut dice: Dice) -> f64 {
+    let total: f64 = -6.0
+    for _ in 0..12 { total += dice.unit() }
+    total
+}
+
+pub fn Scene.sky(width: u64, height: u64, sites: [f64; 4], noise: f64, seed: u64) -> Scene {
+    let dice = Dice.new(seed)
+    let levels: Vec<f64> = []
+    for y in 0..height {
+        for x in 0..width { levels.push(sites[(y & 1) * 2 + (x & 1)] + noise * dice.normal()) }
+    }
+    Scene { width, height, levels }
+}
+
+@derive(Copy)
+pub struct Blob { pub x: f64, pub y: f64, pub wide: f64, pub narrow: f64, pub height: f64 }
+
+pub fn round_blob(x: f64, y: f64, sigma: f64, height: f64) -> Blob { Blob { x, y, wide: sigma, narrow: sigma, height } }
+
+pub fn Scene.add(mut scene: Scene, blob: Blob) {
+    let from_x = (blob.x - 40.0).to_u64()
+    let from_y = (blob.y - 40.0).to_u64()
+    for y in from_y..std.num.min(from_y + 81, scene.height) {
+        for x in from_x..std.num.min(from_x + 81, scene.width) {
+            let dx = (x.to_f64() - blob.x) / blob.wide
+            let dy = (y.to_f64() - blob.y) / blob.narrow
+            scene.levels[y * scene.width + x] += blob.height * (-(dx * dx + dy * dy) / 2.0).exp()
+        }
+    }
+}
+
+pub fn Scene.set(mut scene: Scene, x: u64, y: u64, level: f64) { scene.levels[y * scene.width + x] = level }
+
+pub fn Scene.raw(scene: Scene) -> Vec<u16> { [(level + 0.5).floor().to_u16() for level in scene.levels] }
+
+pub fn Scene.camera_file(scene: Scene) -> Vec<u8> {
+    file(standard(scene.width, scene.height, ["BAYERPAT= 'RGGB'"]), scene.raw(), true)
+}
+
+pub fn standard(width: u64, height: u64, more: Vec<str>) -> Vec<str> {
+    let cards: Vec<str> = [
+        "SIMPLE  =                    T",
+        "BITPIX  =                   16",
+        "NAXIS   =                    2",
+        "NAXIS1  = $width",
+        "NAXIS2  = $height",
+        "BZERO   =                32768",
+    ]
+    for card in more { cards.push(card.clone()) }
+    cards
+}
+
+pub fn header(cards: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for card in cards { push_card(mut out, card) }
+    push_card(mut out, "END")
+    while out.len() % 2880 != 0 { out.push(' ') }
+    out
+}
+
+priv fn push_card(mut out: Vec<u8>, card: str) {
+    let bytes: [u8] = card
+    for i in 0..80 { out.push(if i < bytes.len() { bytes[i] } else { ' ' }) }
+}
+
+pub fn file(cards: Vec<str>, raw: Vec<u16>, unsigned: bool) -> Vec<u8> {
+    let out = header(cards)
+    for value in raw {
+        let bits = if unsigned { value ^ 0x8000 } else { value }
+        out.push((bits >> 8).to_u8())
+        out.push((bits & 255).to_u8())
+    }
+    while out.len() % 2880 != 0 { out.push(0) }
+    out
+}

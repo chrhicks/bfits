@@ -1,0 +1,159 @@
+namespace bfits_bg
+
+@derive(Copy)
+pub struct Centre {
+    u: f64
+    v: f64
+    pull: f64
+}
+
+pub enum Sky {
+    Flat { plane: Plane }
+    Curved { plane: Plane, centres: Vec<Centre> }
+}
+
+pub fn Sky.at(sky: Sky, u: f64, v: f64) -> f64 {
+    match sky {
+        .Flat(plane) => plane.at(u, v),
+        .Curved { plane, centres } => {
+            let sum = plane.at(u, v)
+            for centre in centres { sum = std.f64.fma(centre.pull, bending_kernel(u - centre.u, v - centre.v), sum) }
+            sum
+        },
+    }
+}
+
+pub fn Sky.in_flux(sky: Sky, scale: f64, zero: f64) -> Sky {
+    match sky {
+        .Flat(plane) => .Flat(plane_in_flux(plane, scale, zero)),
+        .Curved { plane, centres } => {
+            let scaled: Vec<Centre> = []
+            for centre in centres { scaled.push(Centre { pull: centre.pull * scale, ..centre }) }
+            .Curved { plane: plane_in_flux(plane, scale, zero), centres: scaled }
+        },
+    }
+}
+
+priv fn plane_in_flux(plane: Plane, scale: f64, zero: f64) -> Plane { Plane { at_centre: plane.at_centre * scale + zero, per_u: plane.per_u * scale, per_v: plane.per_v * scale } }
+
+priv fn bending_kernel(du: f64, dv: f64) -> f64 {
+    let squared = du * du + dv * dv
+    if squared > 0.0 { 0.5 * squared * squared.ln() } else { 0.0 }
+}
+
+pub fn kernel_table(points: [Point]) -> Vec<f64> {
+    let table: Vec<f64> = Vec.with_capacity(points.len() * points.len())
+    for a in points {
+        for b in points { table.push(bending_kernel(a.u - b.u, a.v - b.v)) }
+    }
+    table
+}
+
+pub fn stiffness(frame_area: f64, smoothing_long_side: f64) -> f64 { (smoothing_long_side / std.f64.PI).pow(4.0) / frame_area }
+
+const PLANE_TERMS: u64 = 3
+
+pub fn fit_surface(points: [Point], kernels: [f64], weights: [f64], stiffness: f64, config: Config) -> Option<Sky> {
+    let members: Vec<u64> = []
+    let total: f64 = 0.0
+    for i in 0..points.len() {
+        if weights[i] <= config.solved_weight_min { continue }
+        members.push(i)
+        total += weights[i]
+    }
+    let count = members.len()
+    if count <= PLANE_TERMS || !(total > 0.0) { return .None }
+    let size = count + PLANE_TERMS
+    let matrix: Vec<f64> = Vec.filled(size * size, 0.0)
+    let known: Vec<f64> = Vec.filled(size, 0.0)
+    for row in 0..count {
+        let i = members[row]
+        for column in 0..count { matrix[row * size + column] = kernels[i * points.len() + members[column]] }
+        matrix[row * size + row] += 8.0 * std.f64.PI * stiffness * total / weights[i]
+        let terms: [f64; 3] = [1.0, points[i].u, points[i].v]
+        for term in 0..PLANE_TERMS {
+            matrix[row * size + count + term] = terms[term]
+            matrix[(count + term) * size + row] = terms[term]
+        }
+        known[row] = points[i].height
+    }
+    let .Some(solution) = solve(matrix, known, config) else { return .None }
+    if !sides_balance(points, members, solution, config) { return .None }
+    let centres: Vec<Centre> = []
+    for row in 0..count { centres.push(Centre { u: points[members[row]].u, v: points[members[row]].v, pull: solution[row] }) }
+    .Some(.Curved { plane: Plane { at_centre: solution[count], per_u: solution[count + 1], per_v: solution[count + 2] }, centres })
+}
+
+priv fn sides_balance(points: [Point], members: [u64], pulls: [f64], config: Config) -> bool {
+    let sum: f64 = 0.0
+    let sum_u: f64 = 0.0
+    let sum_v: f64 = 0.0
+    let size: f64 = 0.0
+    let tallest: f64 = 0.0
+    for row in 0..members.len() {
+        let point = points[members[row]]
+        sum += pulls[row]
+        sum_u += pulls[row] * point.u
+        sum_v += pulls[row] * point.v
+        size += pulls[row].abs()
+        tallest = std.f64.max(tallest, point.height.abs())
+    }
+    let most = std.f64.max(sum.abs(), std.f64.max(sum_u.abs(), sum_v.abs()))
+    most <= config.residual_limit * (size + tallest)
+}
+
+pub fn solve(matrix: [f64], known: [f64], config: Config) -> Option<Vec<f64>> {
+    let size = known.len()
+    let work = matrix.to_vec()
+    let answer = known.to_vec()
+    let largest: f64 = 0.0
+    for entry in matrix { largest = std.f64.max(largest, entry.abs()) }
+    let lead: Vec<f64> = Vec.filled(size, 0.0)
+    for k in 0..size {
+        let pivot_row = k
+        for row in k + 1..size {
+            if work[row * size + k].abs() > work[pivot_row * size + k].abs() { pivot_row = row }
+        }
+        let pivot = work[pivot_row * size + k]
+        if !(pivot.abs() > config.pivot_floor_of_largest * largest) { return .None }
+        if pivot_row != k {
+            for column in k..size { work.swap(k * size + column, pivot_row * size + column) }
+            answer.swap(k, pivot_row)
+        }
+        for column in k..size { lead[column] = work[k * size + column] }
+        for row in k + 1..size {
+            let factor = work[row * size + k] / pivot
+            if factor == 0.0 { continue }
+            let rest = work.items.slice_mut(row * size + k, (row + 1) * size)
+            take_multiple(mut rest, lead.view_of()[k..size], factor)
+            answer[row] = std.f64.fma(-factor, answer[k], answer[row])
+        }
+    }
+    for back in 0..size {
+        let row = size - 1 - back
+        let sum = answer[row]
+        for column in row + 1..size { sum = std.f64.fma(-work[row * size + column], answer[column], sum) }
+        answer[row] = sum / work[row * size + row]
+    }
+    if solves(matrix, known, answer, largest, config) { .Some(answer) } else { .None }
+}
+
+priv fn take_multiple(mut row: [f64], lead: [f64], factor: f64) {
+    for i in 0..row.len() { row[i] = std.f64.fma(-factor, lead[i], row[i]) }
+}
+
+priv fn solves(matrix: [f64], known: [f64], answer: [f64], largest: f64, config: Config) -> bool {
+    let size = known.len()
+    let miss: f64 = 0.0
+    let answer_size: f64 = 0.0
+    let known_size: f64 = 0.0
+    for row in 0..size {
+        if !answer[row].is_finite() { return false }
+        let sum = -known[row]
+        for column in 0..size { sum = std.f64.fma(matrix[row * size + column], answer[column], sum) }
+        miss = std.f64.max(miss, sum.abs())
+        answer_size += answer[row].abs()
+        known_size = std.f64.max(known_size, known[row].abs())
+    }
+    miss <= config.residual_limit * (largest * answer_size + known_size)
+}

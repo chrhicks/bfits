@@ -1,0 +1,139 @@
+namespace bfits.fits
+
+fn read(more: Vec<str>) -> Header fails { Refusal } { parse(bfits.scene.file(bfits.scene.standard(4, 2, more), Vec.filled<u16>(8, 700), true))? }
+
+fn refused(file: [u8]) -> str {
+    try {
+        parse(file)?
+        "accepted"
+    } catch { refusal => refusal.message() }
+}
+
+fn refused_card(more: Vec<str>) -> str { refused(bfits.scene.file(bfits.scene.standard(4, 2, more), Vec.filled<u16>(8, 700), true)) }
+
+fn swapped(from: str, to: str) -> str {
+    let cards: Vec<str> = []
+    for card in bfits.scene.standard(4, 2, []) { cards.push(if card.starts_with(from) { to.clone() } else { card.clone() }) }
+    refused(bfits.scene.file(cards, Vec.filled<u16>(8, 700), true))
+}
+
+test "a plain header" {
+    let header = read(["BAYERPAT= 'RGGB    '           / colours", "IMAGETYP= 'Light Frame'", "XPIXSZ  = 3.76", "FOCALLEN= 4.000000E+02"])?
+    assert header.width == 4
+    assert header.height == 2
+    assert header.data_at == 2880
+    assert header.data_len == 16
+    assert header.samples == .Unsigned
+    assert header.sensor == .Bayer([.Red, .Green, .Green, .Blue])
+    assert !header.bottom_up
+    assert header.light
+    assert bfits.report.number(header.arcsec_per_pixel ?? 0.0, 3) == "1.939"
+}
+
+test "a header longer than one block" {
+    let more: Vec<str> = []
+    for i in 0..60 { more.push("COMMENT line $i") }
+    more.push("BAYERPAT= 'BGGR'")
+    let header = read(more)?
+    assert header.data_at == 5760
+    assert header.sensor == .Bayer([.Blue, .Green, .Green, .Red])
+}
+
+test "colour patterns and offsets" {
+    assert read(["BAYERPAT= 'GRBG'"])?.sensor == .Bayer([.Green, .Red, .Blue, .Green])
+    assert read(["BAYERPAT= 'GBRG'"])?.sensor == .Bayer([.Green, .Blue, .Red, .Green])
+    assert read(["BAYERPAT= 'RGGB'", "XBAYROFF= 1"])?.sensor == .Bayer([.Green, .Red, .Blue, .Green])
+    assert read(["BAYERPAT= 'RGGB'", "YBAYROFF= 1"])?.sensor == .Bayer([.Green, .Blue, .Red, .Green])
+    assert read(["BAYERPAT= 'RGGB'", "XBAYROFF= -1", "YBAYROFF= 3"])?.sensor == .Bayer([.Blue, .Green, .Green, .Red])
+    assert read([])?.sensor == .Mono
+    assert read(["BAYERPAT= ''"])?.sensor == .Mono
+    assert refused_card(["BAYERPAT= 'XTRANS'"]) == "unsupported BAYERPAT"
+    assert refused_card(["BAYERPAT= 'RGGB'", "XBAYROFF= 0.5"]) == "invalid XBAYROFF"
+}
+
+test "values" {
+    assert read(["BAYERPAT= 'RGGB'", "BAYERPAT= 'BGGR'"])?.sensor == .Bayer([.Red, .Green, .Green, .Blue])
+    assert read(["XPIXSZ  = 4.0D0", "FOCALLEN= 2.0D+02"])?.arcsec_per_pixel == .Some(206.265 * 4.0 / 200.0)
+    assert read(["SCALE   = 2.5"])?.arcsec_per_pixel == .Some(2.5)
+    assert read(["XPIXSZ  = 4.0", "FOCALLEN= 0", "SCALE   = 2.5"])?.arcsec_per_pixel == .Some(2.5)
+    assert read(["XPIXSZ  = 4.0"])?.arcsec_per_pixel == .None
+    assert refused_card(["SCALE   = 1e999"]) == "invalid SCALE"
+    assert refused_card(["SCALE   = two"]) == "invalid SCALE"
+    assert refused_card(["SCALE   = 'two'"]) == "invalid SCALE"
+    assert refused_card(["ROWORDER= 'BOTTOM-UP"]) == "invalid ROWORDER"
+    assert refused_card(["ROWORDER= 'SIDEWAYS'"]) == "unsupported ROWORDER"
+    assert read(["ROWORDER= 'BOTTOM-UP' / the first row is the lowest"])?.bottom_up
+}
+
+test "frame types" {
+    assert read([])?.light
+    assert read(["IMAGETYP= 'LIGHT'"])?.light
+    assert read(["IMAGETYP= 'light frame'"])?.light
+    assert !read(["IMAGETYP= 'Lights out'"])?.light
+    assert !read(["IMAGETYP= 'Dark Frame'"])?.light
+    assert !read(["IMAGETYP= 'It''s a flat'"])?.light
+}
+
+test "unsupported samples" {
+    assert swapped("BITPIX", "BITPIX  = -32") == "unsupported BITPIX"
+    assert swapped("BITPIX", "BITPIX  = 8") == "unsupported BITPIX"
+    assert swapped("BITPIX", "COMMENT") == "missing BITPIX"
+    assert swapped("NAXIS ", "NAXIS   = 3") == "unsupported NAXIS"
+    assert swapped("BZERO", "BZERO   = 100") == "unsupported BZERO"
+    assert swapped("BZERO", "COMMENT") == "accepted"
+    assert refused_card(["BSCALE  = 2"]) == "unsupported BSCALE"
+    assert refused_card(["BSCALE  = 1.0"]) == "accepted"
+}
+
+test "dimensions" {
+    assert swapped("NAXIS1", "COMMENT") == "missing NAXIS1"
+    assert swapped("NAXIS1", "NAXIS1  = 0") == "invalid NAXIS1"
+    assert swapped("NAXIS1", "NAXIS1  = -4") == "invalid NAXIS1"
+    assert swapped("NAXIS1", "NAXIS1  = 4.5") == "invalid NAXIS1"
+    assert swapped("NAXIS1", "NAXIS1  = 1E30") == "invalid NAXIS1"
+    assert swapped("NAXIS2", "NAXIS2  = 4294967295") == "unsupported NAXIS1 x NAXIS2"
+    let narrow = bfits.scene.file(bfits.scene.standard(1, 8, ["BAYERPAT= 'RGGB'"]), Vec.filled<u16>(8, 700), true)
+    assert refused(narrow) == "unsupported NAXIS1"
+}
+
+test "a frame holds fewer than 2^32 pixels" {
+    let too_many = "unsupported NAXIS1 x NAXIS2"
+    assert refused(bfits.scene.header(bfits.scene.standard(65536, 65536, []))) == too_many
+    assert refused(bfits.scene.header(bfits.scene.standard(4294967295, 4294967295, []))) == too_many
+    assert refused(bfits.scene.header(bfits.scene.standard(65535, 65537, []))) == "truncated"
+    assert refused(bfits.scene.header(bfits.scene.standard(4294967295, 1, []))) == "truncated"
+}
+
+test "an impossible scale is no scale" {
+    assert read(["XPIXSZ  = 1E308", "FOCALLEN= 1"])?.arcsec_per_pixel == .None
+    assert read(["XPIXSZ  = 1E305", "FOCALLEN= 1"])?.arcsec_per_pixel == .None
+    assert read(["XPIXSZ  = 1E-300", "FOCALLEN= 1E300"])?.arcsec_per_pixel == .None
+    assert read(["XPIXSZ  = 1E308", "FOCALLEN= 1", "SCALE   = 2"])?.arcsec_per_pixel == .None
+    assert read(["SCALE   = 1E308"])?.arcsec_per_pixel == .None
+    assert read(["SCALE   = 1296001"])?.arcsec_per_pixel == .None
+    assert read(["SCALE   = 1296000"])?.arcsec_per_pixel == .Some(1296000.0)
+    let widest = bfits.report.Stats { catalogue: .None, arcsec_per_pixel: .Some(1296000.0), sky: 0, noise: 0.0 }
+    assert bfits.report.json(widest, false)?.contains("\"arcsecPerPixel\":1296000,")
+}
+
+test "broken files" {
+    assert refused([]) == "not a FITS file"
+    assert refused(Vec.filled<u8>(6000, 0)) == "not a FITS file"
+    assert swapped("SIMPLE", "SIMPLE  = F") == "not a FITS file"
+    assert refused(Vec.filled<u8>(6000, ' ')) == "not a FITS file"
+    let whole = bfits.scene.header(bfits.scene.standard(4, 2, []))
+    assert refused(whole) == "truncated"
+    whole[80 * 6] = 'X'
+    assert refused(whole) == "truncated"
+}
+
+test "every cut of a file is refused" {
+    let whole = bfits.scene.file(bfits.scene.standard(4, 2, ["BAYERPAT= 'RGGB'"]), Vec.filled<u16>(8, 700), true)
+    for end in 0..2896u64 { assert refused(whole[..end]) != "accepted" }
+    assert refused(whole[..2880 + 16]) == "accepted"
+}
+
+test "refusals never quote the card" {
+    assert !refused_card(["SCALE   = secret"]).contains("secret")
+    assert !refused_card(["BAYERPAT= 'secret'"]).contains("secret")
+}

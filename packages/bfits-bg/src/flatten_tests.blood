@@ -1,0 +1,306 @@
+namespace bfits_bg
+
+const WIDTH: u64 = 480
+const HEIGHT: u64 = 320
+const PATCH: u64 = 32
+
+priv fn colour_shape() -> Synthetic { Synthetic { width: WIDTH, height: HEIGHT, planes: 3 } }
+
+priv fn mono_shape() -> Synthetic { Synthetic { width: WIDTH, height: HEIGHT, planes: 1 } }
+
+priv fn across(x: u64) -> f64 { x.to_f64() / WIDTH.to_f64() - 0.5 }
+
+priv fn up(y: u64) -> f64 { y.to_f64() / HEIGHT.to_f64() - 0.5 }
+
+priv fn noisy_tilt(plane: u64, x: u64, y: u64) -> f64 { TEST_SKY * (1.0 + 0.5 * plane.to_f64()) + 0.02 * across(x) - 0.01 * up(y) + TEST_NOISE * steady_noise(plane, x, y) }
+
+test "a tilted sky comes out level and a mono stack keeps its level" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let file = synthetic_fits(mono_shape()) { p, x, y => noisy_tilt(p, x, y) }
+        let flat = flatten_bytes(file, Config {}, 8)?
+        assert flat.analysis.channels[0].used is .Gradient
+        assert flat.analysis.levels.policy is .Preserve
+        assert !flat.analysis.levels.fell_back
+        let levels = flat.corners_and_middle(0, PATCH)
+        assert widest_gap(levels) < 0.3 * TEST_NOISE
+        assert (levels[4] - TEST_SKY).abs() < 0.3 * TEST_NOISE
+    }
+}
+
+test "vignetting is removed by uneven and left by gradient" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let file = synthetic_fits(mono_shape()) { p, x, y => TEST_SKY - 0.008 * (across(x) * across(x) + up(y) * up(y)) + TEST_NOISE * steady_noise(p, x, y) }
+        let uneven = flatten_bytes(file, Config { mode: .Uneven }, 8)?
+        assert uneven.analysis.channels[0].used is .Uneven
+        let gradient = flatten_bytes(file, Config {}, 8)?
+        assert widest_gap(uneven.corners_and_middle(0, PATCH)) < 1.0 * TEST_NOISE
+        assert widest_gap(gradient.corners_and_middle(0, PATCH)) > 2.0 * TEST_NOISE
+    }
+}
+
+test "neutralize gives the colours one level and preserve keeps theirs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let file = synthetic_fits(colour_shape()) { p, x, y => noisy_tilt(p, x, y) }
+        let neutral = flatten_bytes(file, Config {}, 8)?
+        assert neutral.analysis.levels.policy is .Neutralize
+        let common = present(neutral.analysis.levels.target)?
+        assert (common - 0.15).abs() < 0.3 * TEST_NOISE
+        for plane in 0..3 { assert (neutral.corners_and_middle(plane, PATCH)[4] - common - neutral.analysis.levels.lift).abs() < 0.3 * TEST_NOISE }
+        let kept = flatten_bytes(file, Config { sky_level: .Preserve }, 8)?
+        assert kept.analysis.levels.policy is .Preserve
+        assert kept.analysis.levels.target.is_none()
+        for plane in 0..3 {
+            let wanted = TEST_SKY * (1.0 + 0.5 * plane.to_f64())
+            assert (kept.corners_and_middle(plane, PATCH)[4] - wanted - kept.analysis.levels.lift).abs() < 0.3 * TEST_NOISE
+        }
+    }
+}
+
+test "one plane without sky makes every plane keep its level" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let file = synthetic_fits(colour_shape()) { p, x, y => if p == 1 { if (x + y) % 3 == 0 { 0.4 } else { 0.0 } } else { noisy_tilt(p, x, y) } }
+        let flat = flatten_bytes(file, Config {}, 8)?
+        assert flat.analysis.channels[1].used is .Constant
+        assert flat.analysis.levels.fell_back
+        assert flat.analysis.levels.policy is .Preserve
+        assert flat.analysis.levels.references[1].is_none()
+        let lift = flat.analysis.levels.lift
+        assert (flat.corners_and_middle(0, PATCH)[4] - TEST_SKY - lift).abs() < 0.3 * TEST_NOISE
+        assert (flat.pixel(1, 0, 0).to_f64() - 0.4 - lift).abs() < 0.000001
+        assert (flat.pixel(1, 1, 0).to_f64() - lift).abs() < 0.000001
+    }
+}
+
+priv fn is_border(x: u64, y: u64) -> bool { x < 21 || y < 13 || x + 9 >= WIDTH || y + 30 >= HEIGHT }
+
+test "a zero border stays exactly zero and does not pull the sky down" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bordered = synthetic_fits(mono_shape()) { p, x, y => if is_border(x, y) { 0.0 } else { noisy_tilt(p, x, y) } }
+        let flat = flatten_bytes(bordered, Config {}, 8)?
+        let changed: u64 = 0
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                if is_border(x, y) && flat.pixel(0, x, y).to_bits() != 0 { changed += 1 }
+                if !is_border(x, y) && flat.pixel(0, x, y).to_bits() == 0 { changed += 1 }
+            }
+        }
+        assert changed == 0
+        let level: f64 = 0.0
+        for y in 100..132 {
+            for x in 100..132 { level += flat.pixel(0, x, y).to_f64() / 1024.0 }
+        }
+        assert (level - TEST_SKY).abs() < 0.5 * TEST_NOISE
+    }
+}
+
+test "bright and negative pixels are kept and broken ones are replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let file = synthetic_fits(mono_shape()) { p, x, y =>
+            if x == 200 && y == 100 { 42.5 } else if x == 201 && y == 100 { -3.0 } else if x == 202 && y == 100 { std.f64.NAN } else if x == 203 && y == 100 { std.f64.INFINITY } else { noisy_tilt(p, x, y) }
+        }
+        let flat = flatten_bytes(file, Config {}, 8)?
+        assert (flat.pixel(0, 200, 100).to_f64() - 42.5).abs() < 0.01
+        assert (flat.pixel(0, 201, 100).to_f64() + 3.0).abs() < 0.01
+        assert flat.pixel(0, 202, 100) == 0.0
+        assert flat.pixel(0, 203, 100) == 0.0
+        assert flat.analysis.coverage.non_finite[0] == 2
+        assert flat.rendered.tallies[0].replaced == 2
+        assert flat.rendered.tallies[0].overflowed == 0
+        assert flat.rendered.tallies[0].negative >= 1
+        let broken: u64 = 0
+        for i in 0..flat.data.len() / 4 {
+            if !sample_at(flat.data, i * 4).is_finite() { broken += 1 }
+        }
+        assert broken == 0
+    }
+}
+
+test "a value that no longer fits becomes the largest float and is counted" {
+    let source: Vec<u8> = []
+    for value in [std.f32.MAX, 1.0f32, -std.f32.MAX] {
+        for shift in [24u32, 16, 8, 0] { source.push((value.to_bits() >> shift & 255).to_u8()) }
+    }
+    let target: Vec<u8> = Vec.filled(12, 0)
+    let lowered = correct_run(source, std.f32.MAX.to_f64(), 0.0, 0, mut target)
+    assert lowered.overflowed == 1
+    assert sample_at(target, 8) == -std.f32.MAX
+    let raised = correct_run(source, -std.f32.MAX.to_f64(), 0.0, 0, mut target)
+    assert raised.overflowed == 1
+    assert sample_at(target, 0) == std.f32.MAX
+}
+
+test "one, four and eight workers write the same bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let file = synthetic_fits(colour_shape()) { p, x, y => if x < 7 { 0.0 } else { noisy_tilt(p, x, y) + 0.05 * (-((across(x) * 8.0) * (across(x) * 8.0) + (up(y) * 8.0) * (up(y) * 8.0))).exp() } }
+        let config = Config { mode: .Uneven }
+        let alone = flatten_bytes(file, config, 1)?
+        for workers in [4u64, 8] {
+            let together = flatten_bytes(file, config, workers)?
+            assert together.data == alone.data
+            for plane in 0..3 { assert together.rendered.reduced[plane].len() == alone.rendered.reduced[plane].len() }
+        }
+    }
+}
+
+test "tiny, narrow and empty frames pass through unharmed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for size in [(1u64, 1u64), (1, 90), (90, 1), (3, 3), (15, 15), (16, 16), (17, 300), (300, 17), (65, 64)] {
+            for mode in [Mode.Gradient, Mode.Uneven] {
+                let file = synthetic_fits(Synthetic { width: size.0, height: size.1, planes: 1 }) { _p, _x, _y => 0.5 }
+                let flat = flatten_bytes(file, Config { mode }, 4)?
+                let changed: u64 = 0
+                for i in 0..size.0 * size.1 {
+                    if (sample_at(flat.data, i * 4) - 0.5).abs() > 0.000001 { changed += 1 }
+                }
+                assert changed == 0
+                assert flat.data.len() == size.0 * size.1 * 4
+            }
+        }
+        let nothing = synthetic_fits(colour_shape()) { _p, _x, _y => 0.0 }
+        let empty = flatten_bytes(nothing, Config {}, 4)?
+        assert empty.analysis.coverage.uncovered_pixels == WIDTH * HEIGHT
+        assert empty.analysis.levels.lift == 0.0
+        let written: u64 = 0
+        for byte in empty.data { written += byte.to_u64() }
+        assert written == 0
+        assert preview_png(empty.rendered.reduced, empty.frame, Config {})?.len() > 0
+        let broken = synthetic_fits(mono_shape()) { _p, _x, _y => std.f64.NAN }
+        assert flatten_bytes(broken, Config {}, 4)?.rendered.tallies[0].negative == 0
+    }
+}
+
+test "a level frame gives a level preview without dividing by zero" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let file = synthetic_fits(mono_shape()) { _p, _x, _y => 0.25 }
+        let flat = flatten_bytes(file, Config {}, 4)?
+        let picture = image.png_decode(preview_png(flat.rendered.reduced, flat.frame, Config {})?, image.Caps.default(), .Libpng)?
+        assert picture.w == (WIDTH / 4).to_u32() && picture.h == (HEIGHT / 4).to_u32()
+        assert picture.pixels[0] == 64 && picture.pixels[3] == 255
+    }
+}
+
+test "the preview is the right way up for both row orders" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for is_top_down in [true, false] {
+            let order = if is_top_down { "TOP-DOWN" } else { "BOTTOM-UP" }
+            let file = synthetic_fits(Synthetic { width: WIDTH, height: HEIGHT, planes: 1, texts: [("ROWORDER", order)] }) { p, x, y => noisy_tilt(p, x, y) + (if y < 40 && x > 100 && x < 140 { 0.5 } else { 0.0 }) }
+            let flat = flatten_bytes(file, Config {}, 4)?
+            let picture = image.png_decode(preview_png(flat.rendered.reduced, flat.frame, Config {})?, image.Caps.default(), .Libpng)?
+            let first_row = picture.pixels[30 * 4]
+            let last_row = picture.pixels[((HEIGHT / 4 - 1) * (WIDTH / 4) + 30) * 4]
+            assert (first_row > 200) == is_top_down
+            assert (last_row > 200) == !is_top_down
+        }
+    }
+}
+
+test "the correction matches the sky model at every pixel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let file = synthetic_fits(Synthetic { width: 401, height: 299, planes: 1 }) { p, x, y => TEST_SKY - 0.006 * across(x) * across(x) + 0.004 * up(y) + TEST_NOISE * steady_noise(p, x, y) }
+        let header = read_header(file)?
+        let frame = read_frame(header, file.len())?
+        let flat = flatten_bytes(file, Config { mode: .Uneven, lattice_cells_long_side: 40 }, 4)?
+        assert flat.analysis.lattice.across.step == 10
+        let sky = present(flat.analysis.channels[0].sky.clone())?
+        let axes = SkyAxes.of(frame)
+        let worst: f64 = 0.0
+        for y in 0..299 {
+            for x in 0..401 {
+                let modelled = sky.at(axes.u(x.to_f64()), axes.v(y.to_f64()))
+                let wanted = sample_at(file, frame.row_at(0, y) + x * 4).to_f64() - modelled + flat.analysis.levels.bases[0]
+                worst = std.f64.max(worst, (flat.pixel(0, x, y).to_f64() - wanted).abs())
+            }
+        }
+        assert worst < 0.02 * TEST_NOISE
+    }
+}
+
+test "a stack multiplied by 1024 gives the same picture multiplied by 1024" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for mode in [Mode.Gradient, Mode.Uneven] {
+            let small = flatten_bytes(synthetic_fits(colour_shape()) { p, x, y => noisy_tilt(p, x, y).to_f32().to_f64() }, Config { mode }, 8)?
+            let large = flatten_bytes(synthetic_fits(colour_shape()) { p, x, y => noisy_tilt(p, x, y).to_f32().to_f64() * 1024.0 }, Config { mode }, 8)?
+            let different: u64 = 0
+            for i in 0..small.data.len() / 4 {
+                if sample_at(large.data, i * 4) != sample_at(small.data, i * 4) * 1024.0 { different += 1 }
+            }
+            assert different == 0
+        }
+    }
+}
+
+test "a stack stored upside down gives the same picture upside down" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let upright = flatten_bytes(synthetic_fits(mono_shape()) { p, x, y => noisy_tilt(p, x, y) }, Config { mode: .Uneven }, 8)?
+        let turned = flatten_bytes(synthetic_fits(mono_shape()) { p, x, y => noisy_tilt(p, x, HEIGHT - 1 - y) }, Config { mode: .Uneven }, 8)?
+        let worst: f64 = 0.0
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH { worst = std.f64.max(worst, (upright.pixel(0, x, y) - turned.pixel(0, x, HEIGHT - 1 - y)).to_f64().abs()) }
+        }
+        assert worst < 0.001 * TEST_NOISE
+    }
+}
+
+priv fn float_bytes(values: [f32]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for value in values {
+        for shift in [24u32, 16, 8, 0] { bytes.push((value.to_bits() >> shift & 255).to_u8()) }
+    }
+    bytes
+}
+
+test "an overflow is counted in a row that also has uncovered pixels" {
+    let source: Vec<f32> = Vec.filled(16, 1.0)
+    source[0] = 0.0
+    source[5] = std.f32.NAN
+    source[6] = std.f32.NAN
+    source[15] = std.f32.MAX
+    let words: [u64] = [1 << 0 | 1 << 5]
+    for step in [4u64, 16] {
+        let across = NodeAxis.of(16, step)
+        let line: Vec<f64> = Vec.filled(across.count, -4.17e35)
+        let bytes: Vec<u8> = Vec.filled(64, 7)
+        let tally = correct_row(float_bytes(source), line, words, across, 0, mut bytes)
+        assert tally.overflowed == 1
+        assert tally.replaced == 1
+        assert tally.negative == 0
+        for blank in [0u64, 5, 6] { assert sample_at(bytes, blank * 4).to_bits() == 0 }
+        assert sample_at(bytes, 15 * 4) == std.f32.MAX
+        assert sample_at(bytes, 4) == 4.17e35f32
+    }
+}
+
+test "uncovered pixels change neither their neighbours nor the counts" {
+    let source: Vec<f32> = []
+    for x in 0..100 { source.push((x % 7).to_f32() - 3.0) }
+    let across = NodeAxis.of(100, 32)
+    let line: Vec<f64> = [0.1, 0.35, -0.2, 0.7, 0.9]
+    let clear: Vec<u8> = Vec.filled(400, 0)
+    correct_row(float_bytes(source), line, [0, 0], across, 0, mut clear)
+    let holed: Vec<u8> = Vec.filled(400, 7)
+    let words: [u64] = [1 | 1 << 31 | 1 << 32 | 1 << 40, 1 << 35]
+    let tally = correct_row(float_bytes(source), line, words, across, 0, mut holed)
+    let negative: u64 = 0
+    for x in 0..100 {
+        if bit_is_set(words, x) {
+            assert sample_at(holed, x * 4).to_bits() == 0
+            continue
+        }
+        assert sample_at(holed, x * 4) == sample_at(clear, x * 4)
+        if sample_at(holed, x * 4) < 0.0 { negative += 1 }
+    }
+    assert negative > 0
+    assert tally.negative == negative
+}
+
+test "a whole stack counts an overflow beside its border" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let scale = 1.0e37
+        let file = synthetic_fits(mono_shape()) { p, x, y => if x == 0 && y == 100 { 0.0 } else if x == 15 && y == 100 { std.f32.MAX.to_f64() } else { scale * noisy_tilt(p, x, y) } }
+        let flat = flatten_bytes(file, Config {}, 4)?
+        assert flat.analysis.coverage.uncovered_pixels == 1
+        assert flat.rendered.tallies[0].overflowed == 1
+        assert flat.pixel(0, 0, 100).to_bits() == 0
+        assert flat.pixel(0, 15, 100) == std.f32.MAX
+    }
+}

@@ -1,0 +1,8 @@
+namespace bfits_bg
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    try {
+        let options = cli.parse<Background>(std.os.args())?
+        provide { std.tasks.PoolTasks } { run_background(options) }
+    } catch { u => cli.report(u) }
+}

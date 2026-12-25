@@ -1,0 +1,199 @@
+namespace bfits_bg
+
+const WORD_BITS: u64 = 64
+
+pub struct Coverage {
+    width: u64
+    words_per_row: u64
+    empty: Vec<u64>
+    uncovered_pixels: u64
+    non_finite: Vec<u64>
+}
+
+struct ScannedRows {
+    empty: Vec<u64>
+    non_finite: Vec<u64>
+}
+
+pub fn find_coverage(file: [u8], frame: Frame, config: Config, workers: u64) -> Coverage needs { std.tasks.Tasks } {
+    let bands = band_count(frame.height, config.band_rows)
+    let scans = std.tasks.for_n_bounded(bands, workers) { band => scan_rows(file, frame, band * config.band_rows, rows_in_band(frame.height, config.band_rows, band)) }
+    let words_per_row = words_for(frame.width)
+    let empty: Vec<u64> = Vec.with_capacity(words_per_row * frame.height)
+    let non_finite: Vec<u64> = Vec.filled(frame.planes, 0)
+    for scan in scans {
+        empty.append_copy(scan.empty)
+        for plane in 0..frame.planes { non_finite[plane] += scan.non_finite[plane] }
+    }
+    keep_uncovered(mut empty, frame.width, frame.height, config.hole_min_pixels)
+    let uncovered_pixels: u64 = 0
+    for word in empty { uncovered_pixels += word.popcount() }
+    Coverage { width: frame.width, words_per_row, empty, uncovered_pixels, non_finite }
+}
+
+pub fn Coverage.row(coverage: Coverage, row: u64) -> [u64] {
+    let start = row * coverage.words_per_row
+    coverage.empty.view_of()[start..start + coverage.words_per_row]
+}
+
+pub fn band_count(height: u64, band_rows: u64) -> u64 { height / band_rows + (if height % band_rows == 0 { 0 } else { 1 }) }
+
+pub fn rows_in_band(height: u64, band_rows: u64, band: u64) -> u64 { std.num.min(band_rows, height - band * band_rows) }
+
+priv fn words_for(width: u64) -> u64 { width / WORD_BITS + (if width % WORD_BITS == 0 { 0 } else { 1 }) }
+
+pub fn bit_is_set(words: [u64], x: u64) -> bool { words[x / WORD_BITS] >> (x % WORD_BITS) & 1 == 1 }
+
+pub fn row_is_clear(words: [u64]) -> bool {
+    for word in words {
+        if word != 0 { return false }
+    }
+    true
+}
+
+priv fn scan_rows(file: [u8], frame: Frame, first_row: u64, rows: u64) -> ScannedRows {
+    let words_per_row = words_for(frame.width)
+    let empty: Vec<u64> = Vec.filled(words_per_row * rows, 0)
+    let non_finite: Vec<u64> = Vec.filled(frame.planes, 0)
+    let is_empty: Vec<u8> = Vec.filled(frame.width, 1)
+    for row in 0..rows {
+        for plane in 0..frame.planes {
+            let at = frame.row_at(plane, first_row + row)
+            non_finite[plane] += mark_empty(file[at..at + frame.width * SAMPLE_BYTES], plane == 0, mut is_empty)
+        }
+        for x in 0..frame.width { empty[row * words_per_row + x / WORD_BITS] |= is_empty[x].to_u64() << (x % WORD_BITS) }
+    }
+    ScannedRows { empty, non_finite }
+}
+
+@overflow(wrap)
+priv fn mark_empty(samples: [u8], is_first_plane: bool, mut is_empty: [u8]) -> u64 {
+    let broken: u32 = 0
+    let kept: u8 = if is_first_plane { 1 } else { 0 }
+    for x in 0..is_empty.len() {
+        let bits = (samples[x * 4].to_u32() << 24 | samples[x * 4 + 1].to_u32() << 16 | samples[x * 4 + 2].to_u32() << 8 | samples[x * 4 + 3].to_u32()) & 0x7fff_ffff
+        let is_broken: u32 = if bits >= std.f32.INF { 1 } else { 0 }
+        let is_nothing: u8 = if bits == 0 || bits >= std.f32.INF { 1 } else { 0 }
+        broken += is_broken
+        is_empty[x] = is_nothing & (is_empty[x] | kept)
+    }
+    broken.to_u64()
+}
+
+@derive(Copy)
+struct Strip {
+    row: u64
+    start: u64
+    end: u64
+}
+
+struct Piece {
+    is_uncovered: bool
+    pixels: u64
+    strips: Vec<Strip>
+}
+
+@derive(Copy)
+struct Run {
+    start: u64
+    end: u64
+    piece: u64
+}
+
+priv fn keep_uncovered(mut empty: Vec<u64>, width: u64, height: u64, hole_min_pixels: u64) {
+    let words_per_row = words_for(width)
+    let above: Vec<Run> = []
+    let pieces: Vec<Piece> = []
+    for row in 0..height {
+        let runs = runs_of(empty.view_of()[row * words_per_row..(row + 1) * words_per_row], width)
+        if runs.is_empty() && above.is_empty() { continue }
+        let old_pieces = pieces.len()
+        let parents: Vec<u64> = Vec.from_fn(old_pieces + runs.len()) { i => i }
+        join_touching(above, runs, old_pieces, mut parents)
+        let homes: Vec<Option<u64>> = Vec.filled(parents.len(), Option.None)
+        let next: Vec<Piece> = []
+        for i in 0..runs.len() {
+            let root = root_of(parents, old_pieces + i)
+            let home = homes[root] ?? next.len()
+            if home == next.len() {
+                next.push(Piece { is_uncovered: false, pixels: 0, strips: [] })
+                homes[root] = .Some(home)
+            }
+            runs[i].piece = home
+            let run = runs[i]
+            let touches_edge = row == 0 || row + 1 == height || run.start == 0 || run.end == width
+            next[home].pixels += run.end - run.start
+            next[home].strips.push(Strip { row, start: run.start, end: run.end })
+            settle(mut next[home], touches_edge, hole_min_pixels)
+        }
+        let index: u64 = 0
+        for piece in move pieces {
+            match homes[root_of(parents, index)] {
+                .Some(home) => {
+                    let was_uncovered = piece.is_uncovered
+                    next[home].pixels += piece.pixels
+                    next[home].strips.append_copy(piece.strips)
+                    settle(mut next[home], was_uncovered, hole_min_pixels)
+                },
+                .None => {
+                    if !piece.is_uncovered { clear_strips(mut empty, words_per_row, piece.strips) }
+                },
+            }
+            index += 1
+        }
+        pieces = next
+        above = runs
+    }
+}
+
+priv fn settle(mut piece: Piece, touches_uncovered: bool, hole_min_pixels: u64) {
+    if touches_uncovered || piece.pixels >= hole_min_pixels { piece.is_uncovered = true }
+    if piece.is_uncovered { piece.strips.clear() }
+}
+
+priv fn clear_strips(mut empty: Vec<u64>, words_per_row: u64, strips: [Strip]) {
+    for strip in strips {
+        for x in strip.start..strip.end { empty[strip.row * words_per_row + x / WORD_BITS] &= ~(1u64 << (x % WORD_BITS)) }
+    }
+}
+
+priv fn join_touching(above: [Run], runs: [Run], first_run: u64, mut parents: Vec<u64>) {
+    let a: u64 = 0
+    let b: u64 = 0
+    while a < above.len() && b < runs.len() {
+        if above[a].start < runs[b].end && runs[b].start < above[a].end {
+            let left = root_of(parents, above[a].piece)
+            let right = root_of(parents, first_run + b)
+            parents[std.num.max(left, right)] = std.num.min(left, right)
+        }
+        if above[a].end <= runs[b].end { a += 1 } else { b += 1 }
+    }
+}
+
+priv fn root_of(parents: [u64], node: u64) -> u64 {
+    let at = node
+    while parents[at] != at { at = parents[at] }
+    at
+}
+
+priv fn runs_of(words: [u64], width: u64) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    let x: u64 = 0
+    while x < width {
+        let word = words[x / WORD_BITS] >> (x % WORD_BITS)
+        if word == 0 {
+            x = (x / WORD_BITS + 1) * WORD_BITS
+            continue
+        }
+        x += word.trailing_zeros()
+        let start = x
+        while x < width {
+            let left_in_word = WORD_BITS - x % WORD_BITS
+            let ones = (~(words[x / WORD_BITS] >> (x % WORD_BITS))).trailing_zeros()
+            x += std.num.min(ones, left_in_word)
+            if ones < left_in_word { break }
+        }
+        runs.push(Run { start, end: std.num.min(x, width), piece: 0 })
+    }
+    runs
+}

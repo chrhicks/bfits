@@ -1,0 +1,307 @@
+namespace bfits
+
+/// Measures raw FITS camera frames and draws previews of them.
+@derive(cli.Command)
+@cli.Command(name: "bfits", version: "0.4.0")
+pub enum App {
+    /// Measure one frame, and draw its preview in the same pass if asked.
+    Analyze { args: Analyze },
+    /// Draw the preview of one frame.
+    Preview { args: Preview },
+    /// Measure and draw many frames.
+    Batch { args: Batch },
+    /// Calibrate, align and average a night of frames into one colour FITS picture.
+    Stack { args: Stack },
+    /// Keep a colour stack up to date while frames arrive.
+    Livestack { args: Livestack },
+    /// Flatten the sky background of a finished stack.
+    Background { args: bfits_bg.Background },
+}
+
+@derive(cli.Command)
+pub struct Analyze {
+    @cli.Command(positional: true, help: "FITS file")
+    file: str,
+    @cli.Command(help: "Write the JSON here instead of to standard output", value_name: "PATH")
+    json: Option<str>,
+    @cli.Command(help: "Also write the preview PNG here", value_name: "PATH")
+    preview: Option<str>,
+    @cli.Command(help: "Add every star to the JSON", conflicts: "no_stars")
+    list_stars: bool,
+    @cli.Command(help: "Skip star detection")
+    no_stars: bool,
+    @cli.Command(help: "Star detection threshold in sigma", default: "20", section: "Star options")
+    snr: f64,
+    @cli.Command(help: "Least star SNR for the elongation measurement", default: "25", section: "Star options")
+    shape_snr: f64,
+    @cli.Command(help: "Most stars used for elongation", default: "300", section: "Star options")
+    max_shaped: u64,
+    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated", default: "60000", section: "Star options")
+    saturation: u64,
+    @cli.Command(help: "Share of a star's light in one pixel, 0 to 1, above which it is a hot pixel", default: "0.4", section: "Star options")
+    hot_fraction: f64,
+    @cli.Command(help: "Preview binning after the 2x2 colour step, 1 to 8", default: "2", section: "Preview options")
+    bin: u64,
+    @cli.Command(help: "Sigmas below the median that become black", default: "2.8", section: "Preview options")
+    black_sigmas: f64,
+    @cli.Command(help: "Brightness of the stretched median, between 0 and 1", default: "0.25", section: "Preview options")
+    target: f64,
+    @cli.Command(help: "Most parallel pieces one frame is split into", default: "8")
+    threads: u64,
+    @cli.Command(help: "Print the time of each stage to standard error as JSON")
+    benchmark: bool,
+}
+
+@derive(cli.Command)
+pub struct Preview {
+    @cli.Command(positional: true, help: "FITS file")
+    file: str,
+    @cli.Command(help: "Write the PNG here", value_name: "PATH")
+    out: str,
+    @cli.Command(help: "Preview binning after the 2x2 colour step, 1 to 8", default: "2", section: "Preview options")
+    bin: u64,
+    @cli.Command(help: "Sigmas below the median that become black", default: "2.8", section: "Preview options")
+    black_sigmas: f64,
+    @cli.Command(help: "Brightness of the stretched median, between 0 and 1", default: "0.25", section: "Preview options")
+    target: f64,
+    @cli.Command(help: "Most parallel pieces one frame is split into", default: "8")
+    threads: u64,
+    @cli.Command(help: "Print the time of each stage to standard error as JSON")
+    benchmark: bool,
+}
+
+@derive(cli.Command)
+pub struct Batch {
+    @cli.Command(positional: true, help: "FITS files, or directories to search for .fits files")
+    paths: Vec<str>,
+    @cli.Command(help: "Write results under this directory", value_name: "DIR")
+    out: str,
+    @cli.Command(help: "Write no preview PNGs", conflicts: "no_stats")
+    no_preview: bool,
+    @cli.Command(help: "Write no stats JSON")
+    no_stats: bool,
+    @cli.Command(help: "Add every star to the JSON", conflicts: "no_stars no_stats")
+    list_stars: bool,
+    @cli.Command(help: "Skip star detection")
+    no_stars: bool,
+    @cli.Command(help: "Star detection threshold in sigma", default: "20", section: "Star options")
+    snr: f64,
+    @cli.Command(help: "Least star SNR for the elongation measurement", default: "25", section: "Star options")
+    shape_snr: f64,
+    @cli.Command(help: "Most stars used for elongation", default: "300", section: "Star options")
+    max_shaped: u64,
+    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated", default: "60000", section: "Star options")
+    saturation: u64,
+    @cli.Command(help: "Share of a star's light in one pixel, 0 to 1, above which it is a hot pixel", default: "0.4", section: "Star options")
+    hot_fraction: f64,
+    @cli.Command(help: "Preview binning after the 2x2 colour step, 1 to 8", default: "2", section: "Preview options")
+    bin: u64,
+    @cli.Command(help: "Sigmas below the median that become black", default: "2.8", section: "Preview options")
+    black_sigmas: f64,
+    @cli.Command(help: "Brightness of the stretched median, between 0 and 1", default: "0.25", section: "Preview options")
+    target: f64,
+    @cli.Command(help: "Frames processed at once", default: "4")
+    files: u64,
+    @cli.Command(help: "Most parallel pieces one frame is split into", default: "8")
+    threads: u64,
+    @cli.Command(help: "Print the time of each stage to standard error as JSON")
+    benchmark: bool,
+}
+
+@derive(cli.Command)
+pub struct Stack {
+    @cli.Command(positional: true, help: "Light frames, or directories to search for .fits and .fit files")
+    lights: Vec<str>,
+    @cli.Command(help: "Also stack the lights named in this text file, one per line", value_name: "FILE")
+    list: Option<str>,
+    @cli.Command(help: "Write the stack here", value_name: "PATH")
+    out: str,
+    @cli.Command(help: "Dark frame or directory; repeat for several", value_name: "PATH", section: "Calibration")
+    darks: Vec<str>,
+    @cli.Command(help: "Flat frame or directory; repeat for several", value_name: "PATH", section: "Calibration")
+    flats: Vec<str>,
+    @cli.Command(help: "Dark frame with the flats' exposure, or directory; repeat for several", value_name: "PATH", section: "Calibration")
+    dark_flats: Vec<str>,
+    @cli.Command(help: "Bias frame or directory, instead of dark-flats; repeat for several", value_name: "PATH", section: "Calibration")
+    bias: Vec<str>,
+    @cli.Command(help: "Match lights and flats without comparing their FILTER cards", section: "Calibration")
+    ignore_filter: bool,
+    @cli.Command(help: "Most degrees C between a frame and its darks", default: "2", section: "Calibration")
+    dark_temp_tolerance: f64,
+    @cli.Command(help: "Repair pixels this many sigmas from the master dark's median", default: "10", section: "Calibration")
+    hot_sigma: f64,
+    @cli.Command(help: "Sigmas below which calibration samples are rejected", default: "3", section: "Calibration")
+    cal_sigma_low: f64,
+    @cli.Command(help: "Sigmas above which calibration samples are rejected", default: "3", section: "Calibration")
+    cal_sigma_high: f64,
+    @cli.Command(help: "Align to this light instead of the sharpest", value_name: "FILE", section: "Alignment")
+    ref: Option<str>,
+    @cli.Command(help: "Worst alignment error accepted, in pixels", default: "0.5", section: "Alignment")
+    max_rms: f64,
+    @cli.Command(help: "Write star measurements and alignments here", value_name: "PATH", section: "Alignment")
+    save_transforms: Option<str>,
+    @cli.Command(help: "Reuse measurements written by --save-transforms", value_name: "PATH", section: "Alignment")
+    load_transforms: Option<str>,
+    @cli.Command(help: "Star detection threshold in sigma", default: "20", section: "Alignment")
+    snr: f64,
+    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated", default: "60000", section: "Alignment")
+    saturation: u64,
+    @cli.Command(help: "Share of a star's light in one pixel, 0 to 1, above which it is a hot pixel", default: "0.4", section: "Alignment")
+    hot_fraction: f64,
+    @cli.Command(help: "Match frame brightness by stars, by background spread (mad), or none", default: "stars", section: "Stacking")
+    scale: str,
+    @cli.Command(help: "Sigmas below which samples are rejected", default: "3", section: "Stacking")
+    sigma_low: f64,
+    @cli.Command(help: "Sigmas above which samples are rejected", default: "3", section: "Stacking")
+    sigma_high: f64,
+    @cli.Command(help: "Give the three colours the same sky level", section: "Output")
+    rgb_equal: bool,
+    @cli.Command(help: "Divide by 65535 (fixed), or stretch from least to most (minmax)", default: "fixed", section: "Output")
+    output_norm: str,
+    @cli.Command(help: "Write a report here", value_name: "PATH", section: "Output")
+    json: Option<str>,
+    @cli.Command(help: "Write a stretched preview PNG here", value_name: "PATH", section: "Output")
+    preview: Option<str>,
+    @cli.Command(help: "Memory the stack may allocate, in MiB", default: "2048")
+    max_mem: u64,
+    @cli.Command(help: "Frames searched for stars at once", default: "4")
+    files: u64,
+    @cli.Command(help: "Most parallel workers", default: "8")
+    threads: u64,
+    @cli.Command(help: "Print the time of each stage to standard error as JSON")
+    benchmark: bool,
+}
+
+@derive(cli.Command)
+pub enum Livestack {
+    /// Read JSON commands, one per line, from standard input and answer each on standard output.
+    Serve { args: LiveServe },
+    /// Add the given lights in order, then write the pictures.
+    Run { args: LiveRun },
+}
+
+@derive(cli.Command)
+pub struct LiveServe {
+    @cli.Command(help: "Side in pixels, 1, 2 or 4, of the raw squares averaged into one stack pixel", default: "1", section: "Stacking")
+    accumulate_bin: u64,
+    @cli.Command(help: "Move frames by cubic or bilinear interpolation; auto is bilinear at --accumulate-bin 4, else cubic", default: "auto", section: "Stacking")
+    warp: str,
+    @cli.Command(help: "Dark frame or directory; repeat for several", value_name: "PATH", section: "Calibration")
+    darks: Vec<str>,
+    @cli.Command(help: "Flat frame or directory; repeat for several", value_name: "PATH", section: "Calibration")
+    flats: Vec<str>,
+    @cli.Command(help: "Dark frame with the flats' exposure, or directory; repeat for several", value_name: "PATH", section: "Calibration")
+    dark_flats: Vec<str>,
+    @cli.Command(help: "Bias frame or directory, instead of dark-flats; repeat for several", value_name: "PATH", section: "Calibration")
+    bias: Vec<str>,
+    @cli.Command(help: "Match lights and flats without comparing their FILTER cards", section: "Calibration")
+    ignore_filter: bool,
+    @cli.Command(help: "Most degrees C between a frame and its darks", default: "2", section: "Calibration")
+    dark_temp_tolerance: f64,
+    @cli.Command(help: "Repair pixels this many sigmas from the master dark's median", default: "10", section: "Calibration")
+    hot_sigma: f64,
+    @cli.Command(help: "Sigmas below which calibration samples are rejected", default: "3", section: "Calibration")
+    cal_sigma_low: f64,
+    @cli.Command(help: "Sigmas above which calibration samples are rejected", default: "3", section: "Calibration")
+    cal_sigma_high: f64,
+    @cli.Command(help: "Without darks, repair pixels this many sigmas above their neighbours", default: "5", section: "Calibration")
+    lone_sigma: f64,
+    @cli.Command(help: "Without darks, light allowed around a repaired pixel, as a share of its own", default: "0.05", section: "Calibration")
+    lone_beside: f64,
+    @cli.Command(help: "Without darks, sigmas of noise allowed on top of --lone-beside", default: "3", section: "Calibration")
+    lone_beside_sigma: f64,
+    @cli.Command(help: "Worst alignment error accepted, in pixels", default: "0.5", section: "Alignment")
+    max_rms: f64,
+    @cli.Command(help: "Star detection threshold in sigma", default: "20", section: "Alignment")
+    snr: f64,
+    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated", default: "60000", section: "Alignment")
+    saturation: u64,
+    @cli.Command(help: "Share of a star's light in one pixel, 0 to 1, above which it is a hot pixel", default: "0.4", section: "Alignment")
+    hot_fraction: f64,
+    @cli.Command(help: "Sigmas below the median that become black", default: "2.8", section: "Picture options")
+    black_sigmas: f64,
+    @cli.Command(help: "Brightness of the stretched median, between 0 and 1", default: "0.25", section: "Picture options")
+    target: f64,
+    @cli.Command(help: "Most parallel workers", default: "8")
+    threads: u64,
+}
+
+@derive(cli.Command)
+pub struct LiveRun {
+    @cli.Command(positional: true, help: "Light frames, or directories to search for .fits and .fit files")
+    lights: Vec<str>,
+    @cli.Command(help: "Write the stretched picture here", value_name: "PATH", section: "Output")
+    out_png: Option<str>,
+    @cli.Command(help: "Picture binning after the 2x2 colour step, 1 to 8; twice this must be a multiple of --accumulate-bin, or less than it", default: "2", section: "Output")
+    bin: u64,
+    @cli.Command(help: "Write this part of the stack at full size; repeat for several", value_name: "X,Y,W,H:PATH", section: "Output")
+    crop: Vec<str>,
+    @cli.Command(help: "Write the stack here as 32-bit float colour FITS", value_name: "PATH", section: "Output")
+    out_fits: Option<str>,
+    @cli.Command(help: "Write a report here", value_name: "PATH", section: "Output")
+    json: Option<str>,
+    @cli.Command(help: "Print the time of each stage to standard error as JSON")
+    benchmark: bool,
+    @cli.Command(help: "Side in pixels, 1, 2 or 4, of the raw squares averaged into one stack pixel", default: "1", section: "Stacking")
+    accumulate_bin: u64,
+    @cli.Command(help: "Move frames by cubic or bilinear interpolation; auto is bilinear at --accumulate-bin 4, else cubic", default: "auto", section: "Stacking")
+    warp: str,
+    @cli.Command(help: "Dark frame or directory; repeat for several", value_name: "PATH", section: "Calibration")
+    darks: Vec<str>,
+    @cli.Command(help: "Flat frame or directory; repeat for several", value_name: "PATH", section: "Calibration")
+    flats: Vec<str>,
+    @cli.Command(help: "Dark frame with the flats' exposure, or directory; repeat for several", value_name: "PATH", section: "Calibration")
+    dark_flats: Vec<str>,
+    @cli.Command(help: "Bias frame or directory, instead of dark-flats; repeat for several", value_name: "PATH", section: "Calibration")
+    bias: Vec<str>,
+    @cli.Command(help: "Match lights and flats without comparing their FILTER cards", section: "Calibration")
+    ignore_filter: bool,
+    @cli.Command(help: "Most degrees C between a frame and its darks", default: "2", section: "Calibration")
+    dark_temp_tolerance: f64,
+    @cli.Command(help: "Repair pixels this many sigmas from the master dark's median", default: "10", section: "Calibration")
+    hot_sigma: f64,
+    @cli.Command(help: "Sigmas below which calibration samples are rejected", default: "3", section: "Calibration")
+    cal_sigma_low: f64,
+    @cli.Command(help: "Sigmas above which calibration samples are rejected", default: "3", section: "Calibration")
+    cal_sigma_high: f64,
+    @cli.Command(help: "Without darks, repair pixels this many sigmas above their neighbours", default: "5", section: "Calibration")
+    lone_sigma: f64,
+    @cli.Command(help: "Without darks, light allowed around a repaired pixel, as a share of its own", default: "0.05", section: "Calibration")
+    lone_beside: f64,
+    @cli.Command(help: "Without darks, sigmas of noise allowed on top of --lone-beside", default: "3", section: "Calibration")
+    lone_beside_sigma: f64,
+    @cli.Command(help: "Worst alignment error accepted, in pixels", default: "0.5", section: "Alignment")
+    max_rms: f64,
+    @cli.Command(help: "Star detection threshold in sigma", default: "20", section: "Alignment")
+    snr: f64,
+    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated", default: "60000", section: "Alignment")
+    saturation: u64,
+    @cli.Command(help: "Share of a star's light in one pixel, 0 to 1, above which it is a hot pixel", default: "0.4", section: "Alignment")
+    hot_fraction: f64,
+    @cli.Command(help: "Sigmas below the median that become black", default: "2.8", section: "Picture options")
+    black_sigmas: f64,
+    @cli.Command(help: "Brightness of the stretched median, between 0 and 1", default: "0.25", section: "Picture options")
+    target: f64,
+    @cli.Command(help: "Most parallel workers", default: "8")
+    threads: u64,
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    provide { std.tasks.PoolTasks } { run(std.os.args()) }
+}
+
+pub fn run(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        match cli.parse<App>(words)? {
+            .Analyze(args) => bfits.commands.analyze(args)?,
+            .Preview(args) => bfits.commands.preview(args)?,
+            .Batch(args) => bfits.commands.batch(args)?,
+            .Stack(args) => bfits.stack.run(args)?,
+            .Livestack(args) => match args {
+                .Serve(args) => bfits.livestack.serve(args)?,
+                .Run(args) => bfits.livestack.run(args)?,
+            },
+            .Background(args) => bfits_bg.run_background(args),
+        }
+    } catch { usage => cli.report(usage) }
+}

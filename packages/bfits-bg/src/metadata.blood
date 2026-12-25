@@ -1,0 +1,233 @@
+namespace bfits_bg
+
+pub struct Metadata {
+    cards: Vec<Card>
+    notes: Vec<str>
+}
+
+const TEXT_CARDS: [str; 4] = ["INSTRUME", "OBJECT", "FILTER", "BUNIT"]
+
+const NUMBER_CARDS: [str; 15] = [
+    "EXPTIME", "EXPOSURE", "LIVETIME", "STACKCNT", "XBINNING", "YBINNING", "GAIN", "EGAIN",
+    "OFFSET", "CCD-TEMP", "XPIXSZ", "YPIXSZ", "FOCALLEN", "ADUSCALE", "PEDESTAL",
+]
+
+const ANGLE_UNITS: [str; 5] = ["", "deg", "arcmin", "arcsec", "rad"]
+const SKY_FRAMES: [str; 5] = ["ICRS", "FK5", "FK4", "FK4-NO-E", "GAPPT"]
+const PROJECTIONS: [str; 28] = [
+    "TAN", "SIN", "ARC", "ZEA", "STG", "CEA", "CAR", "MER", "AIT", "MOL", "SFL", "PAR", "CYP", "COO",
+    "COE", "COD", "COP", "BON", "PCO", "TSC", "CSC", "QSC", "HPX", "XPH", "ZPN", "AZP", "SZP", "NCP",
+]
+const DISTORTED_PROJECTION: str = "TAN-SIP"
+const PIXEL_AXES: u64 = 2
+const DESCRIBED_AXES: u64 = 3
+const DISTORTION_ORDER_MAX: u64 = 9
+const PROJECTION_TERM_MAX: u64 = 99
+
+@derive(Copy, Eq)
+enum SkyCard {
+    Axes
+    AxisText
+    AxisNumber
+    Matrix
+    Steps
+    Projection
+    Pole
+    SkyFrame
+    Forward { power: u64 }
+    ForwardOrder
+    Inverse { power: u64 }
+    InverseOrder
+}
+
+priv fn index_after(name: str, prefix: str, most: u64) -> Option<u64> {
+    if !name.starts_with(prefix) || name.len() == prefix.len() { return .None }
+    let digits = std.bytes.of_str(name)
+    let value: u64 = 0
+    for i in prefix.len()..digits.len() {
+        if !is_digit(digits[i]) { return .None }
+        value = value * 10 + (digits[i] - '0').to_u64()
+    }
+    if value <= most { .Some(value) } else { .None }
+}
+
+priv fn index_pair_after(name: str, prefix: str, most_first: u64, most_second: u64) -> Option<(u64, u64)> {
+    if !name.starts_with(prefix) { return .None }
+    let parts = name.split("_")
+    let lead = prefix.split("_").len() - 1
+    if parts.len() != lead + 2 { return .None }
+    let first_head = if lead == 0 { prefix } else { "" }
+    let .Some(first) = index_after(parts[lead], first_head, most_first) else { return .None }
+    let .Some(second) = index_after(parts[lead + 1], "", most_second) else { return .None }
+    .Some((first, second))
+}
+
+priv fn axis_after(name: str, prefix: str) -> bool {
+    index_after(name, prefix, DESCRIBED_AXES) is .Some(axis) && axis > 0
+}
+
+priv fn sky_card(name: str) -> Option<SkyCard> {
+    if name == "WCSAXES" { return .Some(.Axes) }
+    if name == "RADESYS" { return .Some(.SkyFrame) }
+    if name == "EQUINOX" || name == "LONPOLE" || name == "LATPOLE" { return .Some(.Pole) }
+    if name == "A_ORDER" || name == "B_ORDER" { return .Some(.ForwardOrder) }
+    if name == "AP_ORDER" || name == "BP_ORDER" { return .Some(.InverseOrder) }
+    if name == "A_DMAX" || name == "B_DMAX" { return .Some(.Forward { power: 0 }) }
+    if axis_after(name, "CTYPE") || axis_after(name, "CUNIT") { return .Some(.AxisText) }
+    if axis_after(name, "CRVAL") || axis_after(name, "CRPIX") { return .Some(.AxisNumber) }
+    if axis_after(name, "CDELT") || axis_after(name, "CROTA") { return .Some(.Steps) }
+    for prefix in ["CD", "PC"] {
+        if index_pair_after(name, prefix, DESCRIBED_AXES, DESCRIBED_AXES) is .Some(pair) && pair.0 > 0 && pair.1 > 0 { return .Some(.Matrix) }
+    }
+    if index_pair_after(name, "PV", DESCRIBED_AXES, PROJECTION_TERM_MAX) is .Some(pair) && pair.0 > 0 { return .Some(.Projection) }
+    for prefix in ["A_", "B_"] {
+        if index_pair_after(name, prefix, DISTORTION_ORDER_MAX, DISTORTION_ORDER_MAX) is .Some(pair) { return .Some(.Forward { power: pair.0 + pair.1 }) }
+    }
+    for prefix in ["AP_", "BP_"] {
+        if index_pair_after(name, prefix, DISTORTION_ORDER_MAX, DISTORTION_ORDER_MAX) is .Some(pair) { return .Some(.Inverse { power: pair.0 + pair.1 }) }
+    }
+    .None
+}
+
+priv fn is_listed(names: [str], name: str) -> bool {
+    for listed in names {
+        if listed == name { return true }
+    }
+    false
+}
+
+priv fn is_first(cards: [Card], at: u64) -> bool { find_card(cards, cards[at].name) == Option.Some(at) }
+
+pub fn kept_metadata(cards: [Card]) -> Metadata {
+    let kept: Vec<Card> = []
+    let notes: Vec<str> = []
+    for i in 0..cards.len() {
+        if !is_first(cards, i) { continue }
+        let name = cards[i].name.clone()
+        match cards[i].value {
+            .Number(_) => {
+                if is_listed(NUMBER_CARDS, name) { kept.push(cards[i].clone()) }
+            },
+            .Text(text) => {
+                if !is_listed(TEXT_CARDS, name) { continue }
+                if text_is_private(text) { notes.push("$name was left out: its text may name a place, a time or a file") } else { kept.push(cards[i].clone()) }
+            },
+            _ => {},
+        }
+    }
+    keep_sky_position(cards, mut kept, mut notes)
+    Metadata { cards: kept, notes }
+}
+
+priv fn keep_sky_position(cards: [Card], mut kept: Vec<Card>, mut notes: Vec<str>) {
+    let present = false
+    for card in cards {
+        if sky_card(card.name).is_some() { present = true }
+    }
+    if !present { return }
+    if !position_is_complete(cards) {
+        notes.push("the sky position cards were left out: they are not one complete, valid solution")
+        return
+    }
+    let forward = declares_distortion(cards)
+    let inverse = forward && distortion_is_complete(cards, "AP", "BP")
+    let axes_first: Vec<u64> = []
+    if find_card(cards, "WCSAXES") is .Some(at) { axes_first.push(at) }
+    for i in 0..cards.len() {
+        if cards[i].name != "WCSAXES" && is_first(cards, i) { axes_first.push(i) }
+    }
+    for i in axes_first {
+        let .Some(kind) = sky_card(cards[i].name) else { continue }
+        let wanted = match kind {
+            .Forward { .. } | .ForwardOrder => forward,
+            .Inverse { .. } | .InverseOrder => inverse,
+            _ => true,
+        }
+        if wanted { kept.push(cards[i].clone()) }
+    }
+}
+
+priv fn declares_distortion(cards: [Card]) -> bool { (card_text(cards, "CTYPE1") ?? "").ends_with("-SIP") }
+
+priv fn position_is_complete(cards: [Card]) -> bool {
+    for i in 0..cards.len() {
+        if !is_first(cards, i) { continue }
+        let .Some(kind) = sky_card(cards[i].name) else { continue }
+        if !sky_card_is_valid(cards[i], kind) { return false }
+    }
+    if !axes_are_paired(card_text(cards, "CTYPE1") ?? "", card_text(cards, "CTYPE2") ?? "") { return false }
+    for name in ["CRVAL1", "CRVAL2", "CRPIX1", "CRPIX2"] {
+        if card_number(cards, name).is_none() { return false }
+    }
+    if !matrix_is_complete(cards) { return false }
+    !declares_distortion(cards) || distortion_is_complete(cards, "A", "B")
+}
+
+priv fn sky_card_is_valid(card: Card, kind: SkyCard) -> bool {
+    match card.value {
+        .Number(_) => {
+            if kind is .Axes { return card_whole([card.clone()], card.name) is .Some(axes) && axes >= PIXEL_AXES && axes <= DESCRIBED_AXES }
+            !(kind is .AxisText | .SkyFrame)
+        },
+        .Text(text) => {
+            if kind is .SkyFrame { return is_listed(SKY_FRAMES, text) }
+            if !(kind is .AxisText) || text_is_private(text) { return false }
+            index_after(card.name, "CUNIT", PIXEL_AXES).is_none() || is_listed(ANGLE_UNITS, text)
+        },
+        _ => false,
+    }
+}
+
+priv fn axes_are_paired(first: str, second: str) -> bool {
+    if first.len() < 8 || first.len() != second.len() { return false }
+    if first[4..] != second[4..] || !first[4..].starts_with("-") { return false }
+    let projection: str = first[5..]
+    if !is_listed(PROJECTIONS, projection) && projection != DISTORTED_PROJECTION { return false }
+    let a: str = first[0..4]
+    let b: str = second[0..4]
+    for pair in [("RA--", "DEC-"), ("GLON", "GLAT"), ("ELON", "ELAT")] {
+        if (a == pair.0 && b == pair.1) || (a == pair.1 && b == pair.0) { return true }
+    }
+    false
+}
+
+priv fn matrix_of(cards: [Card], prefix: str, diagonal: f64) -> Option<f64> {
+    let any = false
+    for i in 1..=PIXEL_AXES {
+        for j in 1..=PIXEL_AXES {
+            if find_card(cards, "$prefix${i}_${j}").is_some() { any = true }
+        }
+    }
+    if !any { return .None }
+    let xx = card_number(cards, "${prefix}1_1") ?? diagonal
+    let xy = card_number(cards, "${prefix}1_2") ?? 0.0
+    let yx = card_number(cards, "${prefix}2_1") ?? 0.0
+    let yy = card_number(cards, "${prefix}2_2") ?? diagonal
+    .Some(xx * yy - xy * yx)
+}
+
+priv fn matrix_is_complete(cards: [Card]) -> bool {
+    let combined = matrix_of(cards, "CD", 0.0)
+    let rotation = matrix_of(cards, "PC", 1.0)
+    if combined is .Some(determinant) { return rotation.is_none() && determinant != 0.0 }
+    let steps = (card_number(cards, "CDELT1") ?? 0.0) * (card_number(cards, "CDELT2") ?? 0.0)
+    steps != 0.0 && (rotation ?? 1.0) != 0.0
+}
+
+priv fn distortion_is_complete(cards: [Card], first: str, second: str) -> bool {
+    for prefix in [first.clone(), second.clone()] {
+        let .Some(order) = card_whole(cards, "${prefix}_ORDER") else { return false }
+        if order > DISTORTION_ORDER_MAX { return false }
+        for card in cards {
+            if !card.name.starts_with("${prefix}_") { continue }
+            let .Some(kind) = sky_card(card.name) else { continue }
+            let power = match kind {
+                .Forward { power } => power,
+                .Inverse { power } => power,
+                _ => 0,
+            }
+            if power > order || !(card.value is .Number(_)) { return false }
+        }
+    }
+    true
+}
