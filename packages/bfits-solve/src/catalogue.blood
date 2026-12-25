@@ -1,0 +1,244 @@
+namespace bfits_solve
+
+pub const CATALOGUE_TILES: u64 = 1476
+pub const CATALOGUE_BANDS: u64 = 36
+pub const CATALOGUE_HEAD_BYTES: u64 = 110
+pub const CATALOGUE_RECORD_BYTES: u64 = 5
+pub const SECTION_MARK: u32 = 0xffffff
+pub const RA_STEP: f64 = 6.283185307179586 / 16777215.0
+pub const DEC_STEP: f64 = 1.5707963267948966 / 8388607.0
+pub const BAND_HEIGHT: f64 = 3.141592653589793 / 35.0
+const CATALOGUE_FILE_BYTES: u64 = 150000
+const BAND_CELLS: [u64; 36] = [1, 3, 9, 15, 21, 27, 33, 38, 43, 48, 52, 56, 60, 63, 65, 67, 68, 69, 69, 68, 67, 65, 63, 60, 56, 52, 48, 43, 38, 33, 27, 21, 15, 9, 3, 1]
+
+pub enum CatalogueError {
+    Broken { name: str, reason: str }
+    Unreadable { name: str, kind: std.sys.IoKind }
+}
+
+@derive(Copy)
+pub struct SkyCell {
+    band: u64
+    column: u64
+    low: f64
+    high: f64
+    left: f64
+    width: f64
+}
+
+priv fn cell_at(band: u64, column: u64) -> SkyCell {
+    let width = TURN / BAND_CELLS[band].to_f64()
+    let low = (band.to_f64() - 0.5) * BAND_HEIGHT - QUARTER_TURN
+    SkyCell { band, column, low: std.f64.max(low, -QUARTER_TURN), high: std.f64.min(low + BAND_HEIGHT, QUARTER_TURN), left: column.to_f64() * width, width }
+}
+
+pub fn catalogue_cell(index: u64) -> SkyCell {
+    let column = index
+    let band: u64 = 0
+    while column >= BAND_CELLS[band] {
+        column -= BAND_CELLS[band]
+        band += 1
+    }
+    cell_at(band, column)
+}
+
+pub fn SkyCell.is_polar(cell: SkyCell) -> bool { cell.band == 0 || cell.band == CATALOGUE_BANDS - 1 }
+
+priv fn two_digit(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn SkyCell.file_name(cell: SkyCell) -> str { "d05_${two_digit(cell.band + 1)}${two_digit(cell.column + 1)}.1476" }
+
+priv fn ra_reach(dec: f64, reach: f64) -> f64 {
+    if dec.abs() + reach >= QUARTER_TURN { return HALF_TURN }
+    std.f64.asin(std.f64.min(reach.sin() / dec.cos(), 1.0))
+}
+
+pub fn tiles_near(middle: SkyPoint, reach: f64) -> Vec<u64> {
+    let tiles: Vec<u64> = []
+    let side = ra_reach(middle.dec, reach)
+    let first: u64 = 0
+    for band in 0..CATALOGUE_BANDS {
+        let count = BAND_CELLS[band]
+        let row = cell_at(band, 0)
+        if middle.dec + reach >= row.low && middle.dec - reach <= row.high {
+            for column in 0..count {
+                if ra_distance((column.to_f64() + 0.5) * row.width, middle.ra) <= side + row.width / 2.0 { tiles.push(first + column) }
+            }
+        }
+        first += count
+    }
+    tiles
+}
+
+pub fn SkyCell.holds(cell: SkyCell, middle: SkyPoint, reach: f64) -> bool {
+    if (middle.dec - reach < cell.low && cell.low > -QUARTER_TURN) || (middle.dec + reach > cell.high && cell.high < QUARTER_TURN) { return false }
+    if cell.width >= TURN { return true }
+    ra_distance(cell.left + cell.width / 2.0, middle.ra) + ra_reach(middle.dec, reach) <= cell.width / 2.0
+}
+
+pub struct CellGrid {
+    cell: SkyCell
+    rows: u64
+    row_height: f64
+    across: Vec<u64>
+    first: Vec<u64>
+    count: u64
+}
+
+pub fn cell_grid(cell: SkyCell, split: u64) -> CellGrid {
+    let rows = if cell.is_polar() { (split + 1) / 2 } else { split }
+    let row_height = (cell.high - cell.low) / rows.to_f64()
+    let across: Vec<u64> = []
+    let first: Vec<u64> = []
+    let count: u64 = 0
+    for row in 0..rows {
+        let middle = cell.low + (row.to_f64() + 0.5) * row_height
+        let columns = if cell.is_polar() && split == 1 { 1 } else { std.num.max((cell.width * middle.cos() * split.to_f64() / BAND_HEIGHT + 0.5).to_u64(), 1) }
+        across.push(columns)
+        first.push(count)
+        count += columns
+    }
+    CellGrid { cell, rows, row_height, across, first, count }
+}
+
+pub fn CellGrid.middle(grid: CellGrid, row: u64, column: u64) -> SkyPoint {
+    if grid.cell.is_polar() && grid.count == 1 { return SkyPoint { ra: 0.0, dec: if grid.cell.band == 0 { -QUARTER_TURN } else { QUARTER_TURN } } }
+    SkyPoint {
+        ra: grid.cell.left + (column.to_f64() + 0.5) * grid.cell.width / grid.across[row].to_f64(),
+        dec: grid.cell.low + (row.to_f64() + 0.5) * grid.row_height,
+    }
+}
+
+pub fn CellGrid.index_of(grid: CellGrid, p: SkyPoint) -> u64 {
+    let row = std.num.min(((p.dec - grid.cell.low) / grid.row_height).to_u64(), grid.rows - 1)
+    let columns = grid.across[row]
+    grid.first[row] + std.num.min(((p.ra - grid.cell.left) / grid.cell.width * columns.to_f64()).to_u64(), columns - 1)
+}
+
+@derive(Copy)
+pub struct CatalogueStar {
+    direction: Vector
+    rank: u64
+}
+
+@derive(Copy)
+struct Record {
+    ra: u32
+    dec: i32
+    magnitude: u32
+}
+
+@derive(Copy)
+struct Records {
+    at: u64
+    section: i32
+    magnitude: u32
+}
+
+priv fn begin_records(name: str, file: [u8]) -> Records fails { CatalogueError } {
+    if file.len() < CATALOGUE_HEAD_BYTES + CATALOGUE_RECORD_BYTES || (file.len() - CATALOGUE_HEAD_BYTES) % CATALOGUE_RECORD_BYTES != 0 { fail .Broken { name: name.clone(), reason: "it is cut off" } }
+    if file[CATALOGUE_HEAD_BYTES - 1].to_u64() != CATALOGUE_RECORD_BYTES { fail .Broken { name: name.clone(), reason: "its records are not 5 bytes long" } }
+    let first = file[CATALOGUE_HEAD_BYTES..CATALOGUE_HEAD_BYTES + 3]
+    if first[0] != 0xff || first[1] != 0xff || first[2] != 0xff { fail .Broken { name: name.clone(), reason: "a star stands before the first section" } }
+    Records { at: CATALOGUE_HEAD_BYTES, section: 0, magnitude: 0 }
+}
+
+@inline
+@overflow(wrap)
+priv fn next_record(name: str, file: [u8], mut records: Records) -> Option<Record> fails { CatalogueError } {
+    while records.at + CATALOGUE_RECORD_BYTES <= file.len() {
+        let raw = file[records.at..records.at + CATALOGUE_RECORD_BYTES]
+        records.at += CATALOGUE_RECORD_BYTES
+        let ra = raw[0].to_u32() | raw[1].to_u32() << 8 | raw[2].to_u32() << 16
+        if ra != SECTION_MARK { return .Some(Record { ra, dec: records.section + (raw[3].to_u32() | raw[4].to_u32() << 8).to_i32(), magnitude: records.magnitude }) }
+        if raw[4].to_u32() < records.magnitude { fail .Broken { name: name.clone(), reason: "its stars are not sorted by brightness" } }
+        records.section = (raw[3].to_i32() - 128) << 16
+        records.magnitude = raw[4].to_u32()
+    }
+    .None
+}
+
+priv fn Record.position(record: Record) -> SkyPoint { SkyPoint { ra: record.ra.to_f64() * RA_STEP, dec: record.dec.to_f64() * DEC_STEP } }
+
+pub struct Brightest {
+    grid: CellGrid
+    stars: Vec<Vector>
+    count: Vec<u64>
+    per_cell: u64
+}
+
+pub fn Brightest.in_cell(brightest: Brightest, cell: u64) -> [Vector] { brightest.stars[cell * brightest.per_cell..cell * brightest.per_cell + brightest.count[cell]] }
+
+pub fn brightest_per_cell(name: str, file: [u8], grid: CellGrid, per_cell: u64) -> Brightest fails { CatalogueError } {
+    let points = Vec.filled<SkyPoint>(grid.count * per_cell, SkyPoint { ra: 0.0, dec: 0.0 })
+    let count = Vec.filled<u64>(grid.count, 0)
+    let full: u64 = 0
+    let records = begin_records(name, file)?
+    while full < grid.count {
+        let .Some(record) = next_record(name, file, mut records)? else { break }
+        let p = record.position()
+        let cell = grid.index_of(p)
+        let held = count[cell]
+        if held == per_cell { continue }
+        points[cell * per_cell + held] = p
+        count[cell] = held + 1
+        if held + 1 == per_cell { full += 1 }
+    }
+    let stars = Vec.filled<Vector>(points.len(), Vector { x: 0.0, y: 0.0, z: 0.0 })
+    for cell in 0..grid.count {
+        for i in cell * per_cell..cell * per_cell + count[cell] { stars[i] = points[i].vector() }
+    }
+    Brightest { grid: grid.clone(), stars, count, per_cell }
+}
+
+pub fn stars_around(name: str, file: [u8], tile: u64, middle: SkyPoint, reach: f64, most: u64) -> Vec<CatalogueStar> fails { CatalogueError } {
+    let found: Vec<CatalogueStar> = []
+    let out = middle.vector()
+    let nearest = reach.cos()
+    let records = begin_records(name, file)?
+    while found.len() < most {
+        let .Some(record) = next_record(name, file, mut records)? else { break }
+        let p = record.position()
+        if (p.dec - middle.dec).abs() > reach { continue }
+        let direction = p.vector()
+        if direction.x * out.x + direction.y * out.y + direction.z * out.z < nearest { continue }
+        found.push(CatalogueStar { direction, rank: record.magnitude.to_u64() << 48 | tile << 32 | records.at })
+    }
+    found
+}
+
+pub fn read_tile(folder: str, name: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { CatalogueError } {
+    let bytes = std.bytes.Bytes.with_capacity(CATALOGUE_FILE_BYTES)
+    std.sys.Fs.read_into("$folder/$name", mut bytes) catch { std.sys.IoError { kind, .. } => fail .Unreadable { name: name.clone(), kind } }
+    bytes
+}
+
+priv fn tile_around(folder: str, tile: u64, middle: SkyPoint, reach: f64, most: u64) -> Vec<CatalogueStar> needs { std.sys.Fs } fails { CatalogueError } {
+    let name = catalogue_cell(tile).file_name()
+    let bytes = read_tile(folder, name)?
+    stars_around(name, bytes.view_of(), tile, middle, reach, most)?
+}
+
+pub fn catalogue_cone(folder: str, middle: SkyPoint, reach: f64, most: u64, workers: u64) -> Vec<CatalogueStar> needs { std.sys.Fs, std.tasks.Tasks } fails { CatalogueError } {
+    let tiles = tiles_near(middle, reach)
+    let parts = std.tasks.for_n_bounded(tiles.len(), workers) { i => try tile_around(folder, tiles[i], middle, reach, most) }
+    let all: Vec<CatalogueStar> = []
+    for part in parts {
+        match part {
+            .Ok(stars) => all.append_copy(stars),
+            .Err(fault) => fail fault.clone(),
+        }
+    }
+    all.sort_by { a, b => a.rank.cmp(b.rank) }
+    all
+}
+
+pub fn check_catalogue(folder: str) needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let present = Set.new<str>()
+    for entry in std.sys.Fs.list(folder)? { present.insert(entry.name.clone()) }
+    let absent: u64 = 0
+    for tile in 0..CATALOGUE_TILES {
+        if !present.contains(catalogue_cell(tile).file_name()) { absent += 1 }
+    }
+    if absent > 0 { fail Refusal { reason: "the --catalog folder is incomplete: $absent of $CATALOGUE_TILES files named d05_*.1476 are missing" } }
+}

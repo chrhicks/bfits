@@ -1,0 +1,114 @@
+namespace bfits_solve
+
+const WIDTH: u64 = 600
+const HEIGHT: u64 = 400
+
+priv fn found_in(file: [u8]) -> Vec<Star> needs { std.tasks.Tasks } fails { Refusal } {
+    let frame = read_frame(read_header(file)?, file.len())?
+    let config = Config {}
+    let light = half_size(file, frame, config, 3)
+    if sky_mesh(light, config, 3) is .Some(mesh) { find_stars(light, mesh, config, 3) } else { [] }
+}
+
+priv fn closest(stars: [Star], x: f64, y: f64) -> f64 {
+    let least = 1.0e9
+    for star in stars { least = std.f64.min(least, ((star.x - x) * (star.x - x) + (star.y - y) * (star.y - y)).sqrt()) }
+    least
+}
+
+const PLACES: [(f64, f64); 5] = [(100.0, 100.0), (200.4, 151.7), (333.3, 60.2), (450.9, 300.5), (77.7, 333.1)]
+
+priv fn five_stars(slope: f64) -> Canvas {
+    let canvas = quiet_canvas(WIDTH, HEIGHT, 1)
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH { canvas.light[y * WIDTH + x] += slope * (x + 2 * y).to_f64() }
+    }
+    for place in PLACES { canvas.add_star(place.0, place.1, 30000.0) }
+    canvas
+}
+
+test "stars on a slope are placed to a tenth of a pixel in every storage" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for storage in [Storage.Unsigned, Storage.Signed, Storage.Scaled, Storage.Mono, Storage.Colour] {
+            let stars = found_in(stored(five_stars(0.5), storage, ExtraCards {}))?
+            assert stars.len() == PLACES.len()
+            for place in PLACES { assert closest(stars, place.0, place.1) < 0.1 }
+        }
+    }
+}
+
+test "hot pixels are dropped and saturated stars are kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let canvas = five_stars(0.0)
+        for i in 0..20u64 { canvas.light[(50 + 13 * i) * WIDTH + 40 + 23 * i] = 60000.0 }
+        canvas.add_star(520.0, 80.0, 3000000.0)
+        let stars = found_in(stored(canvas, .Unsigned, ExtraCards {}))?
+        assert stars.len() == PLACES.len() + 1
+        assert closest(stars, 520.0, 80.0) < 0.2
+    }
+}
+
+test "blank and unset pixels make holes without stars" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let canvas = five_stars(0.0)
+        let whole = stored(canvas, .Signed, ExtraCards { numbers: [("BLANK", "-32768")] })
+        let float = stored(canvas, .Mono, ExtraCards {})
+        for y in 90..110u64 {
+            for x in 90..110u64 {
+                let at = 2880 + (y * WIDTH + x) * 2
+                whole[at] = 0x80
+                whole[at + 1] = 0
+                let deep = 2880 + (y * WIDTH + x) * 4
+                float[deep] = 0x7f
+                float[deep + 1] = 0xc0
+            }
+        }
+        for file in [whole, float] {
+            let stars = found_in(file)?
+            assert stars.len() == PLACES.len() - 1
+            assert closest(stars, 100.0, 100.0) > 50.0
+        }
+    }
+}
+
+test "tiles without any noise neither crash nor invent stars" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let flat = Canvas { width: WIDTH, height: HEIGHT, light: Vec.filled(WIDTH * HEIGHT, 500.0) }
+        assert found_in(stored(flat, .Unsigned, ExtraCards {}))?.is_empty()
+        assert found_in(stored(flat, .Mono, ExtraCards {}))?.is_empty()
+        let half = five_stars(0.0)
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH / 2 { half.light[y * WIDTH + x] = 1000.0 }
+        }
+        let stars = found_in(stored(half, .Unsigned, ExtraCards {}))?
+        assert stars.len() == 2
+        for star in stars { assert star.x > 300.0 }
+    }
+}
+
+test "negative sky and highlights above 1 are read as they are" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let canvas = five_stars(0.0)
+        for value in mut canvas.light { value -= 900.0 }
+        canvas.add_star(520.0, 80.0, 4000000.0)
+        let file = stored(canvas, .Mono, ExtraCards {})
+        let stars = found_in(file)?
+        assert stars.len() == PLACES.len() + 1
+        assert closest(stars, 520.0, 80.0) < 0.1
+    }
+}
+
+test "pictures too small for one tile have no stars" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for size in [1u64, 2, 15, 40, 63, 64] { assert found_in(stored(quiet_canvas(size, size, 1), .Unsigned, ExtraCards {}))?.is_empty() }
+    }
+}
+
+test "the even choice fills every box before it takes more from one" {
+    let frame = Frame { width: 900, height: 600, planes: 1, axes: 2, data_at: 0, samples: .Whole, zero: 0.0, scale: 1.0, blank: .None, row_order: .None }
+    let stars: Vec<Star> = []
+    for i in 0..500u64 { stars.push(Star { x: 10.0 + (i % 50).to_f64(), y: 10.0 + (i / 50).to_f64(), flux: 1.0e6 - i.to_f64() }) }
+    for i in 0..54u64 { stars.push(Star { x: 50.0 + 100.0 * (i % 9).to_f64(), y: 50.0 + 100.0 * (i / 9).to_f64(), flux: 10.0 }) }
+    let few = spread_evenly(stars, frame, 54.0, 200)
+    assert few.len() == 4 + 53
+}

@@ -9,7 +9,7 @@ priv fn cards(more: Vec<str>) -> bfits.night.Taken {
     taken
 }
 
-priv fn one(dir: std.r#test.TempDir, name: str, more: Vec<str>, levels: Vec<f64>, options: Vec<str>) -> bfits.night_sky.Picture needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn one(dir: std.r#test.TempDir, name: str, more: Vec<str>, levels: Vec<f64>, options: Vec<str>) -> bfits.night_sky.Picture needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let light = bfits.night.write(dir, "in/$name.fits", cards(more), WIDTH, levels)?
     let out = "${dir.path()}/$name.fit"
     let words: Vec<str> = ["stack", light.clone(), "--ref", light.clone(), "--out", out.clone()]

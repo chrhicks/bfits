@@ -1,0 +1,78 @@
+namespace bfits_solve
+
+priv fn made_solution(shot: Shot) -> Solution {
+    let wcs = shot_wcs(shot)
+    let half_width = shot.width.to_f64() / 2.0
+    let half_height = shot.height.to_f64() / 2.0
+    let sip = if shot.distortion == 0.0 { Option<Sip>.None } else { sip_of(wcs, half_width, half_height) }
+    Solution { wcs, sip, width: shot.width, height: shot.height, matched: 321, rms_pixels: 0.25, score: 99.9 }
+}
+
+test "cards agree with values worked out by hand" {
+    let solution = made_solution(Shot { ra_degrees: 120.0, dec_degrees: 30.0, height_degrees: 2.0, width: 901, height: 600, turn_degrees: 0.0 })
+    let file = position_file(solution)
+    let header = read_header(file)?
+    let cards = header.cards.view_of()
+    let step = 2.0 * (1.0 * DEGREE).tan() / 600.0 / DEGREE
+    assert card_number(cards, "CRPIX1") == Option.Some(451.0) && card_number(cards, "CRPIX2") == Option.Some(300.5)
+    assert ((card_number(cards, "CRVAL1") ?? 0.0) - 120.0).abs() < 1.0e-12 && ((card_number(cards, "CRVAL2") ?? 0.0) - 30.0).abs() < 1.0e-12
+    assert ((card_number(cards, "CD1_1") ?? 0.0) / step - 1.0).abs() < 1.0e-12 && ((card_number(cards, "CD2_2") ?? 0.0) / step - 1.0).abs() < 1.0e-12
+    assert (card_number(cards, "CD1_2") ?? 1.0).abs() < 1.0e-18 && (card_number(cards, "CD2_1") ?? 1.0).abs() < 1.0e-18
+    assert card_text(cards, "CTYPE1") == Option.Some("RA---TAN") && card_text(cards, "CTYPE2") == Option.Some("DEC--TAN")
+    assert card_text(cards, "RADESYS") == Option.Some("ICRS") && card_number(cards, "EQUINOX") == Option.Some(2000.0)
+    assert card_whole(cards, "IMAGEW") == Option.Some(901) && card_whole(cards, "IMAGEH") == Option.Some(600) && card_whole(cards, "NAXIS") == Option.Some(0)
+    assert find_card(cards, "A_ORDER").is_none() && find_card(cards, "AP_ORDER").is_none()
+    assert file.len() % BLOCK_BYTES == 0
+}
+
+priv fn polynomial(cards: [Card], prefix: str, order: u64, u: f64, v: f64) -> f64 {
+    let sum = 0.0
+    for i in 0..order + 1 {
+        for j in 0..order + 1 - i {
+            let term = card_number(cards, "${prefix}_${i}_${j}") ?? 0.0
+            for _ in 0..i { term *= u }
+            for _ in 0..j { term *= v }
+            sum += term
+        }
+    }
+    sum
+}
+
+test "distortion cards lead from pixel to sky and back" {
+    for is_mirrored in [false, true] {
+        let shot = Shot { ra_degrees: 359.99, dec_degrees: 89.2, height_degrees: 4.0, turn_degrees: 70.0, distortion: 0.004, is_mirrored }
+        let solution = made_solution(shot)
+        let cards = read_header(position_file(solution))?.cards
+        assert card_text(cards, "CTYPE1") == Option.Some("RA---TAN-SIP") && card_text(cards, "CTYPE2") == Option.Some("DEC--TAN-SIP")
+        assert card_whole(cards, "A_ORDER") == Option.Some(3) && card_whole(cards, "B_ORDER") == Option.Some(3) && card_whole(cards, "AP_ORDER") == Option.Some(5) && card_whole(cards, "BP_ORDER") == Option.Some(5)
+        for name in ["A_0_0", "A_1_0", "A_0_1", "B_1_0"] { assert find_card(cards, name).is_none() }
+        for place in [(1.0f64, 1.0f64), (900.0, 1.0), (450.0, 300.0), (17.0, 555.0), (900.0, 600.0)] {
+            let u = place.0 - (card_number(cards, "CRPIX1") ?? 0.0)
+            let v = place.1 - (card_number(cards, "CRPIX2") ?? 0.0)
+            let bent_u = u + polynomial(cards, "A", 3, u, v)
+            let bent_v = v + polynomial(cards, "B", 3, u, v)
+            let x = ((card_number(cards, "CD1_1") ?? 0.0) * bent_u + (card_number(cards, "CD1_2") ?? 0.0) * bent_v) * DEGREE
+            let y = ((card_number(cards, "CD2_1") ?? 0.0) * bent_u + (card_number(cards, "CD2_2") ?? 0.0) * bent_v) * DEGREE
+            let truth = solution.wcs.plane(Flat { x: u, y: v })
+            assert (truth.x - x).abs() < 1.0e-13 && (truth.y - y).abs() < 1.0e-13
+            assert (bent_u + polynomial(cards, "AP", 5, bent_u, bent_v) - u).abs() < 0.001
+            assert (bent_v + polynomial(cards, "BP", 5, bent_u, bent_v) - v).abs() < 0.001
+        }
+    }
+}
+
+test "a distortion that folds the picture is noticed" {
+    let mild = shot_wcs(Shot { ra_degrees: 0.0, dec_degrees: 0.0, height_degrees: 4.0, distortion: 0.004 })
+    let folded = shot_wcs(Shot { ra_degrees: 0.0, dec_degrees: 0.0, height_degrees: 4.0, distortion: -0.5 })
+    assert keeps_orientation(mild, 450.0, 300.0)
+    assert !keeps_orientation(folded, 450.0, 300.0)
+}
+
+test "rotation and mirroring follow the row order" {
+    let stack = Matrix { xx: 1.784e-4, xy: 5.055e-4, yx: -5.055e-4, yy: 1.784e-4 }
+    assert (rotation_degrees(stack, true) - 250.56).abs() < 0.01 && !is_flipped(stack, true)
+    assert (rotation_degrees(stack, false) - 70.56).abs() < 0.01 && is_flipped(stack, false)
+    let north_up_east_left = Matrix { xx: -1.0, xy: 0.0, yx: 0.0, yy: 1.0 }
+    assert rotation_degrees(north_up_east_left, false) == 0.0 && !is_flipped(north_up_east_left, false)
+    assert rotation_degrees(north_up_east_left, true) == 180.0 && is_flipped(north_up_east_left, true)
+}

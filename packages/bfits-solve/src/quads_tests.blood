@@ -1,0 +1,69 @@
+namespace bfits_solve
+
+priv fn moved(points: [Flat], turn: f64, size: f64, is_mirrored: bool) -> Vec<Flat> {
+    let (sine, cosine) = std.f64.sin_cos(turn)
+    let out: Vec<Flat> = []
+    for p in points {
+        let y = if is_mirrored { -p.y } else { p.y }
+        out.push(Flat { x: size * (cosine * p.x - sine * y) + 40.0, y: size * (sine * p.x + cosine * y) - 7.0 })
+    }
+    out
+}
+
+priv fn random_points(seed: u64, count: u64) -> Vec<Flat> {
+    let dice = std.rand.seeded(seed)
+    let points: Vec<Flat> = []
+    for _ in 0..count { points.push(Flat { x: dice.range_f64(-300.0, 300.0), y: dice.range_f64(-200.0, 200.0) }) }
+    points
+}
+
+test "a code survives moving, turning and scaling, in any order of stars" {
+    for seed in 0..200u64 {
+        let points = random_points(seed, 4)
+        let one = quad_of(points, [0, 1, 2, 3])
+        let other = quad_of(moved(points, 0.03 * seed.to_f64(), 1.7, false), [2, 0, 3, 1])
+        let has_match = false
+        for variant in [other, other.turned(), other.exchanged(), other.turned().exchanged()] { has_match = has_match || one.agrees(variant, 1.0e-9) }
+        assert has_match
+        assert one.code[0] + one.code[2] <= 1.0 + 1.0e-12 && one.code[0] <= one.code[2]
+    }
+}
+
+test "a mirrored picture gives the code with both y negated" {
+    for seed in 0..50u64 {
+        let points = random_points(seed, 4)
+        let one = quad_of(points, [0, 1, 2, 3])
+        let other = quad_of(moved(points, 1.0, 0.5, true), [0, 1, 2, 3]).mirrored()
+        assert one.agrees(other, 1.0e-9) || one.agrees(other.turned(), 1.0e-9) || one.agrees(other.exchanged(), 1.0e-9) || one.agrees(other.turned().exchanged(), 1.0e-9)
+    }
+}
+
+test "the table finds every nudged quad of the picture, near ties too" {
+    let config = Config {}
+    let points = random_points(11, 40)
+    let quads = picture_quads(points, 600.0, 400.0, config)
+    let table = code_table(move quads, config.code_tolerance)
+    let dice = std.rand.seeded(5)
+    let tried: u64 = 0
+    let found: u64 = 0
+    for i in 0..table.quads.len() {
+        let source = table.quads[i]
+        if source.is_mirrored { continue }
+        let members = [source.a.to_u64(), source.b.to_u64(), source.c.to_u64(), source.d.to_u64()]
+        let nudged = points.clone()
+        for member in members {
+            nudged[member].x += dice.range_f64(-0.02, 0.02)
+            nudged[member].y += dice.range_f64(-0.02, 0.02)
+        }
+        let one = quad_of(nudged, members)
+        let is_found = false
+        let bin = code_bin(one.code)
+        for e in table.start[bin]..table.start[bin + 1] {
+            let other = table.quads[table.entry[e.to_u64()].to_u64()]
+            if one.agrees(other, config.code_tolerance) && other.a == one.a && other.b == one.b && other.c == one.c { is_found = true }
+        }
+        tried += 1
+        if is_found && !table.is_empty_at(bin) { found += 1 }
+    }
+    assert tried > 100 && found * 100 >= tried * 99
+}

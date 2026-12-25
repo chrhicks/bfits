@@ -1,0 +1,156 @@
+namespace bfits_solve
+
+const CONTROL_WIDTH: u64 = 900
+const CONTROL_HEIGHT: u64 = 600
+const SCORE_MOST: f64 = 6.0
+
+priv fn random_stars(mut canvas: Canvas, mut dice: std.rand.Rng, count: u64) {
+    for _ in 0..count { canvas.add_star(dice.range_f64(0.0, CONTROL_WIDTH.to_f64()), dice.range_f64(0.0, CONTROL_HEIGHT.to_f64()), 3500.0 / std.f64.max(dice.unit(), 0.001)) }
+}
+
+priv fn noise(seed: u64) -> Canvas { quiet_canvas(CONTROL_WIDTH, CONTROL_HEIGHT, seed) }
+
+priv fn dark(seed: u64) -> Canvas {
+    let canvas = quiet_canvas(CONTROL_WIDTH, CONTROL_HEIGHT, seed)
+    let dice = std.rand.seeded(seed + 100)
+    for _ in 0..3000 { canvas.light[dice.below(CONTROL_WIDTH * CONTROL_HEIGHT)] += 20000.0 * dice.unit() }
+    for _ in 0..200 {
+        let at = dice.below(CONTROL_WIDTH * CONTROL_HEIGHT - CONTROL_WIDTH - 1)
+        for beside in [0u64, 1, CONTROL_WIDTH, CONTROL_WIDTH + 1] { canvas.light[at + beside] += 4000.0 * dice.unit() }
+    }
+    canvas
+}
+
+priv fn flat(seed: u64) -> Canvas {
+    let canvas = quiet_canvas(CONTROL_WIDTH, CONTROL_HEIGHT, seed)
+    for y in 0..CONTROL_HEIGHT {
+        for x in 0..CONTROL_WIDTH {
+            let across = x.to_f64() / CONTROL_WIDTH.to_f64() - 0.5
+            let down = y.to_f64() / CONTROL_HEIGHT.to_f64() - 0.5
+            let ring = ((x.to_f64() - 400.0) * (x.to_f64() - 400.0) + (y.to_f64() - 200.0) * (y.to_f64() - 200.0)).sqrt()
+            let dust = if ring > 30.0 && ring < 45.0 { 0.97 } else { 1.0 }
+            canvas.light[y * CONTROL_WIDTH + x] += 30000.0 * dust * (1.0 - 0.6 * (across * across + down * down))
+        }
+    }
+    canvas
+}
+
+priv fn random_field(seed: u64) -> Canvas {
+    let canvas = quiet_canvas(CONTROL_WIDTH, CONTROL_HEIGHT, seed)
+    let dice = std.rand.seeded(seed + 200)
+    random_stars(mut canvas, mut dice, 250)
+    canvas
+}
+
+priv fn clusters(seed: u64) -> Canvas {
+    let canvas = quiet_canvas(CONTROL_WIDTH, CONTROL_HEIGHT, seed)
+    let dice = std.rand.seeded(seed + 300)
+    for _ in 0..6 {
+        let x = dice.range_f64(60.0, CONTROL_WIDTH.to_f64() - 60.0)
+        let y = dice.range_f64(60.0, CONTROL_HEIGHT.to_f64() - 60.0)
+        for _ in 0..60 { canvas.add_star(std.f64.max(x + 25.0 * dice.normal(), 9.0), std.f64.max(y + 25.0 * dice.normal(), 9.0), 3500.0 / std.f64.max(dice.unit(), 0.001)) }
+    }
+    random_stars(mut canvas, mut dice, 40)
+    canvas
+}
+
+priv fn clouds(seed: u64) -> Canvas {
+    let canvas = quiet_canvas(CONTROL_WIDTH, CONTROL_HEIGHT, seed)
+    let dice = std.rand.seeded(seed + 400)
+    for _ in 0..80 {
+        let x = dice.range_f64(0.0, CONTROL_WIDTH.to_f64())
+        let y = dice.range_f64(0.0, CONTROL_HEIGHT.to_f64())
+        let size = dice.range_f64(6.0, 60.0)
+        let height = dice.range_f64(100.0, 1500.0)
+        for row in (y - 3.0 * size).to_u64()..std.num.min((y + 3.0 * size).to_u64(), CONTROL_HEIGHT) {
+            for column in (x - 3.0 * size).to_u64()..std.num.min((x + 3.0 * size).to_u64(), CONTROL_WIDTH) {
+                let dx = (column.to_f64() - x) / size
+                let dy = (row.to_f64() - y) / size
+                canvas.light[row * CONTROL_WIDTH + column] += height * (-(dx * dx + dy * dy) / 2.0).exp()
+            }
+        }
+    }
+    canvas
+}
+
+priv fn lattice(seed: u64) -> Canvas {
+    let canvas = quiet_canvas(CONTROL_WIDTH, CONTROL_HEIGHT, seed)
+    let dice = std.rand.seeded(seed + 500)
+    for y in 0..CONTROL_HEIGHT {
+        let band = 200.0 * dice.normal()
+        for x in 0..CONTROL_WIDTH { canvas.light[y * CONTROL_WIDTH + x] += band + 60.0 * (0.7 * x.to_f64()).sin() }
+    }
+    for row in 0..14u64 {
+        for column in 0..21u64 { canvas.add_star(30.0 + 41.0 * column.to_f64(), 30.0 + 41.0 * row.to_f64(), 60000.0 * (1.0 + dice.unit())) }
+    }
+    canvas
+}
+
+test "noise, darks, flats and false stars are never solved" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_made_sky("$base/sky")?
+        let fields_with_stars: u64 = 0
+        for seed in 1..4u64 {
+            let pictures = [noise(seed), dark(seed), flat(seed), random_field(seed), clusters(seed), clouds(seed), lattice(seed)]
+            for picture in pictures {
+                std.sys.Fs.write("$base/control.fits", stored(picture, .Unsigned, ExtraCards {}))?
+                let answer = answer_to(["$base/control.fits", "--catalog", "$base/sky", "--wcs", "$base/control.wcs", "-o", "$base/copy.fits"])?
+                assert answer.code == EXIT_UNSOLVED
+                assert !std.sys.Fs.exists("$base/control.wcs")? && !std.sys.Fs.exists("$base/copy.fits")?
+                let report = answer.report()?
+                assert report.get("solved")? is .Bool(false)
+                assert report.get("centre")? is .Null
+                if report.get("logOdds")? is .Number(_) { assert number_at(report, "logOdds")? < SCORE_MOST }
+                if report.get("reason")? is .Str(reason) && reason == "noMatch" { fields_with_stars += 1 }
+            }
+        }
+        assert fields_with_stars >= 9
+    }
+}
+
+test "a true field whose stars were moved about is not solved" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_made_sky("$base/sky")?
+        let shot = Shot { ra_degrees: 200.0, dec_degrees: 10.0, height_degrees: 3.0 }
+        let canvas = made_field("$base/sky", shot)?
+        let moved = canvas.light.clone()
+        for block_y in 0..6u64 {
+            for block_x in 0..9u64 {
+                let from = (block_x * 5 + block_y * 7 + 3) % 54
+                for y in 0..100u64 {
+                    for x in 0..100u64 { moved[(block_y * 100 + y) * CONTROL_WIDTH + block_x * 100 + x] = canvas.light[(from / 9 * 100 + y) * CONTROL_WIDTH + from % 9 * 100 + 99 - x] }
+                }
+            }
+        }
+        std.sys.Fs.write("$base/moved.fits", stored(Canvas { width: CONTROL_WIDTH, height: CONTROL_HEIGHT, light: moved }, .Unsigned, ExtraCards {}))?
+        for words in [["--radius", "180"], ["--fov", "3"]] {
+            let line: Vec<str> = ["$base/moved.fits", "--catalog", "$base/sky"]
+            for word in words { line.push(word.clone()) }
+            let answer = answer_to(line)?
+            assert answer.code == EXIT_UNSOLVED
+            assert number_at(answer.report()?, "starsFound")? > 100.0
+        }
+    }
+}
+
+test "an unsolved picture without any trial has no score" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_made_sky("$base/sky")?
+        std.sys.Fs.write("$base/empty.fits", stored(noise(4), .Mono, ExtraCards {}))?
+        let answer = answer_to(["$base/empty.fits", "--catalog", "$base/sky"])?
+        let report = answer.report()?
+        assert answer.code == EXIT_UNSOLVED
+        assert report.get("reason")? is .Str(reason) && reason == "tooFewStars"
+        assert report.get("logOdds")? is .Null
+        assert report.get("search")?.get("hypotheses")? is .Number(tried) && tried.text == "0"
+    }
+}

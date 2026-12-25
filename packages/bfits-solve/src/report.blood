@@ -1,0 +1,157 @@
+namespace bfits_solve
+
+pub const REPORT_SCHEMA_VERSION: u64 = 1
+const NANOSECONDS_PER_MILLISECOND: f64 = 1_000_000.0
+const MILLISECOND_DECIMALS: u8 = 3
+const POSITION_KEYS: [str; 19] = [
+    "centre", "projection", "crpix1", "crpix2", "crval1", "crval2", "cd1_1", "cd1_2", "cd2_1", "cd2_2", "sip",
+    "arcsecPerPixel", "fovWidthDeg", "fovHeightDeg", "rotationDeg", "flipped", "matchedStars", "rmsArcsec", "rmsPixels",
+]
+
+@derive(Copy)
+pub struct Workers {
+    requested: u64
+    effective: u64
+}
+
+@derive(Copy)
+pub struct StageTimes {
+    open_ns: u64
+    detect_ns: u64
+    write_ns: u64
+    total_ns: u64
+}
+
+pub struct Finding {
+    frame: Frame
+    plan: Plan
+    stars_found: u64
+    outcome: Outcome
+    workers: Workers
+    times: StageTimes
+    notes: Vec<str>
+}
+
+pub fn report_text(finding: Finding) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    let progress = finding.outcome.progress
+    w.begin_object()
+    w.field_u64("schemaVersion", REPORT_SCHEMA_VERSION)
+    w.field_str("program", PROGRAM_NAME)
+    w.field_str("version", PROGRAM_VERSION)
+    match finding.outcome.ending {
+        .Solved(_) => {
+            w.field_bool("solved", true)
+            w.field_null("reason")
+        },
+        .Unsolved(reason) => {
+            w.field_bool("solved", false)
+            w.field_str("reason", reason.name())
+        },
+    }
+    w.field_u64("width", finding.frame.width)
+    w.field_u64("height", finding.frame.height)
+    w.field_u64("planes", finding.frame.planes)
+    match finding.outcome.ending {
+        .Solved(solution) => position_fields(mut w, solution, finding.frame)?,
+        .Unsolved(_) => {
+            for key in POSITION_KEYS { w.field_null(key) }
+        },
+    }
+    number_field(mut w, "logOdds", progress.best_score)?
+    w.field_u64("starsFound", finding.stars_found)
+    search_field(mut w, finding.plan, progress)?
+    w.field_u64("requestedThreads", finding.workers.requested)
+    w.field_u64("effectiveThreads", finding.workers.effective)
+    w.key("milliseconds")
+    w.begin_object()
+    for stage in [
+        ("open", finding.times.open_ns), ("detect", finding.times.detect_ns), ("quads", progress.quads_ns), ("search", progress.search_ns),
+        ("refine", progress.refine_ns), ("write", finding.times.write_ns), ("total", finding.times.total_ns),
+    ] {
+        let text = ""
+        std.text.push_f64_trimmed(mut text, stage.1.to_f64() / NANOSECONDS_PER_MILLISECOND, MILLISECOND_DECIMALS)
+        w.field_raw(stage.0, text)?
+    }
+    w.end_object()
+    match std.perf.peak_rss_bytes() {
+        .Some(bytes) => w.field_u64("peakResidentBytes", bytes),
+        .None => w.field_null("peakResidentBytes"),
+    }
+    w.key("notes")
+    w.begin_array()
+    for note in finding.notes { w.str(note) }
+    w.end_array()
+    w.end_object()
+    let text = std.json.Writer.finish(move w)
+    text.push("\n")
+    text
+}
+
+priv fn position_fields(mut w: std.json.Writer, solution: Solution, frame: Frame) fails { std.json.Bad } {
+    let matrix = solution.matrix()
+    let is_top_down = frame.row_order is .Some(.TopDown)
+    let radians_per_pixel = solution.wcs.radians_per_pixel()
+    w.key("centre")
+    w.begin_object()
+    number_field(mut w, "ra", .Some(solution.ra_degrees()))?
+    number_field(mut w, "dec", .Some(solution.dec_degrees()))?
+    w.end_object()
+    w.field_str("projection", solution.projection().name())
+    for one in [
+        ("crpix1", reference_pixel(solution.width)), ("crpix2", reference_pixel(solution.height)), ("crval1", solution.ra_degrees()), ("crval2", solution.dec_degrees()),
+        ("cd1_1", matrix.xx), ("cd1_2", matrix.xy), ("cd2_1", matrix.yx), ("cd2_2", matrix.yy),
+    ] { number_field(mut w, one.0, .Some(one.1))? }
+    match solution.sip {
+        .Some(sip) => sip_field(mut w, sip)?,
+        .None => w.field_null("sip"),
+    }
+    number_field(mut w, "arcsecPerPixel", .Some(solution.arcseconds_per_pixel()))?
+    number_field(mut w, "fovWidthDeg", .Some(field_degrees(solution.width, radians_per_pixel)))?
+    number_field(mut w, "fovHeightDeg", .Some(field_degrees(solution.height, radians_per_pixel)))?
+    number_field(mut w, "rotationDeg", .Some(rotation_degrees(matrix, is_top_down)))?
+    w.field_bool("flipped", is_flipped(matrix, is_top_down))
+    w.field_u64("matchedStars", solution.matched)
+    number_field(mut w, "rmsArcsec", .Some(solution.rms_arcseconds()))?
+    number_field(mut w, "rmsPixels", .Some(solution.rms_pixels))?
+}
+
+priv fn sip_field(mut w: std.json.Writer, sip: Sip) fails { std.json.Bad } {
+    w.key("sip")
+    w.begin_object()
+    w.field_u64("order", FORWARD_ORDER)
+    w.field_u64("inverseOrder", INVERSE_ORDER)
+    for list in [("a", sip.forward.clone(), true), ("b", sip.forward.clone(), false), ("ap", sip.inverse.clone(), true), ("bp", sip.inverse.clone(), false)] {
+        w.key(list.0)
+        w.begin_object()
+        for term in list.1 { number_field(mut w, "${term.x_power}_${term.y_power}", .Some(if list.2 { term.on_x } else { term.on_y }))? }
+        w.end_object()
+    }
+    w.end_object()
+}
+
+priv fn search_field(mut w: std.json.Writer, plan: Plan, progress: Progress) fails { std.json.Bad } {
+    w.key("search")
+    w.begin_object()
+    w.field_str("centreFrom", plan.centre_from.name())
+    w.field_str("fovFrom", plan.height_from.name())
+    number_field(mut w, "radiusDeg", .Some(plan.radius_degrees))?
+    w.field_bool("wholeSky", progress.is_whole_sky)
+    number_field(mut w, "fovMinDeg", .Some(plan.limits.heights.least_degrees))?
+    number_field(mut w, "fovMaxDeg", .Some(plan.limits.heights.most_degrees))?
+    match progress.split {
+        .Some(split) => w.field_u64("split", split),
+        .None => w.field_null("split"),
+    }
+    w.field_u64("hypotheses", progress.hypotheses)
+    w.field_u64("verified", progress.verified)
+    w.end_object()
+}
+
+priv fn number_field(mut w: std.json.Writer, name: str, value: Option<f64>) fails { std.json.Bad } {
+    let .Some(number) = value else {
+        w.field_null(name)
+        return
+    }
+    if number.is_finite() { w.field_raw(name, number_text(number))? } else { w.field_null(name) }
+}

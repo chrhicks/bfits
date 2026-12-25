@@ -1,0 +1,174 @@
+namespace bfits_solve
+
+const BIN_WIDTH: f64 = 0.04
+const X_BINS: u64 = 26
+const Y_BINS: u64 = 46
+const X_OFFSET: f64 = 0.02
+const Y_OFFSET: f64 = 0.92
+const CODE_BINS: u64 = 1430416
+const STAR_BITS: u64 = 12
+const STAR_MASK: u64 = 4095
+
+@derive(Copy)
+pub struct Quad {
+    code: [f64; 4]
+    a: u32
+    b: u32
+    c: u32
+    d: u32
+    is_mirrored: bool
+}
+
+@inline
+pub fn quad_of(p: [Flat], members: [u64; 4]) -> Quad {
+    let widest = -1.0
+    let first: u64 = 0
+    let second: u64 = 0
+    for i in 0..3u64 {
+        for j in i + 1..4 {
+            let dx = p[members[i]].x - p[members[j]].x
+            let dy = p[members[i]].y - p[members[j]].y
+            let square = dx * dx + dy * dy
+            if square > widest {
+                widest = square
+                first = i
+                second = j
+            }
+        }
+    }
+    let inner: [u64; 2] = [0, 0]
+    let count: u64 = 0
+    for i in 0..4u64 {
+        if i != first && i != second {
+            inner[count] = members[i]
+            count += 1
+        }
+    }
+    let a = members[first]
+    let b = members[second]
+    let c = inner[0]
+    let d = inner[1]
+    let along_x = (p[b].x - p[a].x) / widest
+    let along_y = (p[b].y - p[a].y) / widest
+    let cx = (p[c].x - p[a].x) * along_x + (p[c].y - p[a].y) * along_y
+    let cy = (p[c].y - p[a].y) * along_x - (p[c].x - p[a].x) * along_y
+    let dx = (p[d].x - p[a].x) * along_x + (p[d].y - p[a].y) * along_y
+    let dy = (p[d].y - p[a].y) * along_x - (p[d].x - p[a].x) * along_y
+    if cx + dx > 1.0 {
+        let held = a
+        a = b
+        b = held
+        cx = 1.0 - cx
+        cy = -cy
+        dx = 1.0 - dx
+        dy = -dy
+    }
+    if cx > dx { return Quad { code: [dx, dy, cx, cy], a: a.to_u32(), b: b.to_u32(), c: d.to_u32(), d: c.to_u32(), is_mirrored: false } }
+    Quad { code: [cx, cy, dx, dy], a: a.to_u32(), b: b.to_u32(), c: c.to_u32(), d: d.to_u32(), is_mirrored: false }
+}
+
+pub fn Quad.mirrored(q: Quad) -> Quad { Quad { code: [q.code[0], -q.code[1], q.code[2], -q.code[3]], is_mirrored: !q.is_mirrored, ..q } }
+
+pub fn Quad.turned(q: Quad) -> Quad { Quad { code: [1.0 - q.code[0], -q.code[1], 1.0 - q.code[2], -q.code[3]], a: q.b, b: q.a, ..q } }
+
+pub fn Quad.exchanged(q: Quad) -> Quad { Quad { code: [q.code[2], q.code[3], q.code[0], q.code[1]], c: q.d, d: q.c, ..q } }
+
+@inline
+pub fn Quad.agrees(q: Quad, other: Quad, tolerance: f64) -> bool {
+    (q.code[0] - other.code[0]).abs() <= tolerance && (q.code[1] - other.code[1]).abs() <= tolerance && (q.code[2] - other.code[2]).abs() <= tolerance && (q.code[3] - other.code[3]).abs() <= tolerance
+}
+
+priv fn push_variants(q: Quad, tolerance: f64, mut out: Vec<Quad>) {
+    out.push(q)
+    if (q.code[0] - q.code[2]).abs() <= 2.0 * tolerance { out.push(q.exchanged()) }
+}
+
+pub fn picture_quads(stars: [Flat], width: f64, height: f64, config: Config) -> Vec<Quad> {
+    let short = std.f64.min(width, height)
+    let keys: Vec<u64> = []
+    for share in config.window_shares {
+        let side = share * short
+        let across = ((width - side) / (side / 2.0)).ceil().to_u64() + 1
+        let down = ((height - side) / (side / 2.0)).ceil().to_u64() + 1
+        for row in 0..down {
+            for column in 0..across {
+                let left = (width - side) * column.to_f64() / (across - 1).to_f64() - width / 2.0
+                let top = (height - side) * row.to_f64() / (down - 1).to_f64() - height / 2.0
+                let near: Vec<u64> = []
+                for i in 0..stars.len() {
+                    let p = stars[i]
+                    if near.len() < config.window_stars && p.x >= left && p.x < left + side && p.y >= top && p.y < top + side { near.push(i) }
+                }
+                for a in 0..near.len() {
+                    for b in a + 1..near.len() {
+                        for c in b + 1..near.len() {
+                            for d in c + 1..near.len() { keys.push(near[a] << 3 * STAR_BITS | near[b] << 2 * STAR_BITS | near[c] << STAR_BITS | near[d]) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std.slice.sort_u64(mut keys)
+    let quads: Vec<Quad> = []
+    for i in 0..keys.len() {
+        if i > 0 && keys[i] == keys[i - 1] { continue }
+        let key = keys[i]
+        let plain = quad_of(stars, [key >> 3 * STAR_BITS, key >> 2 * STAR_BITS & STAR_MASK, key >> STAR_BITS & STAR_MASK, key & STAR_MASK])
+        for q in [plain, plain.mirrored()] {
+            push_variants(q, config.code_tolerance, mut quads)
+            if (q.code[0] + q.code[2] - 1.0).abs() <= 2.0 * config.code_tolerance { push_variants(q.turned(), config.code_tolerance, mut quads) }
+        }
+    }
+    quads
+}
+
+pub struct CodeTable {
+    quads: Vec<Quad>
+    start: Vec<u32>
+    entry: Vec<u32>
+    taken: Vec<u64>
+}
+
+@inline
+priv fn x_bin(value: f64) -> u64 { std.num.min(((value + X_OFFSET) / BIN_WIDTH).to_u64(), X_BINS - 1) }
+
+@inline
+priv fn y_bin(value: f64) -> u64 { std.num.min(((value + Y_OFFSET) / BIN_WIDTH).to_u64(), Y_BINS - 1) }
+
+@inline
+pub fn code_bin(code: [f64; 4]) -> u64 { ((x_bin(code[0]) * Y_BINS + y_bin(code[1])) * X_BINS + x_bin(code[2])) * Y_BINS + y_bin(code[3]) }
+
+pub fn code_table(move quads: Vec<Quad>, tolerance: f64) -> CodeTable {
+    let start = Vec.filled<u32>(CODE_BINS + 1, 0)
+    let taken = Vec.filled<u64>(CODE_BINS / 64 + 1, 0)
+    let spots: Vec<u64> = []
+    for i in 0..quads.len() {
+        let code = quads[i].code
+        for a in x_bin(code[0] - tolerance)..=x_bin(code[0] + tolerance) {
+            for b in y_bin(code[1] - tolerance)..=y_bin(code[1] + tolerance) {
+                for c in x_bin(code[2] - tolerance)..=x_bin(code[2] + tolerance) {
+                    for d in y_bin(code[3] - tolerance)..=y_bin(code[3] + tolerance) { spots.push((((a * Y_BINS + b) * X_BINS + c) * Y_BINS + d) << 32 | i) }
+                }
+            }
+        }
+    }
+    for spot in spots { start[spot >> 32] += 1 }
+    let sum: u32 = 0
+    for bin in 0..=CODE_BINS {
+        let count = start[bin]
+        if count > 0 { taken[bin / 64] |= 1u64 << (bin & 63) }
+        start[bin] = sum
+        sum += count
+    }
+    let next = start.clone()
+    let entry = Vec.filled<u32>(spots.len(), 0)
+    for spot in spots {
+        entry[next[spot >> 32].to_u64()] = (spot & 0xffffffff).to_u32()
+        next[spot >> 32] += 1
+    }
+    CodeTable { quads: move quads, start, entry, taken }
+}
+
+@inline
+pub fn CodeTable.is_empty_at(table: CodeTable, bin: u64) -> bool { table.taken[bin / 64] >> (bin & 63) & 1 == 0 }

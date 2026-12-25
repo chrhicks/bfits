@@ -1,0 +1,112 @@
+namespace bfits_solve
+
+const HALF_WIDTH: f64 = 450.0
+const HALF_HEIGHT: f64 = 300.0
+
+priv fn made_pairs(wcs: Wcs, count: u64) -> Vec<Pair> {
+    let dice = std.rand.seeded(9)
+    let pairs: Vec<Pair> = []
+    for _ in 0..count {
+        let pixel = Flat { x: dice.range_f64(-HALF_WIDTH, HALF_WIDTH), y: dice.range_f64(-HALF_HEIGHT, HALF_HEIGHT) }
+        pairs.push(Pair { direction: sky_from_plane(wcs.plane(pixel), wcs.middle).vector(), pixel })
+    }
+    pairs
+}
+
+test "a fit from far away returns to the true position, on a pole too" {
+    for dec in [-90.0f64, -89.9999, 0.0, 45.0, 89.0, 90.0] {
+        let truth = shot_wcs(Shot { ra_degrees: 12.0, dec_degrees: dec, height_degrees: 3.0, distortion: 0.004 })
+        let pairs = made_pairs(truth, 300)
+        let start = sky_from_plane(Flat { x: 0.02, y: -0.01 }, truth.middle)
+        let .Some(fitted) = fit_wcs(pairs, Vec.filled<f64>(pairs.len(), 1.0), CUBIC_TERMS, start, truth.scale) else {
+            assert false
+            return
+        }
+        assert separation(fitted.middle, truth.middle) < 1.0e-9
+        for pair in pairs {
+            let back = fitted.pixel(Tangent.at(fitted.middle).flat(pair.direction))
+            assert (back.x - pair.pixel.x).abs() < 1.0e-4 && (back.y - pair.pixel.y).abs() < 1.0e-4
+        }
+    }
+}
+
+test "too few or lined up stars give no fit" {
+    let truth = shot_wcs(Shot { ra_degrees: 12.0, dec_degrees: 5.0, height_degrees: 3.0 })
+    let pairs = made_pairs(truth, 2)
+    assert fit_wcs(pairs, [1.0, 1.0], LINEAR_TERMS, truth.middle, truth.scale).is_none()
+    let line: Vec<Pair> = []
+    for i in 0..20u64 {
+        let pixel = Flat { x: 10.0 * i.to_f64(), y: 5.0 * i.to_f64() }
+        line.push(Pair { direction: sky_from_plane(truth.plane(pixel), truth.middle).vector(), pixel })
+    }
+    assert fit_wcs(line, Vec.filled<f64>(20, 1.0), LINEAR_TERMS, truth.middle, truth.scale).is_none()
+}
+
+test "one picture star counts for one catalogue star only" {
+    let truth = shot_wcs(Shot { ra_degrees: 12.0, dec_degrees: 5.0, height_degrees: 3.0 })
+    let pairs = made_pairs(truth, 60)
+    let pixels: Vec<Flat> = []
+    let stars: Vec<CatalogueStar> = []
+    for i in 0..pairs.len() {
+        pixels.push(pairs[i].pixel)
+        for copy in 0..3u64 {
+            let beside = Flat { x: pairs[i].pixel.x + 0.4 * copy.to_f64(), y: pairs[i].pixel.y }
+            stars.push(CatalogueStar { direction: sky_from_plane(truth.plane(beside), truth.middle).vector(), rank: 3 * i + copy })
+        }
+    }
+    let .Some(refined) = refine(truth, stars, star_map(pixels, HALF_WIDTH, HALF_HEIGHT), .Tan, Config {}) else {
+        assert false
+        return
+    }
+    assert refined.matched <= 60 && refined.matched >= 55
+    assert refined.rms_pixels < 0.05
+}
+
+priv fn refined_shot(shot: Shot) -> Refined { Refined { wcs: shot_wcs(shot), matched: 100, rms_pixels: 0.2 } }
+
+test "the final check refuses unsound solutions" {
+    let config = Config {}
+    let shot = Shot { ra_degrees: 12.0, dec_degrees: 5.0, height_degrees: 3.0 }
+    assert is_sound(refined_shot(shot), false, config)
+    assert !is_sound(refined_shot(shot), true, config)
+    assert is_sound(refined_shot(Shot { is_mirrored: true, ..shot }), true, config)
+    assert !is_sound(refined_shot(Shot { is_mirrored: true, ..shot }), false, config)
+    assert !is_sound(Refined { matched: config.final_matches_min - 1, ..refined_shot(shot) }, false, config)
+    assert !is_sound(Refined { rms_pixels: config.final_rms_max_pixels * 1.01, ..refined_shot(shot) }, false, config)
+    assert !is_sound(Refined { rms_pixels: std.f64.NAN, ..refined_shot(shot) }, false, config)
+    let broken = refined_shot(shot)
+    broken.wcs.xi[1] = std.f64.NAN
+    assert !is_sound(broken, false, config)
+    let bent = refined_shot(shot)
+    bent.wcs.eta[7] = std.f64.INFINITY
+    assert !is_sound(bent, false, config)
+    let singular = refined_shot(shot)
+    singular.wcs.eta[1] = singular.wcs.xi[1]
+    singular.wcs.eta[2] = singular.wcs.xi[2]
+    assert !is_sound(singular, false, config)
+    let stretched = refined_shot(Shot { turn_degrees: 0.0, ..shot })
+    stretched.wcs.xi[1] *= 1.2
+    assert !is_sound(stretched, false, config)
+    assert (axis_ratio(stretched.wcs) - 1.2).abs() < 1.0e-9
+}
+
+test "the final check holds a solution to the limits that were asked for" {
+    let centre = SkyPoint { ra: 0.0, dec: 89.5 * DEGREE }
+    let shot = Shot { ra_degrees: 180.0, dec_degrees: 89.5, height_degrees: 2.238 }
+    let open = Limits { centre: .Some(centre), radius: 0.9 * DEGREE, is_radius_strict: false, heights: Heights { least_degrees: 0.3, most_degrees: 15.0 }, strict_heights: .None }
+    assert is_within(shot_wcs(shot), shot.height, open)
+    assert !is_within(shot_wcs(shot), shot.height, Limits { is_radius_strict: true, ..open.clone() })
+    assert is_within(shot_wcs(shot), shot.height, Limits { is_radius_strict: true, radius: 1.1 * DEGREE, ..open.clone() })
+    assert !is_within(shot_wcs(shot), shot.height, Limits { strict_heights: .Some(Heights { least_degrees: 2.0, most_degrees: 2.1 }), ..open.clone() })
+    assert !is_within(shot_wcs(shot), shot.height, Limits { strict_heights: .Some(Heights { least_degrees: 2.24, most_degrees: 3.0 }), ..open.clone() })
+    assert is_within(shot_wcs(shot), shot.height, Limits { strict_heights: .Some(Heights { least_degrees: 2.2, most_degrees: 2.3 }), ..open.clone() })
+}
+
+test "the score rises with matches and falls with tries" {
+    assert match_score(4, 4.0, 1.0, 1) < 0.0
+    assert match_score(30, 4.0, 5.0, 1000) > match_score(20, 4.0, 5.0, 1000)
+    assert (match_score(30, 4.0, 5.0, 10) - match_score(30, 4.0, 5.0, 1000) - 2.0).abs() < 1.0e-9
+    let expected = (10.0 * 2.0f64.ln() - 10.0 + 5.0) / 10.0f64.ln() - 4.0f64.log10()
+    assert (match_score(14, 4.0, 5.0, 1) - expected).abs() < 1.0e-12
+    assert match_score(9, 4.0, 5.0, 0) == 0.0 - 4.0f64.log10()
+}

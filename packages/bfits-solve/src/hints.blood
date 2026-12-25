@@ -1,0 +1,92 @@
+namespace bfits_solve
+
+const MICRONS_PER_MILLIMETRE_IN_ARCSECONDS: f64 = 206.265
+const ARCSECONDS_PER_DEGREE: f64 = 3600.0
+const DEGREES_PER_HOUR: f64 = 15.0
+
+@derive(Copy, Eq)
+pub enum Origin {
+    Option
+    Header
+    Absent
+}
+
+pub fn Origin.name(origin: Origin) -> str {
+    match origin {
+        .Option => "option",
+        .Header => "header",
+        .Absent => "none",
+    }
+}
+
+pub struct Hints {
+    centre: Option<SkyPoint>
+    height_degrees: Option<f64>
+    notes: Vec<str>
+}
+
+pub fn sexagesimal(text: str) -> Option<f64> {
+    let plain = std.text.trim(text.replace(":", " "))
+    let is_negative = plain.starts_with("-")
+    let digits = if is_negative || plain.starts_with("+") { plain[1..].clone() } else { plain.clone() }
+    let values: Vec<f64> = []
+    for part in digits.split(" ") {
+        if part.is_empty() { continue }
+        for c in std.bytes.of_str(part) {
+            if !is_digit(c) && c != '.' { return .None }
+        }
+        let .Some(value) = number_value(part) else { return .None }
+        if !values.is_empty() && value >= 60.0 { return .None }
+        values.push(value)
+    }
+    if values.len() != 3 { return .None }
+    let size = values[0] + values[1] / 60.0 + values[2] / 3600.0
+    .Some(if is_negative { -size } else { size })
+}
+
+pub fn point_from_degrees(ra: f64, dec: f64) -> Option<SkyPoint> {
+    if ra >= 0.0 && ra <= 360.0 && dec.abs() <= 90.0 { .Some(SkyPoint { ra: normal_ra(ra * DEGREE), dec: dec * DEGREE }) } else { .None }
+}
+
+priv fn centre_from(cards: [Card], mut notes: Vec<str>) -> Option<SkyPoint> {
+    if find_card(cards, "RA").is_some() || find_card(cards, "DEC").is_some() {
+        if card_number(cards, "RA") is .Some(ra) && card_number(cards, "DEC") is .Some(dec) && point_from_degrees(ra, dec) is .Some(point) { return .Some(point) }
+        notes.push("RA and DEC in the header are not a usable pair and were ignored")
+    }
+    if find_card(cards, "OBJCTRA").is_some() || find_card(cards, "OBJCTDEC").is_some() {
+        if sexagesimal(card_text(cards, "OBJCTRA") ?? "") is .Some(hours) && sexagesimal(card_text(cards, "OBJCTDEC") ?? "") is .Some(dec) && point_from_degrees(hours * DEGREES_PER_HOUR, dec) is .Some(point) { return .Some(point) }
+        notes.push("OBJCTRA and OBJCTDEC in the header are not a usable pair and were ignored")
+    }
+    .None
+}
+
+priv fn height_from(cards: [Card], frame: Frame, config: Config, mut notes: Vec<str>) -> Option<f64> {
+    if find_card(cards, "XPIXSZ").is_some() && find_card(cards, "FOCALLEN").is_some() {
+        let step = MICRONS_PER_MILLIMETRE_IN_ARCSECONDS * (card_number(cards, "XPIXSZ") ?? 0.0) / (card_number(cards, "FOCALLEN") ?? 0.0)
+        if usable_height(step, frame, config) is .Some(height) { return .Some(height) }
+        notes.push("XPIXSZ and FOCALLEN in the header do not give a usable picture height and were ignored")
+    }
+    if find_card(cards, "SCALE").is_some() {
+        if usable_height(card_number(cards, "SCALE") ?? 0.0, frame, config) is .Some(height) { return .Some(height) }
+        notes.push("SCALE in the header does not give a usable picture height and was ignored")
+    }
+    .None
+}
+
+priv fn usable_height(arcseconds_per_pixel: f64, frame: Frame, config: Config) -> Option<f64> {
+    let height = frame.height.to_f64() * arcseconds_per_pixel / ARCSECONDS_PER_DEGREE
+    if height >= config.fov_least_degrees && height <= config.fov_most_degrees { .Some(height) } else { .None }
+}
+
+@derive(Copy)
+pub struct Wanted {
+    centre: bool
+    height: bool
+}
+
+pub fn header_hints(cards: [Card], frame: Frame, wanted: Wanted, config: Config) -> Hints {
+    let notes: Vec<str> = []
+    let centre = if wanted.centre { centre_from(cards, mut notes) } else { Option<SkyPoint>.None }
+    let height_degrees = if wanted.height { height_from(cards, frame, config, mut notes) } else { Option<f64>.None }
+    Hints { centre, height_degrees, notes }
+}

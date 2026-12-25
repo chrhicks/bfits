@@ -9,7 +9,7 @@ const NOISE: f64 = 0.001
 
 struct Said { code: u8, out: str, err: str }
 
-priv fn say(words: Vec<str>) -> Said needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.Malformed } {
+priv fn say(words: Vec<str>) -> Said needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.Malformed } {
     provide { std.sys.Stdio.Capture } {
         let code = bfits.run(words)
         Said { code, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
@@ -68,9 +68,9 @@ priv fn widest_gap(file: [u8]) -> f64 fails { bfits_bg.Refusal } {
     highest - lowest
 }
 
-test "background shares the version of bfits and lists its options" {
+test "background lists its options" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        assert say(["--version"])?.out.trim() == bfits_bg.PROGRAM_VERSION
+        assert say(["--version"])?.out.trim() == "0.5.0"
         assert say(["--help"])?.out.contains("background")
         let help = say(["background", "--help"])?
         assert help.code == 0

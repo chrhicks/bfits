@@ -1,0 +1,50 @@
+namespace bfits_solve
+
+pub fn copy_header(cards: [Card], metadata: Metadata, frame: Frame, solution: Solution) -> std.bytes.Bytes {
+    let out = HeaderWriter.new()
+    out.logical("SIMPLE", true)
+    out.number("BITPIX", match frame.samples { .Float => "-32", .Whole => "16" })
+    out.whole("NAXIS", frame.axes)
+    out.whole("NAXIS1", frame.width)
+    out.whole("NAXIS2", frame.height)
+    if frame.axes == 3 { out.whole("NAXIS3", frame.planes) }
+    out.logical("EXTEND", true)
+    for list in [layout_cards(cards), metadata.cards.clone()] {
+        for card in list {
+            match card.value {
+                .Number(text) => out.number(card.name, text),
+                .Text(text) => out.text(card.name, text),
+                _ => {},
+            }
+        }
+    }
+    write_position(solution, mut out)
+    HeaderWriter.finish(move out)
+}
+
+pub fn position_file(solution: Solution) -> std.bytes.Bytes {
+    let out = HeaderWriter.new()
+    out.logical("SIMPLE", true)
+    out.number("BITPIX", "8")
+    out.whole("NAXIS", 0)
+    out.logical("EXTEND", true)
+    out.whole("IMAGEW", solution.width)
+    out.whole("IMAGEH", solution.height)
+    write_position(solution, mut out)
+    HeaderWriter.finish(move out)
+}
+
+pub fn write_copy(path: str, head: [u8], pixels: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(path), mode)?
+    try {
+        std.sys.AtomicFile.write_all(out, head)?
+        std.sys.AtomicFile.write_all(out, pixels)?
+        std.sys.AtomicFile.write_all(out, Vec.filled<u8>(padding_after(pixels.len()), 0))?
+    } catch {
+        e => {
+            std.sys.AtomicFile.abort(move out)
+            fail e
+        },
+    }
+    std.sys.AtomicFile.commit(move out)?
+}

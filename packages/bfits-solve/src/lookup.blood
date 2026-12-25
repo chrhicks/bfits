@@ -1,0 +1,71 @@
+namespace bfits_solve
+
+const SQUARE_PIXELS: f64 = 32.0
+
+pub struct StarMap {
+    stars: Vec<Flat>
+    half_width: f64
+    half_height: f64
+    across: u64
+    down: u64
+    start: Vec<u32>
+    entry: Vec<u32>
+}
+
+pub fn centred(stars: [Star], frame: Frame) -> Vec<Flat> {
+    let middle_x = (frame.width.to_f64() - 1.0) / 2.0
+    let middle_y = (frame.height.to_f64() - 1.0) / 2.0
+    let flats: Vec<Flat> = []
+    for star in stars { flats.push(Flat { x: star.x - middle_x, y: star.y - middle_y }) }
+    flats
+}
+
+pub fn star_map(stars: Vec<Flat>, half_width: f64, half_height: f64) -> StarMap {
+    let across = (2.0 * half_width / SQUARE_PIXELS).to_u64() + 1
+    let down = (2.0 * half_height / SQUARE_PIXELS).to_u64() + 1
+    let start = Vec.filled<u32>(across * down + 1, 0)
+    let square = Vec.filled<u64>(stars.len(), 0)
+    for i in 0..stars.len() {
+        square[i] = ((stars[i].y + half_height) / SQUARE_PIXELS).to_u64() * across + ((stars[i].x + half_width) / SQUARE_PIXELS).to_u64()
+        start[square[i] + 1] += 1
+    }
+    for i in 0..across * down { start[i + 1] += start[i] }
+    let next = start.clone()
+    let entry = Vec.filled<u32>(stars.len(), 0)
+    for i in 0..stars.len() {
+        entry[next[square[i]].to_u64()] = i.to_u32()
+        next[square[i]] += 1
+    }
+    StarMap { stars: stars.clone(), half_width, half_height, across, down, start, entry }
+}
+
+@derive(Copy)
+pub struct Nearest {
+    star: u64
+    square: f64
+}
+
+pub fn StarMap.nearest(map: StarMap, p: Flat, radius: f64) -> Option<Nearest> {
+    let left = ((p.x - radius + map.half_width) / SQUARE_PIXELS).to_u64()
+    let right = std.num.min(((p.x + radius + map.half_width) / SQUARE_PIXELS).to_u64(), map.across - 1)
+    let top = ((p.y - radius + map.half_height) / SQUARE_PIXELS).to_u64()
+    let bottom = std.num.min(((p.y + radius + map.half_height) / SQUARE_PIXELS).to_u64(), map.down - 1)
+    let closest = radius * radius
+    let found: Option<Nearest> = .None
+    if left > right { return found }
+    for row in top..bottom + 1 {
+        for i in map.start[row * map.across + left]..map.start[row * map.across + right + 1] {
+            let star = map.entry[i.to_u64()].to_u64()
+            let dx = map.stars[star].x - p.x
+            let dy = map.stars[star].y - p.y
+            let square = dx * dx + dy * dy
+            if square < closest {
+                closest = square
+                found = .Some(Nearest { star, square })
+            }
+        }
+    }
+    found
+}
+
+pub fn StarMap.shows(map: StarMap, p: Flat, edge: f64) -> bool { p.x.abs() < map.half_width - edge && p.y.abs() < map.half_height - edge }

@@ -1,0 +1,292 @@
+namespace bfits_solve
+
+const SHOT: Shot = Shot { ra_degrees: 150.0, dec_degrees: 12.0, height_degrees: 2.5, distortion: 0.004 }
+
+priv fn planted() -> ExtraCards {
+    ExtraCards {
+        texts: [
+            ("INSTRUME", "Example Cam"), ("OBJECT", "M 42"), ("FILTER", "Ha/OIII"), ("BAYERPAT", "RGGB"), ("ROWORDER", "TOP-DOWN"), ("OBSERVER", "Planted Person"), ("DATE-OBS", "2020-01-01T03:00:00"),
+            ("OBJCTRA", "10 00 48"), ("OBJCTDEC", "+12 06 00"), ("CTYPE1", "RA---ZPN"), ("CTYPE2", "DEC--ZPN"), ("TELESCOP", "Planted Mount"),
+        ],
+        numbers: [
+            ("RA", "150.2"), ("DEC", "12.1"), ("SITELAT", "33.45"), ("SITELONG", "-112.07"), ("EXPTIME", "300.0"), ("GAIN", "100"), ("XPIXSZ", "4"), ("FOCALLEN", "55"),
+            ("CRVAL1", "1.5"), ("CDELT1", "0.25"), ("CROTA2", "7.5"), ("PV2_1", "3.5"), ("A_ORDER", "2"), ("A_2_0", "0.125"),
+        ],
+    }
+}
+
+priv fn without_times(text: str) -> str {
+    let kept = ""
+    let rest = text.clone()
+    for name in ["\"requestedThreads\"", "\"notes\""] {
+        let parts = rest.split(name)
+        if name == "\"notes\"" { kept.push(parts[1]) } else {
+            kept.push(parts[0])
+            rest = parts[1].clone()
+        }
+    }
+    kept
+}
+
+test "a solved picture is copied with its position and without private cards" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_made_sky("$base/sky")?
+        let input = stored(made_field("$base/sky", SHOT)?, .Unsigned, planted())
+        std.sys.Fs.write("$base/in.fits", input)?
+        let answer = answer_to(["$base/in.fits", "--catalog", "$base/sky", "--out", "$base/out.fits", "--wcs", "$base/out.wcs", "--json", "$base/out.json"])?
+        assert answer.code == EXIT_SOLVED && answer.out.is_empty()
+        assert std.sys.Fs.read("$base/in.fits")? == input
+        let copy = std.sys.Fs.read("$base/out.fits")?
+        let position = std.sys.Fs.read("$base/out.wcs")?
+        let text = std.sys.Fs.read_text("$base/out.json")?
+        let report = std.json.decode_value_bytes(std.bytes.of_str(text), 16)?
+        let header = read_header(copy)?
+        let frame = read_frame(header, copy.len())?
+        let before = read_frame(read_header(input)?, input.len())?
+        assert copy[frame.data_at..frame.data_at + frame.data_bytes()] == input[before.data_at..before.data_at + before.data_bytes()]
+        assert copy.len() == frame.data_at + frame.data_bytes() + padding_after(frame.data_bytes()) && position.len() % BLOCK_BYTES == 0
+        for card in [("INSTRUME", "Example Cam"), ("OBJECT", "M 42"), ("FILTER", "Ha/OIII"), ("BAYERPAT", "RGGB"), ("ROWORDER", "TOP-DOWN"), ("CTYPE1", "RA---TAN-SIP"), ("CTYPE2", "DEC--TAN-SIP"), ("PROGRAM", "bfits 0.5.0")] { assert card_text(header.cards, card.0) == Option.Some(card.1.clone()) }
+        for card in [("BZERO", 32768.0f64), ("EXPTIME", 300.0), ("GAIN", 100.0), ("FOCALLEN", 55.0)] { assert card_number(header.cards, card.0) == Option.Some(card.1) }
+        for gone in ["RA", "DEC", "OBJCTRA", "OBJCTDEC", "SITELAT", "SITELONG", "OBSERVER", "DATE-OBS", "TELESCOP", "CDELT1", "CROTA2", "PV2_1"] { assert find_card(header.cards, gone).is_none() }
+        let names = Set.new<str>()
+        for card in header.cards {
+            if card.name != "HISTORY" { assert names.insert(card.name.clone()) }
+        }
+        for file in [copy[0..header.data_at].clone(), position.clone(), std.bytes.of_str(text).clone(), std.bytes.of_str(answer.err).clone()] {
+            let shown = file.to_str()?
+            for secret in ["Planted", "33.45", "112.07", "2020-01", "150.2", "10 00 48", base.clone()] { assert !shown.contains(secret) }
+        }
+        assert miss_arcseconds(report, SHOT)? < 3.0
+        assert report.get("projection")? is .Str(projection) && projection == "TAN-SIP"
+        for pair in [("crval1", "CRVAL1"), ("crval2", "CRVAL2"), ("crpix1", "CRPIX1"), ("crpix2", "CRPIX2"), ("cd1_1", "CD1_1"), ("cd1_2", "CD1_2"), ("cd2_1", "CD2_1"), ("cd2_2", "CD2_2")] {
+            assert Option.Some(number_at(report, pair.0)?) == card_number(header.cards, pair.1)
+            assert card_number(read_header(position)?.cards, pair.1) == card_number(header.cards, pair.1)
+        }
+        assert Option.Some(number_at(report.get("sip")?.get("a")?, "3_0")?) == card_number(header.cards, "A_3_0")
+        assert number_at(report, "logOdds")? > 12.0
+
+        let again = answer_to(["$base/out.fits", "--catalog", "$base/sky", "--fov", "2.5", "-o", "$base/again.fits"])?
+        assert again.code == EXIT_SOLVED
+        assert miss_arcseconds(again.report()?, SHOT)? < 3.0
+        assert std.sys.Fs.read("$base/again.fits")?.len() == copy.len()
+    }
+}
+
+test "tan and tan-sip can both be chosen" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_made_sky("$base/sky")?
+        std.sys.Fs.write("$base/in.fits", stored(made_field("$base/sky", SHOT)?, .Colour, ExtraCards {}))?
+        let rms: Vec<f64> = []
+        for way in [("tan", "TAN"), ("tan-sip", "TAN-SIP")] {
+            let answer = answer_to(["$base/in.fits", "--catalog", "$base/sky", "--projection", way.0.clone(), "--wcs", "$base/${way.0}.wcs"])?
+            assert answer.code == EXIT_SOLVED
+            let report = answer.report()?
+            let cards = read_header(std.sys.Fs.read("$base/${way.0}.wcs")?)?.cards
+            assert report.get("projection")? is .Str(name) && name == way.1
+            assert card_text(cards, "CTYPE1") == Option.Some("RA---${way.1}") && card_text(cards, "CTYPE2") == Option.Some("DEC--${way.1}")
+            assert find_card(cards, "A_ORDER").is_some() == (way.0 == "tan-sip")
+            rms.push(number_at(report, "rmsPixels")?)
+        }
+        assert rms[1] < 0.2 && rms[0] > 2.0 * rms[1]
+    }
+}
+
+test "the same bytes come out for 1, 4 and 8 threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_made_sky("$base/sky")?
+        let canvas = made_field("$base/sky", SHOT)?
+        for storage in [Storage.Unsigned, Storage.Colour] {
+            std.sys.Fs.write("$base/in.fits", stored(canvas, storage, ExtraCards {}))?
+            let first: Option<(Vec<u8>, Vec<u8>, str)> = .None
+            for threads in ["1", "3", "4", "8"] {
+                let answer = answer_to(["$base/in.fits", "--catalog", "$base/sky", "--threads", threads.clone(), "--out", "$base/out.fits", "--wcs", "$base/out.wcs", "--overwrite"])?
+                assert answer.code == EXIT_SOLVED
+                let made = (std.sys.Fs.read("$base/out.fits")?, std.sys.Fs.read("$base/out.wcs")?, without_times(answer.out))
+                if first is .Some(before) { assert before.0 == made.0 && before.1 == made.1 && before.2 == made.2 } else { first = .Some(made) }
+            }
+        }
+    }
+}
+
+test "a missed hint falls back to the whole sky only without a radius" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_made_sky("$base/sky")?
+        std.sys.Fs.write("$base/in.fits", stored(made_field("$base/sky", SHOT)?, .Unsigned, ExtraCards {}))?
+        let near = answer_to(["$base/in.fits", "--catalog", "$base/sky", "--ra", "151", "--dec", "12"])?
+        assert near.code == EXIT_SOLVED && near.report()?.get("search")?.get("wholeSky")? is .Bool(false)
+        let far = answer_to(["$base/in.fits", "--catalog", "$base/sky", "--ra", "300", "--dec", "-40"])?
+        assert far.code == EXIT_SOLVED && far.report()?.get("search")?.get("wholeSky")? is .Bool(true)
+        assert miss_arcseconds(far.report()?, SHOT)? < 3.0
+        let held = answer_to(["$base/in.fits", "--catalog", "$base/sky", "--ra", "300", "--dec", "-40", "--radius", "15"])?
+        assert held.code == EXIT_UNSOLVED && held.report()?.get("search")?.get("wholeSky")? is .Bool(false)
+        let beside = answer_to(["$base/in.fits", "--catalog", "$base/sky", "--ra", "150", "--dec", "13", "--radius", "0.9"])?
+        assert beside.code == EXIT_UNSOLVED
+        assert beside.report()?.get("reason")? is .Str(reason) && reason == "outsideLimits"
+        let inside = answer_to(["$base/in.fits", "--catalog", "$base/sky", "--ra", "150", "--dec", "13", "--radius", "1.1"])?
+        assert inside.code == EXIT_SOLVED
+        for range in [("2.0", "2.45"), ("2.55", "2.7")] {
+            let narrow = answer_to(["$base/in.fits", "--catalog", "$base/sky", "--fov-min", range.0.clone(), "--fov-max", range.1.clone(), "--wcs", "$base/no.wcs"])?
+            assert narrow.code == EXIT_UNSOLVED && !std.sys.Fs.exists("$base/no.wcs")?
+            assert narrow.report()?.get("reason")? is .Str(why) && why == "outsideLimits"
+        }
+        assert answer_to(["$base/in.fits", "--catalog", "$base/sky", "--fov-min", "2.4", "--fov-max", "2.6"])?.code == EXIT_SOLVED
+    }
+}
+
+test "unsafe paths and bad inputs end with code 2 and write nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_made_sky("$base/sky")?
+        std.sys.Fs.create_dir("$base/partial")?
+        std.sys.Fs.write("$base/partial/d05_0101.1476", std.bytes.of_str("x"))?
+        let input = stored(quiet_canvas(200, 150, 1), .Unsigned, ExtraCards {})
+        std.sys.Fs.write("$base/in.fits", input)?
+        std.sys.Fs.write("$base/taken.fits", std.bytes.of_str("old"))?
+        let extended = input.clone()
+        for _ in 0..BLOCK_BYTES { extended.push(' ') }
+        std.sys.Fs.write("$base/extended.fits", extended)?
+        let flat = input.clone()
+        flat[2 * CARD_BYTES + 29] = '1'
+        std.sys.Fs.write("$base/flat.fits", flat)?
+        std.sys.Fs.symlink("$base/in.fits", "$base/link.fits")?
+        std.sys.Fs.symlink("$base/nowhere", "$base/dangling.fits")?
+        let entries = std.sys.Fs.list(base)?.len()
+        let refused: Vec<(str, str)> = [
+            ("in.fits --catalog sky --out in.fits --overwrite", "--out is the input file"),
+            ("in.fits --catalog sky --out link.fits --overwrite", "--out is the input file"),
+            ("in.fits --catalog sky --wcs in.fits --overwrite", "--wcs is the input file"),
+            ("in.fits --catalog sky --json link.fits --overwrite", "--json is the input file"),
+            ("in.fits --catalog sky --out taken.fits", "the --out file already exists"),
+            ("in.fits --catalog sky --wcs taken.fits", "the --wcs file already exists"),
+            ("in.fits --catalog sky --out new.fits --wcs new.fits", "--out and --wcs are the same file"),
+            ("in.fits --catalog sky --out new.fits --json sky/../new.fits", "--out and --json are the same file"),
+            ("in.fits --catalog sky --out missing/new.fits", "the folder for --out does not exist"),
+            ("in.fits --catalog sky --out dangling.fits --overwrite", "a link that points to nothing"),
+            ("in.fits --catalog sky --out sky/new.fits", "inside the catalogue folder"),
+            ("in.fits --catalog sky --json sky/d05_0101.1476 --overwrite", "inside the catalogue folder"),
+            ("in.fits --catalog missing", "the --catalog folder does not exist"),
+            ("in.fits --catalog partial", "1475 of 1476"),
+            ("in.fits", "BFITS_CATALOG"),
+            ("in.fits --catalog sky --radius 5", "--radius needs a search centre"),
+            ("extended.fits --catalog sky --out new.fits", "more data after its first picture"),
+            ("flat.fits --catalog sky", "NAXIS"),
+            ("taken.fits --catalog sky", "FITS"),
+        ]
+        for way in refused {
+            let words: Vec<str> = []
+            for word in way.0.split(" ") { words.push(if word.starts_with("-") || word == "5" { word.clone() } else { "$base/$word" }) }
+            let answer = answer_to(words)?
+            assert answer.code == EXIT_REFUSED
+            assert answer.err.contains(way.1) && !answer.err.contains(base) && answer.out.is_empty()
+        }
+        assert answer_to(["$base/in.fits", "--catalog", "$base/sky", "--out", "-"])?.err.contains("Only --json writes to stdout")
+        assert (try cli.parse<Solve>(["in.fits", "--out", "a", "--output", "b"])) is .Err(_)
+        assert (try cli.parse<Solve>(["in.fits", "-o", "a", "--out", "b"])) is .Err(_)
+        assert std.sys.Fs.list(base)?.len() == entries
+        assert std.sys.Fs.read("$base/in.fits")? == input && std.sys.Fs.read_text("$base/taken.fits")? == "old"
+        assert answer_to(["$base/absent.fits", "--catalog", "$base/sky"])?.code == EXIT_FAILED
+    }
+}
+
+test "a catalogue file that is broken or can't be read stops the search" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_made_sky("$base/sky")?
+        std.sys.Fs.write("$base/in.fits", stored(made_field("$base/sky", SHOT)?, .Unsigned, ExtraCards {}))?
+        std.sys.Fs.write("$base/sky/d05_0101.1476", std.bytes.of_str("not a star file"))?
+        let broken = answer_to(["$base/in.fits", "--catalog", "$base/sky", "--wcs", "$base/no.wcs"])?
+        assert broken.code == EXIT_REFUSED && broken.err.contains("d05_0101.1476") && broken.out.is_empty()
+        std.sys.Fs.remove("$base/sky/d05_0101.1476")?
+        std.sys.Fs.create_dir("$base/sky/d05_0101.1476")?
+        let unread = answer_to(["$base/in.fits", "--catalog", "$base/sky", "--wcs", "$base/no.wcs"])?
+        assert unread.code == EXIT_FAILED && unread.err.contains("d05_0101.1476") && unread.out.is_empty()
+        assert !std.sys.Fs.exists("$base/no.wcs")?
+    }
+}
+
+test "the catalogue folder can come from the environment" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_made_sky("$base/sky")?
+        std.sys.Fs.write("$base/in.fits", stored(made_field("$base/sky", SHOT)?, .Unsigned, ExtraCards {}))?
+        let vars = std.sys.EnvMap.from([(CATALOGUE_VARIABLE, "$base/sky")])?
+        let options = cli.parse<Solve>(["$base/in.fits"])?
+        provide { std.sys.Stdio.Capture, std.sys.Env.Fixed(move vars) } { assert run_solve(options) == EXIT_SOLVED }
+    }
+}
+
+priv fn overwrite_answer(input: str, option: str, output: str, catalogue: str) -> Answer needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.Malformed, cli.Usage } {
+    answer_to([input.clone(), "--catalog", catalogue.clone(), option.clone(), output.clone(), "--overwrite"])?
+}
+
+test "files beside the input are never replaced, under any name" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let sky = "$base/sky"
+        write_made_sky(sky)?
+        for made in ["real", "links", "far"] { std.sys.Fs.create_dir("$base/$made")? }
+        std.sys.Fs.write("$base/real/in.fits", stored(made_field(sky, SHOT)?, .Unsigned, ExtraCards {}))?
+        std.sys.Fs.symlink("$base/real/in.fits", "$base/links/as.fits")?
+        std.sys.Fs.symlink("$base/real", "$base/folder")?
+        for ending in ["json", "stats.json", "png"] {
+            let beside = "$base/real/in.fits.$ending"
+            let linked = "$base/links/as.fits.$ending"
+            let kept = "$base/far/kept.$ending"
+            std.sys.Fs.write(beside, std.bytes.of_str("beside $ending"))?
+            std.sys.Fs.write(kept, std.bytes.of_str("kept $ending"))?
+            std.sys.Fs.symlink(kept, linked)?
+            std.sys.Fs.symlink(beside, "$base/far/to.$ending")?
+            for option in ["--out", "--wcs", "--json"] {
+                for output in [beside.clone(), "$base/folder/in.fits.$ending", "$base/links/../real/in.fits.$ending", "$base/real/missing/../in.fits.$ending", "$base/missing/../real/in.fits.$ending", "$base/far/to.$ending"] {
+                    assert overwrite_answer("$base/real/in.fits", option, output, sky)?.code == EXIT_REFUSED
+                }
+                for output in [beside.clone(), linked.clone(), kept.clone(), "$base/far/to.$ending"] {
+                    let answer = overwrite_answer("$base/links/as.fits", option, output, sky)?
+                    assert answer.code == EXIT_REFUSED
+                    assert answer.err.contains("$option is a .$ending file beside the input") && !answer.err.contains(base) && answer.out.is_empty()
+                }
+            }
+            assert std.sys.Fs.read_text(beside)? == "beside $ending"
+            assert std.sys.Fs.read_text(kept)? == "kept $ending"
+            assert std.sys.Fs.read_link(linked)? == kept
+        }
+        assert std.sys.Fs.list("$base/real")?.len() == 4 && std.sys.Fs.list("$base/links")?.len() == 4 && std.sys.Fs.list("$base/far")?.len() == 6
+    }
+}
+
+test "a file beside the input is refused before it exists, other names are free" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_made_sky("$base/sky")?
+        std.sys.Fs.write("$base/in.fits", stored(made_field("$base/sky", SHOT)?, .Unsigned, ExtraCards {}))?
+        for ending in ["json", "stats.json", "png"] {
+            for option in ["--out", "--wcs", "--json"] {
+                assert overwrite_answer("$base/in.fits", option, "$base/in.fits.$ending", "$base/sky")?.code == EXIT_REFUSED
+            }
+            assert !std.sys.Fs.exists("$base/in.fits.$ending")?
+        }
+        for name in ["in.fits.solve.json", "in.json", "other.fits.json"] { assert overwrite_answer("$base/in.fits", "--json", "$base/$name", "$base/sky")?.code == EXIT_SOLVED }
+    }
+}

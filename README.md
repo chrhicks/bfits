@@ -2,7 +2,8 @@
 
 Astrophotography FITS processing in [Blood](https://github.com/anomalyco/blood):
 frame measurement, stretched previews, calibrated deep-sky stacking, full-resolution
-incremental live stacking, and sky background extraction in one native binary.
+incremental live stacking, sky background extraction, and plate solving in one native
+binary.
 No daemon, no temporary FITS files, and no external imaging dependencies.
 
 ## Build
@@ -10,11 +11,10 @@ No daemon, no temporary FITS files, and no external imaging dependencies.
 Requires `blood` `0.0.20` (and its bundled `image` package).
 
 ```sh
-# Check, lint, and run all 243 release tests across the workspace
+# Check, lint, and run all 314 release tests across the workspace
 blood check
-blood lint src/*.blood packages/bfits-bg/src/*.blood
+blood lint src/*.blood packages/bfits-bg/src/*.blood packages/bfits-solve/src/*.blood
 blood test --release
-(cd packages/bfits-bg && blood test --release)
 
 # Build the release binary
 blood build bfits.main -o bfits --opt 3 --lto thin
@@ -132,6 +132,25 @@ bfits background stack.fit --mode uneven --out flat.fit --overwrite \
 - `--sky-level neutralize|preserve` either brings RGB channels to one sky level (default `neutralize`) or preserves each channel's own level.
 - `-o`, `--out`, and `--output` all name the destination FITS path. Existing outputs are refused unless `--overwrite` is passed; the input file is never overwritten.
 
+### `solve`
+
+Find where on the sky a picture points, from its stars alone. Works on raw 16-bit
+frames and 32-bit float stacks, with or without coordinates in the header:
+
+```sh
+export BFITS_CATALOG=/path/to/catalogue
+bfits solve light_001.fits --json light_001.solve.json
+bfits solve stack.fit --out stack-solved.fit --wcs stack.wcs --overwrite
+bfits solve stack.fit --ra 23.46 --dec 30.64 --radius 5 --fov 2.24
+```
+
+- `--catalog <DIR>` (or `BFITS_CATALOG`) names a folder with the 1,476 `d05_*.1476` star files. They are read directly; there is no index to build.
+- `--ra`, `--dec` and `--fov` narrow the search, and are taken from the header when absent. Without `--radius`, a search that finds nothing within 15° goes on over the whole sky. `--radius`, `--fov`, `--fov-min` and `--fov-max` are strict limits on the answer.
+- `--projection tan-sip` (default) writes third-order lens distortion terms; `tan` writes a plain gnomonic position for programs that can't read them.
+- `-o`, `--out`, and `--output` write a copy with the same pixels and the position cards, without site, observer, date or mount cards.
+- Fields from 0.3° to 15° high are supported.
+- Exit codes: `0` solved, `3` no position found, `2` bad arguments, paths, picture or catalogue, `1` reading or writing failed.
+
 ## Performance
 
 Measured on 8-core x86-64 Linux (Ryzen 7 3800X, 8 threads, warm filesystem
@@ -147,22 +166,26 @@ float RGB stacks:
 | `livestack serve` (1 incoming frame, full `6248 × 4176`) | 217 ms | 547 MiB | 0 | Add + overview + crop; 2.4 ms 512² 1:1 crop |
 | `livestack serve` (1 incoming frame, `--accumulate-bin 4`) | 109 ms | 133 MiB | 0 | — |
 | `background` (`gradient` / `uneven`, 313 MB float32 RGB) | 0.77–0.92 s | 328 MiB | 0 | Streaming atomic output |
+| `solve` (1 raw frame, hinted TAN-SIP / TAN) | 39 / 34 ms | 94 MiB | 0 | 51/51 solved; 0.25 px corner error |
+| `solve` (313 MB float32 RGB stack, blind) | 107 ms | 350 MiB | 0 | 0.25–0.35″ RMS; 204 ms with `--out` |
 
 ## Input, output, and safety
 
 - **Frame & stack inputs:** uncompressed 16-bit unsigned integer FITS (`BITPIX=16`, `BZERO=32768`) with `RGGB`, `BGGR`, `GRBG`, or `GBRG` Bayer pattern, up to 2³² − 1 pixels.
-- **Stack output & `background` I/O:** 32-bit float FITS (`BITPIX=-32`, `NAXIS=3` RGB or `NAXIS=2` mono for `background`), `ROWORDER='TOP-DOWN'`, finite values only (no `NaN` or `Inf`). Site/observer metadata cards are not copied into `background` outputs.
+- **Stack output & `background` I/O:** 32-bit float FITS (`BITPIX=-32`, `NAXIS=3` RGB or `NAXIS=2` mono for `background`), `ROWORDER='TOP-DOWN'`, finite values only (no `NaN` or `Inf`). Site/observer metadata cards are not copied into `background` or `solve` outputs.
+- **`solve` input:** 16-bit integer (signed or unsigned, any `BZERO`/`BSCALE`, `BLANK`) or 32-bit float FITS, 1 or 3 planes.
 - **Path safety:** every command canonicalizes paths and refuses to overwrite input frames, sidecars beside inputs, or colliding outputs. Output files are written atomically via temporary sibling files and renamed on completion.
-- **Determinism:** `analyze`, `stack`, `livestack`, and `background` produce byte-identical outputs across `--threads` counts (`1`, `4`, `8`).
+- **Determinism:** `analyze`, `stack`, `livestack`, `background`, and `solve` produce byte-identical outputs across `--threads` counts (`1`, `4`, `8`).
 
 ## Workspace
 
-The repository is a two-package Blood workspace (`workspace.blood`) with no
+The repository is a three-package Blood workspace (`workspace.blood`) with no
 external runtime dependencies beyond Blood's standard library and `image`
 package:
 
 - `src/` — root `bfits` package (`analyze`, `preview`, `batch`, `stack`, `livestack`, CLI dispatch, FITS I/O, calibration, registration, warping, Winsorized clipping, and tests).
 - `packages/bfits-bg/` — standalone `bfits_bg` library and CLI package wired into `bfits background` (`bfits_bg.run_background`), usable independently inside any Blood workspace.
+- `packages/bfits-solve/` — standalone `bfits_solve` plate solver, wired into `bfits solve` (`bfits_solve.run_solve`).
 
 ## License
 

@@ -1,0 +1,130 @@
+namespace bfits_solve
+
+pub const FORWARD_ORDER: u64 = 3
+pub const INVERSE_ORDER: u64 = 5
+pub const INVERSE_TERMS: u64 = 20
+const GRID_POINTS: u64 = 33
+
+@derive(Copy)
+pub struct SipTerm {
+    x_power: u64
+    y_power: u64
+    on_x: f64
+    on_y: f64
+}
+
+pub struct Sip {
+    forward: Vec<SipTerm>
+    inverse: Vec<SipTerm>
+    inverse_error_pixels: f64
+}
+
+priv fn exponents(least: u64, most: u64) -> Vec<(u64, u64)> {
+    let pairs: Vec<(u64, u64)> = []
+    for total in least..most + 1 {
+        for down in 0..total + 1 { pairs.push((total - down, down)) }
+    }
+    pairs
+}
+
+priv fn raised(value: f64, power: u64) -> f64 {
+    let product = 1.0
+    for _ in 0..power { product *= value }
+    product
+}
+
+priv fn grid_pixels(half_width: f64, half_height: f64) -> Vec<Flat> {
+    let points: Vec<Flat> = []
+    let last = (GRID_POINTS - 1).to_f64()
+    for row in 0..GRID_POINTS {
+        for column in 0..GRID_POINTS { points.push(Flat { x: half_width * (2.0 * column.to_f64() / last - 1.0), y: half_height * (2.0 * row.to_f64() / last - 1.0) }) }
+    }
+    points
+}
+
+pub fn keeps_orientation(wcs: Wcs, half_width: f64, half_height: f64) -> bool {
+    let sign = wcs.determinant()
+    for p in grid_pixels(half_width, half_height) {
+        let x = p.x / wcs.scale
+        let y = p.y / wcs.scale
+        let by_x: [f64; 10] = [0.0, 1.0, 0.0, 2.0 * x, y, 0.0, 3.0 * x * x, 2.0 * x * y, y * y, 0.0]
+        let by_y: [f64; 10] = [0.0, 0.0, 1.0, 0.0, x, 2.0 * y, 0.0, x * x, 2.0 * x * y, 3.0 * y * y]
+        let xx = 0.0
+        let xy = 0.0
+        let yx = 0.0
+        let yy = 0.0
+        for a in 1..wcs.terms {
+            xx += wcs.xi[a] * by_x[a]
+            xy += wcs.xi[a] * by_y[a]
+            yx += wcs.eta[a] * by_x[a]
+            yy += wcs.eta[a] * by_y[a]
+        }
+        if !((xx * yy - xy * yx) * sign > 0.0) { return false }
+    }
+    true
+}
+
+pub fn sip_of(wcs: Wcs, half_width: f64, half_height: f64) -> Option<Sip> {
+    let forward: Vec<SipTerm> = []
+    let powers_of = exponents(0, FORWARD_ORDER)
+    for a in LINEAR_TERMS..CUBIC_TERMS {
+        let (x_power, y_power) = powers_of[a]
+        let shrink = raised(wcs.scale, x_power + y_power)
+        forward.push(SipTerm {
+            x_power,
+            y_power,
+            on_x: (wcs.inverse[0] * wcs.xi[a] + wcs.inverse[1] * wcs.eta[a]) / shrink,
+            on_y: (wcs.inverse[2] * wcs.xi[a] + wcs.inverse[3] * wcs.eta[a]) / shrink,
+        })
+    }
+    let back = exponents(1, INVERSE_ORDER)
+    let matrix = Vec.filled<f64>(INVERSE_TERMS * INVERSE_TERMS, 0.0)
+    let on_x = Vec.filled<f64>(INVERSE_TERMS, 0.0)
+    let on_y = Vec.filled<f64>(INVERSE_TERMS, 0.0)
+    let rows: Vec<Vec<f64>> = []
+    let wanted: Vec<Flat> = []
+    for p in grid_pixels(half_width, half_height) {
+        let bent = wcs.plane(p)
+        let moved = Flat { x: wcs.inverse[0] * bent.x + wcs.inverse[1] * bent.y, y: wcs.inverse[2] * bent.x + wcs.inverse[3] * bent.y }
+        let row: Vec<f64> = []
+        for one in back { row.push(raised(moved.x / wcs.scale, one.0) * raised(moved.y / wcs.scale, one.1)) }
+        let offset = Flat { x: (p.x - moved.x) / wcs.scale, y: (p.y - moved.y) / wcs.scale }
+        for a in 0..INVERSE_TERMS {
+            for b in 0..a + 1 { matrix[a * INVERSE_TERMS + b] += row[a] * row[b] }
+            on_x[a] += row[a] * offset.x
+            on_y[a] += row[a] * offset.y
+        }
+        rows.push(row)
+        wanted.push(offset)
+    }
+    if !decompose(mut matrix, INVERSE_TERMS, INVERSE_TERMS) { return .None }
+    substitute(matrix, INVERSE_TERMS, INVERSE_TERMS, mut on_x)
+    substitute(matrix, INVERSE_TERMS, INVERSE_TERMS, mut on_y)
+    let worst = 0.0
+    for i in 0..rows.len() {
+        let dx = -wanted[i].x
+        let dy = -wanted[i].y
+        for a in 0..INVERSE_TERMS {
+            dx += rows[i][a] * on_x[a]
+            dy += rows[i][a] * on_y[a]
+        }
+        let miss = wcs.scale * (dx * dx + dy * dy).sqrt()
+        if !(miss <= worst) { worst = miss }
+    }
+    let inverse: Vec<SipTerm> = []
+    for a in 0..INVERSE_TERMS {
+        let (x_power, y_power) = back[a]
+        let shrink = raised(wcs.scale, x_power + y_power) / wcs.scale
+        inverse.push(SipTerm { x_power, y_power, on_x: on_x[a] / shrink, on_y: on_y[a] / shrink })
+    }
+    .Some(Sip { forward, inverse, inverse_error_pixels: worst })
+}
+
+pub fn Sip.is_finite(sip: Sip) -> bool {
+    for list in [sip.forward.clone(), sip.inverse.clone()] {
+        for term in list {
+            if !term.on_x.is_finite() || !term.on_y.is_finite() { return false }
+        }
+    }
+    sip.inverse_error_pixels.is_finite()
+}

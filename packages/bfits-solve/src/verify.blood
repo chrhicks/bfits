@@ -1,0 +1,94 @@
+namespace bfits_solve
+
+const DENSITY_NEIGHBOURS: u64 = 8
+const FAR: f64 = 1.0e30
+const TEST_ROUNDS: u64 = 4
+
+pub struct Sample {
+    stars: Vec<Flat>
+    density: Vec<f64>
+    half_width: f64
+    half_height: f64
+}
+
+pub fn density_sample(stars: Vec<Flat>, half_width: f64, half_height: f64) -> Sample {
+    let average = stars.len().to_f64() / (4.0 * half_width * half_height)
+    let density: Vec<f64> = []
+    for star in stars {
+        let closest: [f64; 9] = [FAR; 9]
+        for other in stars {
+            let dx = star.x - other.x
+            let dy = star.y - other.y
+            let square = dx * dx + dy * dy
+            if square >= closest[DENSITY_NEIGHBOURS] { continue }
+            let k = DENSITY_NEIGHBOURS
+            while k > 0 && closest[k - 1] > square {
+                closest[k] = closest[k - 1]
+                k -= 1
+            }
+            closest[k] = square
+        }
+        density.push(std.f64.max(average, DENSITY_NEIGHBOURS.to_f64() / (HALF_TURN * std.f64.max(closest[DENSITY_NEIGHBOURS], 1.0))))
+    }
+    Sample { stars: stars.clone(), density, half_width, half_height }
+}
+
+pub struct Verdict {
+    score: f64
+    wcs: Wcs
+    matched: u64
+}
+
+pub fn match_score(matched: u64, spent: f64, expected: f64, tried: u64) -> f64 {
+    let free = matched.to_f64() - spent
+    let evidence = if free > expected { (free * (free / expected).ln() - free + expected) / 10.0f64.ln() } else { 0.0 }
+    evidence - (TEST_ROUNDS.to_f64() * std.num.max(tried, 1).to_f64()).log10()
+}
+
+pub fn verify(start: Wcs, stars: [CatalogueStar], sample: Sample, tried: u64, config: Config) -> Option<Verdict> {
+    let short = 2.0 * std.f64.min(sample.half_width, sample.half_height)
+    let wcs = start
+    let best: Option<Verdict> = .None
+    for round in 0..TEST_ROUNDS {
+        let radius = std.f64.max(config.test_radius_pixels[round], config.test_radius_shares[round] * short)
+        let tangent = Tangent.at(wcs.middle)
+        let pairs: Vec<Pair> = []
+        let used = Vec.filled<bool>(sample.stars.len(), false)
+        let seen: u64 = 0
+        let matched: u64 = 0
+        let expected = 0.0
+        for star in stars {
+            if tangent.depth(star.direction) <= 0.0 { continue }
+            let p = wcs.pixel(tangent.flat(star.direction))
+            if !(p.x.abs() < sample.half_width - config.test_edge_pixels && p.y.abs() < sample.half_height - config.test_edge_pixels) { continue }
+            seen += 1
+            let closest = FAR
+            let nearest: u64 = 0
+            for i in 0..sample.stars.len() {
+                let dx = sample.stars[i].x - p.x
+                let dy = sample.stars[i].y - p.y
+                let square = dx * dx + dy * dy
+                if square < closest {
+                    closest = square
+                    nearest = i
+                }
+            }
+            expected += 1.0 - (-HALF_TURN * radius * radius * sample.density[nearest]).exp()
+            if closest < radius * radius {
+                pairs.push(Pair { direction: star.direction, pixel: sample.stars[nearest] })
+                if !used[nearest] {
+                    used[nearest] = true
+                    matched += 1
+                }
+            }
+            if seen == config.test_catalogue_stars { break }
+        }
+        if matched < config.test_matches_min { return best }
+        let score = match_score(matched, if wcs.terms > LINEAR_TERMS { config.cubic_matches_spent } else { config.linear_matches_spent }, expected, tried)
+        let terms = if matched >= config.test_cubic_matches_min { CUBIC_TERMS } else { LINEAR_TERMS }
+        let .Some(next) = fit_wcs(pairs, Vec.filled<f64>(pairs.len(), 1.0), terms, wcs.middle, wcs.scale) else { return best }
+        if !(best is .Some(held) && held.score >= score) { best = .Some(Verdict { score, wcs: next.clone(), matched }) }
+        wcs = next
+    }
+    best
+}

@@ -1,0 +1,193 @@
+namespace bfits_solve
+
+pub const TILE_BLOCKS: u64 = 32
+const TILE_SAMPLES: u64 = 256
+const SIGN_BIT: u32 = 0x8000
+const FOUR_SIGN_BITS: i32 = 131072
+const DEVIATION_TO_SIGMA: f32 = 1.4826
+
+pub struct Light {
+    width: u64
+    height: u64
+    values: Vec<f32>
+    has_holes: bool
+}
+
+@inline
+priv fn biased(line: [u8], at: u64) -> u32 { (line[at].to_u32() << 8 | line[at + 1].to_u32()) ^ SIGN_BIT }
+
+@overflow(wrap)
+priv fn add_whole(top: [u8], low: [u8], weight: f32, zero: f32, mut row: [f32]) {
+    for x in 0..row.len() {
+        let at = 4 * x
+        let sum = biased(top, at) + biased(top, at + 2) + biased(low, at) + biased(low, at + 2)
+        row[x] += (sum.to_i32() - FOUR_SIGN_BITS).to_f32() * weight + zero
+    }
+}
+
+@overflow(wrap)
+priv fn blank_whole(top: [u8], low: [u8], blank: u32, mut row: [f32]) {
+    for x in 0..row.len() {
+        let at = 4 * x
+        if biased(top, at) == blank || biased(top, at + 2) == blank || biased(low, at) == blank || biased(low, at + 2) == blank { row[x] = std.f32.NAN }
+    }
+}
+
+@inline
+priv fn float_at(line: [u8], at: u64) -> f32 {
+    std.f32.from_bits(line[at].to_u32() << 24 | line[at + 1].to_u32() << 16 | line[at + 2].to_u32() << 8 | line[at + 3].to_u32())
+}
+
+@overflow(wrap)
+priv fn add_float(line: [u8], weight: f32, zero: f32, mut row: [f32]) {
+    for x in 0..row.len() { row[x] += weight * (float_at(line, 8 * x) + float_at(line, 8 * x + 4)) + zero }
+}
+
+priv fn fill_row(file: [u8], frame: Frame, white: f64, y: u64, mut row: [f32]) {
+    let shares = (4 * frame.planes).to_f64()
+    for plane in 0..frame.planes {
+        let top = frame.row_of(file, plane, 2 * y)
+        let low = frame.row_of(file, plane, 2 * y + 1)
+        match frame.samples {
+            .Whole => add_whole(top, low, (frame.scale / shares).to_f32(), (frame.zero / frame.planes.to_f64()).to_f32(), mut row),
+            .Float => {
+                let weight = (white * frame.scale / shares).to_f32()
+                let zero = (white * frame.zero / (2 * frame.planes).to_f64()).to_f32()
+                add_float(top, weight, zero, mut row)
+                add_float(low, weight, zero, mut row)
+            },
+        }
+        if frame.blank is .Some(blank) && blank >= -32768 && blank <= 32767 { blank_whole(top, low, (blank + 32768).to_u32(), mut row) }
+    }
+}
+
+priv fn holds_hole(values: [f32]) -> bool {
+    for value in values {
+        if !value.is_finite() { return true }
+    }
+    false
+}
+
+pub fn share_of(count: u64, workers: u64) -> u64 { std.num.max((count + workers - 1) / workers, 1) }
+
+pub fn half_size(file: [u8], frame: Frame, config: Config, workers: u64) -> Light needs { std.tasks.Tasks } {
+    let width = frame.width / 2
+    let height = frame.height / 2
+    let values = Vec.filled<f32>(width * height, 0.0)
+    if values.is_empty() { return Light { width, height, values, has_holes: false } }
+    let rows = share_of(height, workers)
+    std.tasks.par_for_chunks_mut(mut values, rows * width) { index, mut part =>
+        std.slice.chunks_mut_each(mut part, width) { r, mut row => fill_row(file, frame, config.float_white_level, index * rows + r, mut row) }
+    }
+    let may_have_holes = frame.samples is .Float || frame.blank.is_some()
+    let has_holes = false
+    if may_have_holes {
+        let found = std.tasks.for_n_bounded(share_of(height, rows), workers) { i => holds_hole(values[i * rows * width..std.num.min((i + 1) * rows, height) * width]) }
+        for one in found { has_holes = has_holes || one }
+    }
+    Light { width, height, values, has_holes }
+}
+
+@derive(Copy)
+struct SkyTile {
+    level: f32
+    noise: f32
+    is_known: bool
+}
+
+pub struct SkyMesh {
+    across: u64
+    down: u64
+    level: Vec<f32>
+    noise: Vec<f32>
+}
+
+priv fn middle_of(sorted: [f32]) -> f32 { (sorted[(sorted.len() - 1) / 2] + sorted[sorted.len() / 2]) * 0.5 }
+
+priv fn tile_sky(light: Light, tile_x: u64, tile_y: u64, samples_min: u64, mut samples: Vec<f32>) -> SkyTile {
+    let count: u64 = 0
+    for y in 0..TILE_BLOCKS / 2 {
+        let at = (tile_y * TILE_BLOCKS + 2 * y + (y & 1)) * light.width + tile_x * TILE_BLOCKS
+        for x in 0..TILE_BLOCKS / 2 {
+            let value = light.values[at + 2 * x + (y >> 1 & 1)]
+            if light.has_holes && !value.is_finite() { continue }
+            samples[count] = value
+            count += 1
+        }
+    }
+    if count < samples_min { return SkyTile { level: 0.0, noise: 0.0, is_known: false } }
+    std.slice.sort_f32(mut samples.slice_mut(0, count))
+    let level = middle_of(samples[0..count])
+    for i in 0..count { samples[i] = (samples[i] - level).abs() }
+    std.slice.sort_f32(mut samples.slice_mut(0, count))
+    SkyTile { level, noise: DEVIATION_TO_SIGMA * middle_of(samples[0..count]), is_known: true }
+}
+
+priv fn fill_unknown(mut tiles: Vec<SkyTile>, floor: f32) -> bool {
+    let levels: Vec<f32> = []
+    let noises: Vec<f32> = []
+    for tile in tiles {
+        if !tile.is_known { continue }
+        levels.push(tile.level)
+        if tile.noise > floor { noises.push(tile.noise) }
+    }
+    if levels.is_empty() { return false }
+    std.slice.sort_f32(mut levels)
+    std.slice.sort_f32(mut noises)
+    let level = middle_of(levels)
+    let noise = if noises.is_empty() { floor } else { middle_of(noises) }
+    for i in 0..tiles.len() {
+        if !tiles[i].is_known { tiles[i].level = level }
+        if !(tiles[i].noise > floor) { tiles[i].noise = noise }
+    }
+    true
+}
+
+pub fn sky_mesh(light: Light, config: Config, workers: u64) -> Option<SkyMesh> needs { std.tasks.Tasks } {
+    let across = light.width / TILE_BLOCKS
+    let down = light.height / TILE_BLOCKS
+    if across == 0 || down == 0 { return .None }
+    let tiles = Vec.filled<SkyTile>(across * down, SkyTile { level: 0.0, noise: 0.0, is_known: false })
+    let piece = across * share_of(down, workers)
+    std.tasks.par_for_chunks_mut(mut tiles, piece) { index, mut part =>
+        let samples = Vec.filled<f32>(TILE_SAMPLES, 0.0)
+        for i in 0..part.len() { part[i] = tile_sky(light, (index * piece + i) % across, (index * piece + i) / across, config.tile_samples_min, mut samples) }
+    }
+    if !fill_unknown(mut tiles, config.noise_floor) { return .None }
+    let level = Vec.filled<f32>(across * down, 0.0)
+    let noise = Vec.filled<f32>(across * down, 0.0)
+    for y in 0..down {
+        for x in 0..across {
+            let levels: [f32; 9] = [0.0; 9]
+            let noises: [f32; 9] = [0.0; 9]
+            for i in 0..9u64 {
+                let from_y = std.num.min(std.num.max(y + i / 3, 1) - 1, down - 1)
+                let from_x = std.num.min(std.num.max(x + i % 3, 1) - 1, across - 1)
+                levels[i] = tiles[from_y * across + from_x].level
+                noises[i] = tiles[from_y * across + from_x].noise
+            }
+            std.slice.sort_f32(mut levels)
+            std.slice.sort_f32(mut noises)
+            level[y * across + x] = levels[4]
+            noise[y * across + x] = noises[4]
+        }
+    }
+    .Some(SkyMesh { across, down, level, noise })
+}
+
+pub fn mesh_row(grid: [f32], mesh: SkyMesh, y: u64, mut line: [f32], mut knots: [f32]) {
+    let side = TILE_BLOCKS.to_f32()
+    let position = std.f32.min(std.f32.max((y.to_f32() + 0.5) / side - 0.5, 0.0), (mesh.down - 1).to_f32())
+    let above = position.to_u64()
+    let below = std.num.min(above + 1, mesh.down - 1)
+    let share = position - above.to_f32()
+    for i in 0..mesh.across { knots[i] = grid[above * mesh.across + i] * (1.0 - share) + grid[below * mesh.across + i] * share }
+    let half = TILE_BLOCKS / 2
+    for x in 0..std.num.min(half, line.len()) { line[x] = knots[0] }
+    for i in 0..mesh.across - 1 {
+        let step = (knots[i + 1] - knots[i]) / side
+        let from = half + TILE_BLOCKS * i
+        for k in 0..TILE_BLOCKS { line[from + k] = knots[i] + step * (k.to_f32() + 0.5) }
+    }
+    for x in half + TILE_BLOCKS * (mesh.across - 1)..line.len() { line[x] = knots[mesh.across - 1] }
+}

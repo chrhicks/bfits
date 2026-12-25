@@ -1,0 +1,71 @@
+namespace bfits_solve
+
+priv fn frame_from(numbers: Vec<(str, str)>) -> Result<Frame, Refusal> {
+    let out = HeaderWriter.new()
+    out.logical("SIMPLE", true)
+    for card in numbers { out.number(card.0, card.1) }
+    let bytes = HeaderWriter.finish(move out)
+    bytes.resize(BLOCK_BYTES + 100_000, 0)
+    let file = bytes.view_of()
+    try { read_frame(read_header(file)?, file.len())? }
+}
+
+test "whole and float pictures of one or three planes are read" {
+    let raw = frame_from([("BITPIX", "16"), ("NAXIS", "2"), ("NAXIS1", "50"), ("NAXIS2", "40"), ("BZERO", "32768"), ("BSCALE", "1")])?
+    assert raw.planes == 1 && raw.zero == 32768.0 && raw.scale == 1.0 && raw.samples is .Whole && raw.blank.is_none() && raw.data_bytes() == 4000
+    let signed = frame_from([("BITPIX", "16"), ("NAXIS", "3"), ("NAXIS1", "50"), ("NAXIS2", "40"), ("NAXIS3", "3"), ("BSCALE", "0.5"), ("BLANK", "-32768")])?
+    assert signed.planes == 3 && signed.zero == 0.0 && signed.scale == 0.5 && signed.blank == Option.Some(-32768) && signed.data_bytes() == 12000
+    let float = frame_from([("BITPIX", "-32"), ("NAXIS", "2"), ("NAXIS1", "50"), ("NAXIS2", "40"), ("BLANK", "7")])?
+    assert float.samples is .Float && float.blank.is_none() && float.data_bytes() == 8000
+}
+
+test "other shapes and scalings are refused" {
+    for bad in [("BITPIX", "8"), ("BITPIX", "32"), ("NAXIS", "1"), ("NAXIS", "4"), ("NAXIS1", "0"), ("NAXIS2", "-5"), ("BSCALE", "0")] {
+        let cards: Vec<(str, str)> = []
+        for good in [("BITPIX", "16"), ("NAXIS", "2"), ("NAXIS1", "50"), ("NAXIS2", "40"), ("BSCALE", "1")] { cards.push(if good.0 == bad.0 { (bad.0.clone(), bad.1.clone()) } else { (good.0.clone(), good.1.clone()) }) }
+        assert frame_from(cards) is .Err(_)
+    }
+    assert frame_from([("BITPIX", "16"), ("NAXIS", "3"), ("NAXIS1", "50"), ("NAXIS2", "40"), ("NAXIS3", "2")]) is .Err(_)
+    assert frame_from([("BITPIX", "16"), ("NAXIS", "2"), ("NAXIS1", "5000"), ("NAXIS2", "40")]) is .Err(_)
+}
+
+test "a number written to a card is read back unchanged" {
+    for value in [0.1f64, -8.58e-9, 3.0517578125e-5, 1.0e300, 359.99999999999994, -0.0005055123456789012] {
+        let out = HeaderWriter.new()
+        out.logical("SIMPLE", true)
+        out.real("CD1_1", value)
+        assert card_number(read_header(HeaderWriter.finish(move out))?.cards, "CD1_1") == Option.Some(value)
+    }
+}
+
+test "sizes that overflow are caught before any arithmetic on them" {
+    assert (try data_end(2880, 1 << 32, 1 << 32, 3)) is .Err(_)
+    assert (try data_end(2880, std.u64.MAX, 1, 1)) is .Err(_)
+    assert (try data_end(2880, 6248, 4176, 12)) == Result.Ok(313_102_656)
+}
+
+test "files that are not FITS are refused" {
+    assert (try read_header([])) is .Err(_)
+    let blank: Vec<u8> = Vec.filled(2880, ' ')
+    assert (try read_header(blank)) is .Err(_)
+    let binary: Vec<u8> = Vec.filled(2880, 7)
+    assert (try read_header(binary)) is .Err(_)
+}
+
+test "card values follow the FITS rules" {
+    assert card_value(std.bytes.of_str(" 'it''s  '  / note")) == CardValue.Text("it's")
+    assert card_value(std.bytes.of_str("   1.5D2 / note")) == CardValue.Number("1.5D2")
+    assert card_value(std.bytes.of_str("   T")) == CardValue.Logical(true)
+    assert card_value(std.bytes.of_str("   nonsense")) == CardValue.Unusable
+    assert card_value(std.bytes.of_str(" 'open")) == CardValue.Unusable
+    assert number_value("1.5D2") == Option.Some(150.0)
+    assert number_value("+2") == Option.Some(2.0)
+    assert number_value("nan").is_none()
+    assert number_value("").is_none()
+}
+
+test "ROWORDER is read without regard to case or outer spaces" {
+    for text in ["TOP-DOWN", "top-down", "Top-Down", " tOP-dOWN  "] { assert row_order_from(text) is .Some(.TopDown) }
+    for text in ["BOTTOM-UP", "bottom-up", "Bottom-Up", "  bottom-UP"] { assert row_order_from(text) is .Some(.BottomUp) }
+    for text in ["", " ", "TOP", "TOP-DOWN-UP", "TOPDOWN", "TOP DOWN"] { assert row_order_from(text).is_none() }
+}

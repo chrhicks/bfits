@@ -1,0 +1,80 @@
+namespace bfits_solve
+
+const FRAME: Frame = Frame { width: 6000, height: 4000, planes: 1, axes: 2, data_at: 0, samples: .Whole, zero: 0.0, scale: 1.0, blank: .None, row_order: .None }
+
+priv fn number(name: str, text: str) -> Card { Card { name: name.clone(), value: .Number(text.clone()) } }
+
+priv fn text(name: str, value: str) -> Card { Card { name: name.clone(), value: .Text(value.clone()) } }
+
+priv fn hints_of(cards: [Card]) -> Hints { header_hints(cards, FRAME, Wanted { centre: true, height: true }, Config {}) }
+
+priv fn is_near(point: Option<SkyPoint>, ra: f64, dec: f64) -> bool {
+    let .Some(p) = point else { return false }
+    (p.ra / DEGREE - ra).abs() < 1.0e-9 && (p.dec / DEGREE - dec).abs() < 1.0e-9
+}
+
+test "sexagesimal text keeps the sign of minus zero" {
+    assert sexagesimal("-0 12 30") == Option.Some(-(12.0 / 60.0 + 30.0 / 3600.0))
+    assert sexagesimal("+10:30:00.0") == Option.Some(10.5)
+    assert sexagesimal(" 05  30 36 ") == Option.Some(5.51)
+    for bad in ["", "-", "10", "10 20", "10 60 00", "10 20 60", "a b c", "1 2 3 4", "10 -5 00", "1e1 0 0", "10 20 3x"] { assert sexagesimal(bad).is_none() }
+}
+
+test "the centre comes from RA and DEC first, then from the OBJCT pair" {
+    let degrees = [number("RA", "120.5"), number("DEC", "-33.25")]
+    let sexagesimals = [text("OBJCTRA", "05 30 00"), text("OBJCTDEC", "-05 30 00")]
+    assert is_near(hints_of(degrees).centre, 120.5, -33.25)
+    assert is_near(hints_of(sexagesimals).centre, 82.5, -5.5)
+    assert is_near(hints_of([degrees[0].clone(), degrees[1].clone(), sexagesimals[0].clone(), sexagesimals[1].clone()]).centre, 120.5, -33.25)
+    assert is_near(hints_of([degrees[0].clone(), sexagesimals[0].clone(), sexagesimals[1].clone()]).centre, 82.5, -5.5)
+}
+
+test "unusable cards are named without their value" {
+    let hints = hints_of([number("RA", "777.25"), number("DEC", "12.5"), number("XPIXSZ", "3.76"), number("FOCALLEN", "0"), number("SCALE", "987.5")])
+    assert hints.centre.is_none() && hints.height_degrees.is_none()
+    assert hints.notes.len() == 3
+    for note in hints.notes {
+        for value in ["777", "12.5", "3.76", "987"] { assert !note.contains(value) }
+    }
+    assert hints_of([]).notes.is_empty()
+}
+
+test "the height comes from pixel size and focal length, then from SCALE" {
+    let optics = hints_of([number("XPIXSZ", "4"), number("FOCALLEN", "400"), number("SCALE", "1")])
+    assert optics.height_degrees is .Some(height) && (height - 4000.0 * 206.265 * 4.0 / 400.0 / 3600.0).abs() < 1.0e-12
+    let scaled = hints_of([number("SCALE", "1.8")])
+    assert scaled.height_degrees is .Some(plain) && (plain - 2.0).abs() < 1.0e-12
+}
+
+priv fn asked(words: [str]) -> Result<Asked, Refusal> {
+    let line: Vec<str> = ["in.fits"]
+    for word in words { line.push(word.clone()) }
+    let parsed = try cli.parse<Solve>(line)
+    let .Ok(options) = parsed else { return .Err(Refusal { reason: "usage" }) }
+    try asked_from(options, config_from(options))
+}
+
+test "options are checked before any work" {
+    for good in [["--ra", "0", "--dec", "-90"], ["--ra", "359.9", "--dec", "-5.4"], ["--fov", "0", "--fov-min", "0.3"], ["--fov-min", "2", "--fov-max", "2"], ["--radius", "180", "--threads", "1"]] { assert asked(good) is .Ok(_) }
+    for bad in [
+        ["--ra", "10", "--threads", "1"], ["--dec", "10", "--threads", "1"], ["--ra", "360", "--dec", "0"], ["--ra", "-1", "--dec", "0"], ["--ra", "1", "--dec", "90.1"], ["--ra", "NaN", "--dec", "0"],
+        ["--radius", "0", "--threads", "1"], ["--radius", "181", "--threads", "1"], ["--fov", "0.2", "--threads", "1"], ["--fov", "16", "--threads", "1"], ["--fov", "2", "--fov-min", "1"],
+        ["--fov-min", "0.1", "--threads", "1"], ["--fov-max", "20", "--threads", "1"], ["--fov-min", "3", "--fov-max", "2"], ["--threads", "0", "--fov", "2"], ["--projection", "auto", "--fov", "2"],
+    ] { assert asked(bad) is .Err(_) }
+}
+
+test "options win over the header and only options are strict" {
+    let cards = [number("RA", "120.5"), number("DEC", "-33.25"), number("SCALE", "1.8")]
+    let plain = search_plan(asked([])?, cards, FRAME, Config {})?
+    assert plain.centre_from is .Header && plain.height_from is .Header && plain.limits.strict_heights.is_none() && !plain.limits.is_radius_strict
+    assert plain.radius_degrees == 15.0
+    let strict = search_plan(asked(["--ra", "10", "--dec", "20", "--fov", "3", "--radius", "2"])?, cards, FRAME, Config {})?
+    assert strict.centre_from is .Option && strict.height_from is .Option && is_near(strict.limits.centre, 10.0, 20.0) && strict.limits.is_radius_strict
+    assert strict.limits.strict_heights is .Some(range) && (range.least_degrees - 2.85).abs() < 1.0e-12 && (range.most_degrees - 3.15).abs() < 1.0e-12
+    let open = search_plan(asked(["--fov", "0"])?, cards, FRAME, Config {})?
+    assert open.height_from is .Absent && open.limits.heights.least_degrees == 0.3 && open.limits.heights.most_degrees == 15.0
+    let blind = search_plan(asked([])?, [], FRAME, Config {})?
+    assert blind.centre_from is .Absent && blind.radius_degrees == 180.0
+    assert (try search_plan(asked(["--radius", "5"])?, [], FRAME, Config {})) is .Err(_)
+    assert (try search_plan(asked(["--radius", "180"])?, [], FRAME, Config {})) is .Ok(_)
+}

@@ -1,0 +1,131 @@
+namespace bfits_solve
+
+pub const EXIT_SOLVED: u8 = 0
+pub const EXIT_FAILED: u8 = 1
+pub const EXIT_REFUSED: u8 = 2
+pub const EXIT_UNSOLVED: u8 = 3
+pub const CATALOGUE_VARIABLE: str = "BFITS_CATALOG"
+
+pub fn run_solve(options: Solve) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    try { solve(options)? } catch {
+        Refusal { reason } => {
+            say(reason)
+            EXIT_REFUSED
+        },
+        CatalogueError.Broken { name, reason } => {
+            say("the catalogue file $name can't be used: $reason. No result file was written")
+            EXIT_REFUSED
+        },
+        CatalogueError.Unreadable { name, kind } => {
+            say("the catalogue file $name can't be read: ${io_reason(kind)}. No result file was written")
+            EXIT_FAILED
+        },
+        std.sys.IoError { kind, .. } => {
+            say("${io_reason(kind)}. No result file was written")
+            EXIT_FAILED
+        },
+        std.os.Errno { code } => {
+            say("closing the input failed with system error $code")
+            EXIT_FAILED
+        },
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$PROGRAM_NAME: $text") }
+
+priv fn catalogue_folder(options: Solve) -> str needs { std.sys.Fs, std.sys.Env } fails { Refusal, std.sys.IoError } {
+    let folder = match options.catalog {
+        .Some(path) => path.to_str() catch { std.Malformed { .. } => fail Refusal { reason: "the --catalog path is not valid UTF-8" } },
+        .None => std.sys.Env.var(CATALOGUE_VARIABLE) ?? "",
+    }
+    if folder.is_empty() { fail Refusal { reason: "--catalog is missing: give the folder with the d05_*.1476 files, or set $CATALOGUE_VARIABLE" } }
+    let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(folder))
+    if !(found is .Ok(info) && info.kind is .Dir) { fail Refusal { reason: "the --catalog folder does not exist" } }
+    check_catalogue(folder)?
+    folder
+}
+
+priv fn solve(options: Solve) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { Refusal, CatalogueError, std.sys.IoError, std.os.Errno } {
+    let started = std.sys.Clock.now()
+    let config = config_from(options)
+    let asked = asked_from(options, config)?
+    let map = std.sys.Fs.mmap_ro_os(options.input)?
+    defer std.ReadMap.close(move map)?
+    let file = map.view_of()
+    let header = read_header(file)?
+    let frame = read_frame(header, file.len())?
+    let plan = search_plan(asked, header.cards, frame, config)?
+    let folder = catalogue_folder(options)?
+    let places = guard_paths(options, folder)?
+    let metadata = kept_metadata(header.cards)
+    let notes = plan.notes.clone()
+    let pixels_end = frame.data_at + frame.data_bytes()
+    if file.len() >= pixels_end + padding_after(frame.data_bytes()) + BLOCK_BYTES {
+        if places.copy.is_some() { fail Refusal { reason: "the input holds more data after its first picture, and --out would lose it" } }
+        notes.push("only the first picture of the file is read")
+    }
+    if places.copy.is_some() {
+        for note in metadata.notes { notes.push(note.clone()) }
+    }
+    let workers = Workers { requested: options.threads, effective: std.num.min(options.threads, std.num.max(std.tasks.Tasks.width(), 1)) }
+    let opened = std.sys.Clock.now()
+    let light = half_size(file, frame, config, workers.effective)
+    let stars = if sky_mesh(light, config, workers.effective) is .Some(mesh) { find_stars(light, mesh, config, workers.effective) } else { Vec.new<Star>() }
+    let detected = std.sys.Clock.now()
+    let outcome = solve_stars(folder, stars, frame, plan.limits, config, workers.effective)?
+    if plan.limits.centre.is_some() && !plan.limits.is_radius_strict && outcome.progress.is_whole_sky { notes.push("nothing was found near the search centre, so the whole sky was searched") }
+    let writing = std.sys.Clock.now()
+    let is_complete = true
+    if outcome.ending is .Solved(solution) {
+        if solution.sip.is_none() && config.projection is .TanSip { notes.push("too few or too unevenly spread stars for distortion terms, so the projection is TAN") }
+        if places.copy is .Some(place) { write_copy(place.path, copy_header(header.cards, metadata, frame, solution), file[frame.data_at..pixels_end], config.output_file_mode)? }
+        if places.position is .Some(place) { is_complete = extra_written(place.label, try write_extra(place.path, position_file(solution))) && is_complete }
+    }
+    for note in notes { say(note) }
+    let ended = std.sys.Clock.now()
+    let finding = Finding {
+        frame,
+        plan,
+        stars_found: stars.len(),
+        outcome,
+        workers,
+        times: StageTimes { open_ns: opened - started, detect_ns: detected - opened, write_ns: ended - writing, total_ns: ended - started },
+        notes,
+    }
+    is_complete = extra_written("--json", try write_report(places.report, finding)) && is_complete
+    match finding.outcome.ending {
+        .Solved(_) => if is_complete { EXIT_SOLVED } else { EXIT_FAILED },
+        .Unsolved(reason) => {
+            say(unsolved_text(reason))
+            if is_complete { EXIT_UNSOLVED } else { EXIT_FAILED }
+        },
+    }
+}
+
+priv fn unsolved_text(reason: Unsolved) -> str {
+    match reason {
+        .TooFewStars => "not solved: too few stars were found",
+        .NoMatch => "not solved: no place in the searched sky fits the stars",
+        .OutsideLimits => "not solved: the stars fit a place outside the limits given by --radius, --fov, --fov-min or --fov-max",
+    }
+}
+
+struct ExtraFault { reason: str }
+
+priv fn write_extra(path: str, bytes: [u8]) needs { std.sys.Fs } fails { ExtraFault } {
+    std.sys.Fs.write_atomic(path, bytes) catch { std.sys.IoError { kind, .. } => fail ExtraFault { reason: io_reason(kind) } }
+}
+
+priv fn write_report(place: Option<OutputPlace>, finding: Finding) needs { std.sys.Fs, std.sys.Stdio } fails { ExtraFault } {
+    let text = report_text(finding) catch { std.json.Bad { .. } => fail ExtraFault { reason: "the numbers could not be written as JSON" } }
+    match place {
+        .Some(file) => write_extra(file.path, std.bytes.of_str(text))?,
+        .None => std.sys.Stdio.write_out(text) catch { std.sys.IoError { kind, .. } => fail ExtraFault { reason: io_reason(kind) } },
+    }
+}
+
+priv fn extra_written(label: str, outcome: Result<(), ExtraFault>) -> bool needs { std.sys.Stdio } {
+    let .Err(fault) = outcome else { return true }
+    say("$label failed: ${fault.reason}. Every other file that was asked for is complete")
+    false
+}

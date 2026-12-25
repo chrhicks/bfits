@@ -1,0 +1,82 @@
+namespace bfits_solve
+
+pub const PROGRAM_NAME: str = "bfits"
+pub const PROGRAM_VERSION: str = "0.5.0"
+const EQUINOX_J2000: str = "2000.0"
+const HISTORY_DECIMALS: u8 = 3
+const FULL_TURN_DEGREES: f64 = 360.0
+
+@derive(Copy)
+pub struct Matrix {
+    xx: f64
+    xy: f64
+    yx: f64
+    yy: f64
+}
+
+pub fn Solution.projection(solution: Solution) -> Projection { if solution.sip.is_some() { .TanSip } else { .Tan } }
+
+pub fn Solution.matrix(solution: Solution) -> Matrix {
+    let step = solution.wcs.scale * DEGREE
+    Matrix { xx: solution.wcs.xi[1] / step, xy: solution.wcs.xi[2] / step, yx: solution.wcs.eta[1] / step, yy: solution.wcs.eta[2] / step }
+}
+
+priv fn turned(degrees: f64) -> f64 {
+    let positive = if degrees < 0.0 { degrees + FULL_TURN_DEGREES } else { degrees }
+    if positive >= FULL_TURN_DEGREES || positive == 0.0 { 0.0 } else { positive }
+}
+
+pub fn Solution.ra_degrees(solution: Solution) -> f64 { turned(solution.wcs.middle.ra / DEGREE) }
+
+pub fn Solution.dec_degrees(solution: Solution) -> f64 { solution.wcs.middle.dec / DEGREE }
+
+pub fn Solution.arcseconds_per_pixel(solution: Solution) -> f64 { solution.wcs.radians_per_pixel() * ARCSECONDS_PER_RADIAN }
+
+pub fn Solution.rms_arcseconds(solution: Solution) -> f64 { solution.rms_pixels * solution.arcseconds_per_pixel() }
+
+pub fn reference_pixel(size: u64) -> f64 { (size + 1).to_f64() / 2.0 }
+
+pub fn rotation_degrees(matrix: Matrix, is_top_down: bool) -> f64 {
+    let up = if is_top_down { -1.0 } else { 1.0 }
+    turned(std.f64.atan2(up * matrix.xy, up * matrix.yy) / DEGREE)
+}
+
+pub fn is_flipped(matrix: Matrix, is_top_down: bool) -> bool {
+    let determinant = matrix.xx * matrix.yy - matrix.xy * matrix.yx
+    if is_top_down { determinant < 0.0 } else { determinant > 0.0 }
+}
+
+pub fn write_position(solution: Solution, mut out: HeaderWriter) {
+    let projection = solution.projection().name()
+    let matrix = solution.matrix()
+    out.whole("WCSAXES", 2)
+    out.text("CTYPE1", "RA---$projection")
+    out.text("CTYPE2", "DEC--$projection")
+    out.text("CUNIT1", "deg")
+    out.text("CUNIT2", "deg")
+    out.real("CRPIX1", reference_pixel(solution.width))
+    out.real("CRPIX2", reference_pixel(solution.height))
+    out.real("CRVAL1", solution.ra_degrees())
+    out.real("CRVAL2", solution.dec_degrees())
+    out.real("CD1_1", matrix.xx)
+    out.real("CD1_2", matrix.xy)
+    out.real("CD2_1", matrix.yx)
+    out.real("CD2_2", matrix.yy)
+    out.text("RADESYS", "ICRS")
+    out.number("EQUINOX", EQUINOX_J2000)
+    if solution.sip is .Some(sip) {
+        out.whole("A_ORDER", FORWARD_ORDER)
+        for term in sip.forward { out.real("A_${term.x_power}_${term.y_power}", term.on_x) }
+        out.whole("B_ORDER", FORWARD_ORDER)
+        for term in sip.forward { out.real("B_${term.x_power}_${term.y_power}", term.on_y) }
+        out.whole("AP_ORDER", INVERSE_ORDER)
+        for term in sip.inverse { out.real("AP_${term.x_power}_${term.y_power}", term.on_x) }
+        out.whole("BP_ORDER", INVERSE_ORDER)
+        for term in sip.inverse { out.real("BP_${term.x_power}_${term.y_power}", term.on_y) }
+    }
+    let rms = ""
+    std.text.push_f64_trimmed(mut rms, solution.rms_arcseconds(), HISTORY_DECIMALS)
+    out.logical("PLTSOLVD", true)
+    out.text("PROGRAM", "$PROGRAM_NAME $PROGRAM_VERSION")
+    out.history("solve $projection matched=${solution.matched} rms=$rms logodds=${solution.score.floor().to_u64()}")
+}

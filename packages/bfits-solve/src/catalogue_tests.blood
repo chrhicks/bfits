@@ -1,0 +1,107 @@
+namespace bfits_solve
+
+priv fn head() -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.filled(109, ' ')
+    bytes.push(5)
+    bytes
+}
+
+priv fn with_records(records: [[u8; 5]]) -> Vec<u8> {
+    let bytes = head()
+    for record in records {
+        for byte in record { bytes.push(byte) }
+    }
+    bytes
+}
+
+priv fn whole_sky(file: [u8]) -> Result<Vec<CatalogueStar>, CatalogueError> { try stars_around("made", file, 0, SkyPoint { ra: 0.0, dec: 0.0 }, HALF_TURN, 100) }
+
+test "a record is decoded as the format says" {
+    let stars = whole_sky(with_records([[255, 255, 255, 0x7f, 0x22], [0x10, 0x20, 0x30, 0x40, 0x50], [255, 255, 255, 0x80, 0x23], [0, 0, 0, 0, 0]]))?
+    assert stars.len() == 2
+    let expected = SkyPoint { ra: 3153936.0 * 360.0 / 16777215.0 * DEGREE, dec: -44992.0 * 90.0 / 8388607.0 * DEGREE }
+    assert (expected.ra / DEGREE - 67.676).abs() < 0.001 && (expected.dec / DEGREE + 0.4827).abs() < 0.0001
+    let direction = expected.vector()
+    assert (stars[0].direction.x - direction.x).abs() < 1.0e-12 && (stars[0].direction.y - direction.y).abs() < 1.0e-12 && (stars[0].direction.z - direction.z).abs() < 1.0e-12
+    assert stars[0].rank >> 48 == 0x22 && stars[1].rank >> 48 == 0x23
+    assert stars[1].direction.x == 1.0
+}
+
+test "broken catalogue files are refused" {
+    let good = with_records([[255, 255, 255, 128, 40], [1, 2, 3, 4, 5]])
+    assert whole_sky(good) is .Ok(_)
+    assert whole_sky(good[0..good.len() - 1]) is .Err(.Broken { .. })
+    assert whole_sky(good[0..110]) is .Err(.Broken { .. })
+    assert whole_sky([]) is .Err(.Broken { .. })
+    let wide = good.clone()
+    wide[109] = 6
+    assert whole_sky(wide) is .Err(.Broken { .. })
+    assert whole_sky(with_records([[1, 2, 3, 4, 5]])) is .Err(.Broken { .. })
+    assert whole_sky(with_records([[255, 255, 255, 128, 40], [1, 2, 3, 4, 5], [255, 255, 255, 128, 39], [1, 2, 3, 4, 5]])) is .Err(.Broken { .. })
+}
+
+test "the tiles cover the sky once" {
+    let area = 0.0
+    let names = Set.new<str>()
+    for index in 0..CATALOGUE_TILES {
+        let cell = catalogue_cell(index)
+        area += (cell.high.sin() - cell.low.sin()) * cell.width
+        names.insert(cell.file_name())
+    }
+    assert (area / (4.0 * HALF_TURN) - 1.0).abs() < 1.0e-12
+    assert names.len() == CATALOGUE_TILES
+    assert catalogue_cell(0).file_name() == "d05_0101.1476"
+    assert catalogue_cell(1).file_name() == "d05_0201.1476"
+    assert catalogue_cell(CATALOGUE_TILES - 1).file_name() == "d05_3601.1476"
+}
+
+test "stars rounded just outside their tile stay in its edge cells" {
+    let step = 2.0 * DEC_STEP
+    for index in [0u64, 1, 700, 737, 738, 1000, CATALOGUE_TILES - 1] {
+        for split in [1u64, 2, 7, 48] {
+            let grid = cell_grid(catalogue_cell(index), split)
+            let cell = grid.cell
+            for dec in [cell.low - step, cell.low, cell.high, cell.high + step] {
+                for ra in [cell.left - step, cell.left, cell.left + cell.width, cell.left + cell.width + step] { assert grid.index_of(SkyPoint { ra, dec }) < grid.count }
+            }
+            assert grid.index_of(SkyPoint { ra: cell.left - step, dec: cell.low - step }) == 0
+            assert grid.index_of(SkyPoint { ra: cell.left + cell.width + step, dec: cell.high + step }) == grid.count - 1
+        }
+    }
+}
+
+test "the tiles near a point hold every point in reach" {
+    let dice = std.rand.seeded(3)
+    for middle in [
+        SkyPoint { ra: 0.0, dec: 0.0 }, SkyPoint { ra: TURN - 0.001, dec: 0.4 }, SkyPoint { ra: 1.0, dec: 89.0 * DEGREE }, SkyPoint { ra: 2.0, dec: -88.0 * DEGREE },
+        SkyPoint { ra: 0.0, dec: QUARTER_TURN }, SkyPoint { ra: 5.0, dec: 80.0 * DEGREE },
+    ] {
+        for reach in [0.01f64, 0.05, 0.2] {
+            let near = Set.new<u64>()
+            for tile in tiles_near(middle, reach) { near.insert(tile) }
+            for _ in 0..300 {
+                let angle = dice.unit() * TURN
+                let far = (reach * dice.unit()).tan()
+                let p = sky_from_plane(Flat { x: far * angle.cos(), y: far * angle.sin() }, middle)
+                let is_covered = false
+                for tile in 0..CATALOGUE_TILES {
+                    let cell = catalogue_cell(tile)
+                    if p.dec >= cell.low && p.dec <= cell.high && p.ra >= cell.left && p.ra <= cell.left + cell.width && near.contains(tile) { is_covered = true }
+                }
+                assert is_covered
+            }
+        }
+    }
+    assert tiles_near(SkyPoint { ra: 1.0, dec: 0.5 }, HALF_TURN).len() == CATALOGUE_TILES
+}
+
+test "a tile holds a field only when no part of it leaves" {
+    let cell = catalogue_cell(737)
+    let middle = SkyPoint { ra: cell.left + cell.width / 2.0, dec: (cell.low + cell.high) / 2.0 }
+    assert cell.holds(middle, 0.02)
+    assert !cell.holds(middle, 0.05)
+    assert !cell.holds(SkyPoint { ra: cell.left, dec: middle.dec }, 0.001)
+    assert !cell.holds(SkyPoint { ra: middle.ra, dec: cell.high }, 0.001)
+    let cap = catalogue_cell(CATALOGUE_TILES - 1)
+    assert cap.holds(SkyPoint { ra: 3.0, dec: QUARTER_TURN }, 0.02)
+}

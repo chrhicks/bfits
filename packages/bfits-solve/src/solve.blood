@@ -1,0 +1,190 @@
+namespace bfits_solve
+
+const BAND_DEGREES: f64 = 180.0 / 35.0
+
+@derive(Copy)
+pub struct Heights {
+    least_degrees: f64
+    most_degrees: f64
+}
+
+pub struct Limits {
+    centre: Option<SkyPoint>
+    radius: f64
+    is_radius_strict: bool
+    heights: Heights
+    strict_heights: Option<Heights>
+}
+
+@derive(Copy, Eq)
+pub enum Unsolved {
+    TooFewStars
+    NoMatch
+    OutsideLimits
+}
+
+pub fn Unsolved.name(reason: Unsolved) -> str {
+    match reason {
+        .TooFewStars => "tooFewStars",
+        .NoMatch => "noMatch",
+        .OutsideLimits => "outsideLimits",
+    }
+}
+
+pub struct Solution {
+    wcs: Wcs
+    sip: Option<Sip>
+    width: u64
+    height: u64
+    matched: u64
+    rms_pixels: f64
+    score: f64
+}
+
+pub struct Progress {
+    split: Option<u64>
+    hypotheses: u64
+    verified: u64
+    best_score: Option<f64>
+    is_whole_sky: bool
+    quads_ns: u64
+    search_ns: u64
+    refine_ns: u64
+}
+
+pub enum Ending {
+    Solved { solution: Solution }
+    Unsolved { reason: Unsolved }
+}
+
+pub struct Outcome {
+    ending: Ending
+    progress: Progress
+}
+
+pub fn Wcs.radians_per_pixel(wcs: Wcs) -> f64 { wcs.determinant().abs().sqrt() }
+
+pub fn field_degrees(pixels: u64, radians_per_pixel: f64) -> f64 { 2.0 * std.f64.atan(pixels.to_f64() * radians_per_pixel / 2.0) / DEGREE }
+
+pub fn axis_ratio(wcs: Wcs) -> f64 {
+    let sum = (wcs.xi[1] * wcs.xi[1] + wcs.xi[2] * wcs.xi[2] + wcs.eta[1] * wcs.eta[1] + wcs.eta[2] * wcs.eta[2]) / (wcs.scale * wcs.scale)
+    let determinant = wcs.determinant()
+    let spread = std.f64.max(sum * sum - 4.0 * determinant * determinant, 0.0).sqrt()
+    ((sum + spread) / (sum - spread)).sqrt()
+}
+
+pub fn is_sound(refined: Refined, is_mirrored: bool, config: Config) -> bool {
+    let determinant = refined.wcs.determinant()
+    refined.wcs.is_finite() && determinant != 0.0 && (determinant < 0.0) == is_mirrored && axis_ratio(refined.wcs) <= config.final_axis_ratio_max && refined.rms_pixels <= config.final_rms_max_pixels && refined.matched >= config.final_matches_min
+}
+
+pub fn is_within(wcs: Wcs, picture_height: u64, limits: Limits) -> bool {
+    if limits.strict_heights is .Some(asked) {
+        let height = field_degrees(picture_height, wcs.radians_per_pixel())
+        if !(height >= asked.least_degrees && height <= asked.most_degrees) { return false }
+    }
+    if limits.is_radius_strict && limits.centre is .Some(centre) { return separation(wcs.middle, centre) <= limits.radius }
+    true
+}
+
+struct Scene {
+    folder: str
+    picture: Picture
+    sample: Sample
+    all: StarMap
+    limits: Limits
+    config: Config
+    workers: u64
+}
+
+priv fn distortion_of(wcs: Wcs, scene: Scene) -> Option<Sip> {
+    if !keeps_orientation(wcs, scene.all.half_width, scene.all.half_height) { return .None }
+    let .Some(sip) = sip_of(wcs, scene.all.half_width, scene.all.half_height) else { return .None }
+    if sip.is_finite() && sip.inverse_error_pixels <= scene.config.inverse_error_max_pixels { .Some(sip) } else { .None }
+}
+
+priv fn finish(verdict: Verdict, is_mirrored: bool, near: [CatalogueStar], scene: Scene) -> Option<Solution> {
+    for projection in [scene.config.projection, Projection.Tan] {
+        let .Some(refined) = refine(verdict.wcs, near, scene.all, projection, scene.config) else { continue }
+        if !is_sound(refined, is_mirrored, scene.config) { continue }
+        let is_distorted = refined.wcs.terms > LINEAR_TERMS
+        let sip = if is_distorted { distortion_of(refined.wcs, scene) } else { Option<Sip>.None }
+        if is_distorted && sip.is_none() { continue }
+        return .Some(Solution { wcs: refined.wcs.clone(), sip, width: scene.picture.frame.width, height: scene.picture.frame.height, matched: refined.matched, rms_pixels: refined.rms_pixels, score: verdict.score })
+    }
+    .None
+}
+
+priv fn judge(candidates: [Candidate], scene: Scene, mut progress: Progress) -> Option<Ending> needs { std.sys.Fs, std.tasks.Tasks } fails { CatalogueError } {
+    for candidate in candidates {
+        progress.verified += 1
+        let .Some(start) = pose_wcs(candidate.pose, scene.all.half_width, scene.all.half_height) else { continue }
+        let reach = std.f64.atan(scene.picture.half_diagonal() / candidate.pose.scale()) * scene.config.cone_margin
+        let near = catalogue_cone(scene.folder, start.middle, reach, scene.config.cone_stars, scene.workers)?
+        let .Some(verdict) = verify(start, near, scene.sample, progress.hypotheses, scene.config) else { continue }
+        if !(progress.best_score is .Some(held) && held >= verdict.score) { progress.best_score = .Some(verdict.score) }
+        if !(verdict.score > scene.config.accept_score) { continue }
+        let started = std.perf.now_ns()
+        let finished = finish(verdict, candidate.pose.is_mirrored, near, scene)
+        progress.refine_ns += std.perf.now_ns() - started
+        let .Some(solution) = finished else { continue }
+        if !is_within(solution.wcs, solution.height, scene.limits) { return .Some(.Unsolved(.OutsideLimits)) }
+        progress.best_score = .Some(solution.score)
+        return .Some(.Solved(solution))
+    }
+    .None
+}
+
+priv fn search_tiles(tiles: [u64], scene: Scene, mut progress: Progress) -> Option<Ending> needs { std.sys.Fs, std.tasks.Tasks } fails { CatalogueError } {
+    let frame = scene.picture.frame
+    let config = scene.config
+    let heights = scene.limits.heights
+    let margin = 1.0 + config.fov_search_margin
+    let scales = ScaleRange { least: pixels_per_radian(frame, heights.most_degrees) / margin, most: pixels_per_radian(frame, heights.least_degrees) * margin }
+    let short = std.num.min(frame.width, frame.height)
+    let short_least = field_degrees(short, 1.0 / pixels_per_radian(frame, heights.least_degrees))
+    let short_most = field_degrees(short, 1.0 / pixels_per_radian(frame, heights.most_degrees))
+    for split in config.splits {
+        let cell = BAND_DEGREES / split.to_f64()
+        if cell < config.cell_of_fov_min * short_least || cell > config.cell_of_fov_max * short_most { continue }
+        progress.split = .Some(split)
+        let started = std.perf.now_ns()
+        let refined_before = progress.refine_ns
+        let found = search_split(scene.folder, tiles, split, scene.picture, scales, config, scene.workers)?
+        progress.hypotheses += found.agreeing
+        let ending = judge(found.candidates, scene, mut progress)?
+        progress.search_ns += std.perf.now_ns() - started - (progress.refine_ns - refined_before)
+        if ending.is_some() { return ending }
+    }
+    .None
+}
+
+pub fn solve_stars(folder: str, stars: Vec<Star>, frame: Frame, limits: Limits, config: Config, workers: u64) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } fails { CatalogueError } {
+    let started = std.perf.now_ns()
+    let progress = Progress { split: .None, hypotheses: 0, verified: 0, best_score: .None, is_whole_sky: limits.centre.is_none() || limits.radius >= HALF_TURN, quads_ns: 0, search_ns: 0, refine_ns: 0 }
+    let few = centred(spread_evenly(stars, frame, config.even_boxes, config.few_stars), frame)
+    if few.len() < config.stars_min { return Outcome { ending: .Unsolved(.TooFewStars), progress } }
+    let half_width = frame.width.to_f64() / 2.0
+    let half_height = frame.height.to_f64() / 2.0
+    let scene = Scene {
+        folder: folder.clone(),
+        picture: quick_picture(few, frame, config),
+        sample: density_sample(centred(spread_evenly(stars, frame, config.even_boxes, config.sample_stars), frame), half_width, half_height),
+        all: star_map(centred(stars, frame), half_width, half_height),
+        limits: limits.clone(),
+        config: config.clone(),
+        workers,
+    }
+    progress.quads_ns = std.perf.now_ns() - started
+    if limits.centre is .Some(centre) && !progress.is_whole_sky {
+        let around = std.f64.atan(scene.picture.half_diagonal() / pixels_per_radian(frame, limits.heights.most_degrees)) * config.cone_margin
+        let ending = search_tiles(tiles_near(centre, limits.radius + around), scene, mut progress)?
+        if ending is .Some(end) { return Outcome { ending: end.clone(), progress } }
+        if limits.is_radius_strict { return Outcome { ending: .Unsolved(.NoMatch), progress } }
+        progress.is_whole_sky = true
+    }
+    let tiles: Vec<u64> = []
+    for tile in 0..CATALOGUE_TILES { tiles.push(tile) }
+    let ending = search_tiles(tiles, scene, mut progress)? ?? Ending.Unsolved(.NoMatch)
+    Outcome { ending, progress }
+}

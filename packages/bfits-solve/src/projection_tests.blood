@@ -1,0 +1,42 @@
+namespace bfits_solve
+
+test "plane and sky are inverse at both poles and across RA 0" {
+    for ra in [0.0f64, 0.001, 123.0, 359.999] {
+        for dec in [-90.0f64, -89.0, -45.0, 0.0, 30.0, 89.0, 90.0] {
+            let middle = SkyPoint { ra: ra * DEGREE, dec: dec * DEGREE }
+            let tangent = Tangent.at(middle)
+            for x in [-0.12f64, -0.03, 0.0, 0.02, 0.12] {
+                for y in [-0.12f64, -0.0174, 0.0, 0.0176, 0.12] {
+                    let p = sky_from_plane(Flat { x, y }, middle)
+                    assert p.ra >= 0.0 && p.ra < TURN && p.dec.abs() <= QUARTER_TURN
+                    let back = tangent.flat(p.vector())
+                    assert (back.x - x).abs() < 1.0e-12 && (back.y - y).abs() < 1.0e-12
+                }
+            }
+        }
+    }
+}
+
+test "a step over the north pole comes down on the other side" {
+    let p = sky_from_plane(Flat { x: 0.0, y: (2.0 * DEGREE).tan() }, SkyPoint { ra: 30.0 * DEGREE, dec: 89.0 * DEGREE })
+    assert (p.ra / DEGREE - 210.0).abs() < 1.0e-9 && (p.dec / DEGREE - 89.0).abs() < 1.0e-9
+}
+
+test "a step over the south pole comes up on the other side" {
+    let p = sky_from_plane(Flat { x: 0.0, y: -(3.0 * DEGREE).tan() }, SkyPoint { ra: 300.0 * DEGREE, dec: -89.0 * DEGREE })
+    assert (p.ra / DEGREE - 120.0).abs() < 1.0e-9 && (p.dec / DEGREE + 88.0).abs() < 1.0e-9
+}
+
+test "a point beside the pole keeps its declination" {
+    let p = sky_from_plane(Flat { x: (1.0 * DEGREE).tan(), y: 0.0 }, SkyPoint { ra: 10.0 * DEGREE, dec: 90.0 * DEGREE })
+    assert (p.dec / DEGREE - 89.0).abs() < 1.0e-9 && (p.ra / DEGREE - 100.0).abs() < 1.0e-9
+}
+
+test "RA wraps both ways" {
+    let east = sky_from_plane(Flat { x: 0.01, y: 0.0 }, SkyPoint { ra: 359.9 * DEGREE, dec: 0.0 })
+    let west = sky_from_plane(Flat { x: -0.01, y: 0.0 }, SkyPoint { ra: 0.1 * DEGREE, dec: 0.0 })
+    assert east.ra < 1.0 * DEGREE && west.ra > 359.0 * DEGREE
+    assert normal_ra(TURN) == 0.0 && normal_ra(-1.0e-20) == 0.0
+    assert (ra_distance(0.01, TURN - 0.01) - 0.02).abs() < 1.0e-12
+    assert (separation(SkyPoint { ra: 0.0, dec: 1.5 }, SkyPoint { ra: HALF_TURN, dec: 1.5 }) - 2.0 * (QUARTER_TURN - 1.5)).abs() < 1.0e-12
+}

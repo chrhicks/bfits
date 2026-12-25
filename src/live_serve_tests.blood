@@ -7,7 +7,7 @@ const TRAILED: u64 = 3
 
 struct Talk { code: u8, lines: Vec<str> }
 
-priv fn talk(options: Vec<str>, commands: Vec<str>) -> Talk needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.Malformed } {
+priv fn talk(options: Vec<str>, commands: Vec<str>) -> Talk needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.Malformed } {
     provide { std.sys.Stdio.Capture } {
         for command in commands { std.sys.Stdio.Capture.feed_text("$command\n") }
         let words: Vec<str> = ["livestack", "serve"]

@@ -1,0 +1,250 @@
+namespace bfits_solve
+
+pub const LINEAR_TERMS: u64 = 3
+pub const CUBIC_TERMS: u64 = 10
+const STRIDE: u64 = 10
+const PIVOT_MIN: f64 = 1.0e-12
+const INVERSE_STEPS: u64 = 3
+const MIDDLE_MOVES: u64 = 5
+const MIDDLE_SETTLED_RADIANS: f64 = 1.0e-11
+const MEDIAN_TO_SIGMA: f64 = 0.8493
+const BOXES_ACROSS: u64 = 3
+const UNCLAIMED: u64 = 18446744073709551615
+
+@derive(Copy)
+pub struct Pair {
+    direction: Vector
+    pixel: Flat
+}
+
+pub struct Wcs {
+    middle: SkyPoint
+    xi: [f64; 10]
+    eta: [f64; 10]
+    terms: u64
+    scale: f64
+    inverse: [f64; 4]
+}
+
+@inline
+pub fn powers(x: f64, y: f64) -> [f64; 10] { [1.0, x, y, x * x, x * y, y * y, x * x * x, x * x * y, x * y * y, y * y * y] }
+
+pub fn decompose(mut matrix: [f64], stride: u64, count: u64) -> bool {
+    for a in 0..count {
+        for b in 0..a + 1 {
+            let sum = matrix[a * stride + b]
+            for k in 0..b { sum -= matrix[a * stride + k] * matrix[b * stride + k] }
+            if a != b {
+                matrix[a * stride + b] = sum / matrix[b * stride + b]
+                continue
+            }
+            if !(sum > PIVOT_MIN) { return false }
+            matrix[a * stride + a] = sum.sqrt()
+        }
+    }
+    true
+}
+
+pub fn substitute(matrix: [f64], stride: u64, count: u64, mut values: [f64]) {
+    for a in 0..count {
+        for k in 0..a { values[a] -= matrix[a * stride + k] * values[k] }
+        values[a] /= matrix[a * stride + a]
+    }
+    for back in 0..count {
+        let a = count - 1 - back
+        for k in a + 1..count { values[a] -= matrix[k * stride + a] * values[k] }
+        values[a] /= matrix[a * stride + a]
+    }
+}
+
+pub fn fit_wcs(pairs: [Pair], weights: [f64], terms: u64, from: SkyPoint, scale: f64) -> Option<Wcs> {
+    let matrix: [f64; 100] = [0.0; 100]
+    for i in 0..pairs.len() {
+        let t = powers(pairs[i].pixel.x / scale, pairs[i].pixel.y / scale)
+        for a in 0..terms {
+            let weighted = weights[i] * t[a]
+            for b in 0..a + 1 { matrix[a * STRIDE + b] += weighted * t[b] }
+        }
+    }
+    if !decompose(mut matrix, STRIDE, terms) { return .None }
+    let middle = from
+    let xi: [f64; 10] = [0.0; 10]
+    let eta: [f64; 10] = [0.0; 10]
+    for pass in 0..MIDDLE_MOVES + 1 {
+        xi = [0.0; 10]
+        eta = [0.0; 10]
+        let tangent = Tangent.at(middle)
+        for i in 0..pairs.len() {
+            if weights[i] == 0.0 { continue }
+            let t = powers(pairs[i].pixel.x / scale, pairs[i].pixel.y / scale)
+            let flat = tangent.flat(pairs[i].direction)
+            for a in 0..terms {
+                xi[a] += weights[i] * t[a] * flat.x
+                eta[a] += weights[i] * t[a] * flat.y
+            }
+        }
+        substitute(matrix, STRIDE, terms, mut xi)
+        substitute(matrix, STRIDE, terms, mut eta)
+        if pass == MIDDLE_MOVES || (xi[0].abs() < MIDDLE_SETTLED_RADIANS && eta[0].abs() < MIDDLE_SETTLED_RADIANS) { break }
+        middle = sky_from_plane(Flat { x: xi[0], y: eta[0] }, middle)
+    }
+    xi[0] = 0.0
+    eta[0] = 0.0
+    let determinant = (xi[1] * eta[2] - xi[2] * eta[1]) / scale
+    if determinant == 0.0 || !determinant.is_finite() { return .None }
+    .Some(Wcs { middle, xi, eta, terms, scale, inverse: [eta[2] / determinant, -xi[2] / determinant, -eta[1] / determinant, xi[1] / determinant] })
+}
+
+@inline
+pub fn Wcs.plane(wcs: Wcs, pixel: Flat) -> Flat {
+    let t = powers(pixel.x / wcs.scale, pixel.y / wcs.scale)
+    let flat = Flat { x: 0.0, y: 0.0 }
+    for a in 1..wcs.terms {
+        flat.x += wcs.xi[a] * t[a]
+        flat.y += wcs.eta[a] * t[a]
+    }
+    flat
+}
+
+@inline
+priv fn Wcs.unscaled(wcs: Wcs, flat: Flat) -> Flat { Flat { x: wcs.inverse[0] * flat.x + wcs.inverse[1] * flat.y, y: wcs.inverse[2] * flat.x + wcs.inverse[3] * flat.y } }
+
+@inline
+pub fn Wcs.pixel(wcs: Wcs, flat: Flat) -> Flat {
+    let pixel = wcs.unscaled(flat)
+    if wcs.terms <= LINEAR_TERMS { return pixel }
+    for _ in 0..INVERSE_STEPS {
+        let reached = wcs.plane(pixel)
+        let step = wcs.unscaled(Flat { x: flat.x - reached.x, y: flat.y - reached.y })
+        pixel.x += step.x
+        pixel.y += step.y
+    }
+    pixel
+}
+
+pub fn Wcs.determinant(wcs: Wcs) -> f64 { (wcs.xi[1] * wcs.eta[2] - wcs.xi[2] * wcs.eta[1]) / (wcs.scale * wcs.scale) }
+
+pub fn Wcs.is_finite(wcs: Wcs) -> bool {
+    for a in 0..CUBIC_TERMS {
+        if !wcs.xi[a].is_finite() || !wcs.eta[a].is_finite() { return false }
+    }
+    wcs.middle.ra.is_finite() && wcs.middle.dec.is_finite()
+}
+
+pub fn pose_wcs(pose: Pose, half_width: f64, half_height: f64) -> Option<Wcs> {
+    let pairs: Vec<Pair> = []
+    for corner in [(0.0f64, 0.0f64), (-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)] {
+        let pixel = Flat { x: corner.0 * half_width, y: corner.1 * half_height }
+        pairs.push(Pair { direction: pose.sky(pixel).vector(), pixel })
+    }
+    fit_wcs(pairs, [1.0, 1.0, 1.0, 1.0, 1.0], LINEAR_TERMS, pose.sky(Flat { x: 0.0, y: 0.0 }), std.f64.max(half_width, half_height))
+}
+
+pub struct Refined {
+    wcs: Wcs
+    matched: u64
+    rms_pixels: f64
+}
+
+priv fn distinct_pairs(wcs: Wcs, stars: [CatalogueStar], map: StarMap, radius: f64, most: u64) -> Vec<Pair> {
+    let tangent = Tangent.at(wcs.middle)
+    let pairs: Vec<Pair> = []
+    let squares: Vec<f64> = []
+    let claim = Vec.filled<u64>(map.stars.len(), UNCLAIMED)
+    let seen: u64 = 0
+    for star in stars {
+        if tangent.depth(star.direction) <= 0.0 { continue }
+        let expected = wcs.pixel(tangent.flat(star.direction))
+        if !map.shows(expected, 0.0) { continue }
+        seen += 1
+        if map.nearest(expected, radius) is .Some(near) {
+            let pair = Pair { direction: star.direction, pixel: map.stars[near.star] }
+            let held = claim[near.star]
+            if held == UNCLAIMED {
+                claim[near.star] = pairs.len()
+                pairs.push(pair)
+                squares.push(near.square)
+            } else if near.square < squares[held] {
+                pairs[held] = pair
+                squares[held] = near.square
+            }
+        }
+        if seen == most { break }
+    }
+    pairs
+}
+
+priv fn covers_picture(pairs: [Pair], map: StarMap, least: u64) -> bool {
+    let count: [u64; 9] = [0; 9]
+    let boxes = BOXES_ACROSS.to_f64()
+    for pair in pairs {
+        let column = std.num.min(((pair.pixel.x / map.half_width + 1.0) / 2.0 * boxes).to_u64(), BOXES_ACROSS - 1)
+        let row = std.num.min(((pair.pixel.y / map.half_height + 1.0) / 2.0 * boxes).to_u64(), BOXES_ACROSS - 1)
+        count[row * BOXES_ACROSS + column] += 1
+    }
+    for one in count {
+        if one < least { return false }
+    }
+    true
+}
+
+struct Settled {
+    wcs: Wcs
+    misses: Vec<f64>
+    weights: Vec<f64>
+    sigma: f64
+}
+
+priv fn settle(pairs: [Pair], terms: u64, from: SkyPoint, scale: f64, config: Config) -> Option<Settled> {
+    let weights = Vec.filled<f64>(pairs.len(), 1.0)
+    let misses = Vec.filled<f64>(pairs.len(), 0.0)
+    let settled: Option<Settled> = .None
+    let middle = from
+    let sigma = 0.0
+    for _ in 0..config.fit_reweights {
+        let .Some(wcs) = fit_wcs(pairs, weights, terms, middle, scale) else { return .None }
+        middle = wcs.middle
+        let tangent = Tangent.at(middle)
+        for i in 0..pairs.len() {
+            let wanted = tangent.flat(pairs[i].direction)
+            let reached = wcs.plane(pairs[i].pixel)
+            let off = wcs.unscaled(Flat { x: wanted.x - reached.x, y: wanted.y - reached.y })
+            misses[i] = (off.x * off.x + off.y * off.y).sqrt()
+        }
+        let sorted = misses.clone()
+        std.slice.sort_f64(mut sorted)
+        sigma = std.f64.max(config.fit_sigma_floor_pixels, MEDIAN_TO_SIGMA * sorted[sorted.len() / 2])
+        for i in 0..misses.len() {
+            let share = misses[i] / (config.tukey_sigmas * sigma)
+            weights[i] = if share < 1.0 { (1.0 - share * share) * (1.0 - share * share) } else { 0.0 }
+        }
+        settled = .Some(Settled { wcs, misses: [], weights: [], sigma })
+    }
+    let .Some(last) = settled else { return .None }
+    .Some(Settled { wcs: last.wcs, misses, weights, sigma })
+}
+
+pub fn refine(start: Wcs, stars: [CatalogueStar], map: StarMap, projection: Projection, config: Config) -> Option<Refined> {
+    let wcs = start
+    let radius = config.fit_start_radius_pixels
+    let refined: Option<Refined> = .None
+    for round in 0..config.fit_rounds {
+        let pairs = distinct_pairs(wcs, stars, map, radius, config.fit_stars)
+        if pairs.len() < config.final_matches_min { return .None }
+        let is_cubic = projection is .TanSip && round > 0 && pairs.len() >= config.cubic_stars_min && covers_picture(pairs, map, config.cubic_box_stars_min)
+        let .Some(settled) = settle(pairs, if is_cubic { CUBIC_TERMS } else { LINEAR_TERMS }, wcs.middle, start.scale, config) else { return .None }
+        wcs = settled.wcs
+        radius = std.f64.max(config.fit_last_radius_pixels, std.f64.min(radius, config.fit_radius_sigmas * settled.sigma))
+        let sum = 0.0
+        let kept: u64 = 0
+        for i in 0..pairs.len() {
+            if settled.weights[i] > 0.0 {
+                sum += settled.misses[i] * settled.misses[i]
+                kept += 1
+            }
+        }
+        if kept == 0 { return .None }
+        refined = .Some(Refined { wcs: wcs.clone(), matched: kept, rms_pixels: (sum / kept.to_f64()).sqrt() })
+    }
+    refined
+}

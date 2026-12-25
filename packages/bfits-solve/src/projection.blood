@@ -1,0 +1,85 @@
+namespace bfits_solve
+
+pub const TURN: f64 = 6.283185307179586
+pub const HALF_TURN: f64 = 3.141592653589793
+pub const QUARTER_TURN: f64 = 1.5707963267948966
+pub const DEGREE: f64 = 0.017453292519943295
+pub const ARCSECONDS_PER_RADIAN: f64 = 206264.80624709636
+
+@derive(Copy)
+pub struct Flat {
+    x: f64
+    y: f64
+}
+
+@derive(Copy)
+pub struct SkyPoint {
+    ra: f64
+    dec: f64
+}
+
+@derive(Copy)
+pub struct Vector {
+    x: f64
+    y: f64
+    z: f64
+}
+
+pub fn normal_ra(ra: f64) -> f64 {
+    let turned = ra - TURN * (ra / TURN).floor()
+    if turned >= TURN || turned < 0.0 { 0.0 } else { turned }
+}
+
+pub fn SkyPoint.vector(p: SkyPoint) -> Vector {
+    let (sin_ra, cos_ra) = std.f64.sin_cos(p.ra)
+    let (sin_dec, cos_dec) = std.f64.sin_cos(p.dec)
+    Vector { x: cos_dec * cos_ra, y: cos_dec * sin_ra, z: sin_dec }
+}
+
+pub fn separation(a: SkyPoint, b: SkyPoint) -> f64 {
+    let p = a.vector()
+    let q = b.vector()
+    let x = p.y * q.z - p.z * q.y
+    let y = p.z * q.x - p.x * q.z
+    let z = p.x * q.y - p.y * q.x
+    std.f64.atan2((x * x + y * y + z * z).sqrt(), p.x * q.x + p.y * q.y + p.z * q.z)
+}
+
+pub fn ra_distance(a: f64, b: f64) -> f64 {
+    let apart = normal_ra(a - b)
+    std.f64.min(apart, TURN - apart)
+}
+
+pub fn sky_from_plane(at: Flat, middle: SkyPoint) -> SkyPoint {
+    let (sin_dec, cos_dec) = std.f64.sin_cos(middle.dec)
+    let depth = cos_dec - at.y * sin_dec
+    SkyPoint {
+        ra: normal_ra(middle.ra + std.f64.atan2(at.x, depth)),
+        dec: std.f64.atan2(sin_dec + at.y * cos_dec, (at.x * at.x + depth * depth).sqrt()),
+    }
+}
+
+pub struct Tangent {
+    east: Vector
+    north: Vector
+    out: Vector
+}
+
+pub fn Tangent.at(p: SkyPoint) -> Tangent {
+    let (sin_ra, cos_ra) = std.f64.sin_cos(p.ra)
+    let (sin_dec, cos_dec) = std.f64.sin_cos(p.dec)
+    Tangent {
+        east: Vector { x: -sin_ra, y: cos_ra, z: 0.0 },
+        north: Vector { x: -sin_dec * cos_ra, y: -sin_dec * sin_ra, z: cos_dec },
+        out: Vector { x: cos_dec * cos_ra, y: cos_dec * sin_ra, z: sin_dec },
+    }
+}
+
+@inline
+pub fn Tangent.depth(t: Tangent, p: Vector) -> f64 { t.out.x * p.x + t.out.y * p.y + t.out.z * p.z }
+
+@inline
+pub fn Tangent.flat(t: Tangent, p: Vector) -> Flat {
+    let depth = t.depth(p)
+    Flat { x: (t.east.x * p.x + t.east.y * p.y) / depth, y: (t.north.x * p.x + t.north.y * p.y + t.north.z * p.z) / depth }
+}

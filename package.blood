@@ -1,7 +1,7 @@
 Package {
     name: "bfits"
-    version: "0.4.0"
+    version: "0.5.0"
     entry: "bfits.main"
     src: "src"
-    deps: [Dep { name: "image", source: .Blood }, Dep { name: "bfits_bg", source: .Path { path: "packages/bfits-bg" } }]
+    deps: [Dep { name: "image", source: .Blood }, Dep { name: "bfits_bg", source: .Path { path: "packages/bfits-bg" } }, Dep { name: "bfits_solve", source: .Path { path: "packages/bfits-solve" } }]
 }

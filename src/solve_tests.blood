@@ -1,0 +1,142 @@
+namespace bfits.solve_tests
+
+const SHOT: bfits_solve.Shot = bfits_solve.Shot { ra_degrees: 150.0, dec_degrees: 12.0, height_degrees: 2.5, distortion: 0.004 }
+
+struct Said { code: u8, out: str, err: str }
+
+priv fn say(root: str, line: str) -> Said needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.Malformed } {
+    let words: Vec<str> = ["solve"]
+    for word in line.split(" ") { words.push(word.replace("@", "$root/")) }
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
+        let code = bfits.run(words)
+        Said { code, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+priv fn prepare(root: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, bfits_solve.CatalogueError } {
+    bfits_solve.write_made_sky("$root/sky")?
+    let texts: Vec<(str, str)> = [("OBJECT", "M 42"), ("FILTER", "None"), ("OBSERVER", "Planted Person"), ("DATE-OBS", "2020-01-01T03:00:00")]
+    let numbers: Vec<(str, str)> = [("SITELAT", "33.45"), ("SITELONG", "-112.07")]
+    std.sys.Fs.write("$root/in.fits", bfits_solve.stored(bfits_solve.made_field("$root/sky", SHOT)?, .Colour, bfits_solve.ExtraCards { texts, numbers }))?
+}
+
+priv fn text_of(report: std.json.Value, name: str) -> str fails { NotFound } {
+    match report.get(name)? {
+        .Str(text) => text.clone(),
+        _ => "",
+    }
+}
+
+test "solve is listed with its options" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
+            assert bfits.run(["--help"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("solve")
+        }
+        let help = say("", "--help")?
+        assert help.code == 0
+        for option in ["--catalog", "--fov", "--fov-min", "--fov-max", "--ra", "--dec", "--radius", "--projection", "--threads", "--json", "--wcs", "--out", "--overwrite"] { assert help.out.contains(option) }
+    }
+}
+
+test "a solved stack gives a report, a position file and a copy that background reads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("bfits-solve")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        prepare(root)?
+        let said = say(root, "@in.fits --catalog @sky --json @out.json --wcs @out.wcs --out @out.fits")?
+        assert said.code == 0 && said.out.is_empty()
+        let report = std.json.decode_value_bytes(std.bytes.of_str(std.sys.Fs.read_text("$root/out.json")?), 16)?
+        assert report.get("solved")? is .Bool(true)
+        assert text_of(report, "program")? == "bfits" && text_of(report, "version")? == "0.5.0" && text_of(report, "projection")? == "TAN-SIP"
+        assert bfits_solve.miss_arcseconds(report, SHOT)? < 3.0
+        let before = std.sys.Fs.read("$root/in.fits")?
+        let after = std.sys.Fs.read("$root/out.fits")?
+        let old = bfits_solve.read_frame(bfits_solve.read_header(before)?, before.len())?
+        let new = bfits_solve.read_frame(bfits_solve.read_header(after)?, after.len())?
+        assert before[old.data_at..old.data_at + old.data_bytes()] == after[new.data_at..new.data_at + new.data_bytes()]
+        let header = std.text.from_utf8_slice(after[0..new.data_at])?
+        assert header.contains("'RA---TAN-SIP'") && header.contains("'DEC--TAN-SIP'") && header.contains("'M 42")
+        for gone in ["Planted", "33.45", "112.07", "2020-01", "SITELAT", "OBSERVER", "DATE-OBS"] { assert !header.contains(gone) }
+        provide { std.sys.Stdio.Capture, std.sys.Env.Empty } { assert bfits.run(["background", "$root/out.fits", "--out", "$root/flat.fits"]) == 0 }
+    }
+}
+
+test "an unsolved picture ends with code 3 and writes only the report" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("bfits-solve")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        prepare(root)?
+        std.sys.Fs.write("$root/noise.fits", bfits_solve.stored(bfits_solve.quiet_canvas(600, 400, 5), .Mono, bfits_solve.ExtraCards {}))?
+        for way in [("@noise.fits", "tooFewStars"), ("@in.fits --ra 300 --dec -40 --radius 10", "noMatch"), ("@in.fits --fov-min 2.0 --fov-max 2.4", "outsideLimits")] {
+            let said = say(root, "${way.0} --catalog @sky --json @no.json --wcs @no.wcs --out @no.fits --overwrite")?
+            assert said.code == 3
+            assert !std.sys.Fs.exists("$root/no.wcs")? && !std.sys.Fs.exists("$root/no.fits")?
+            let report = std.json.decode_value_bytes(std.bytes.of_str(std.sys.Fs.read_text("$root/no.json")?), 16)?
+            assert report.get("solved")? is .Bool(false)
+            assert text_of(report, "reason")? == way.1
+        }
+    }
+}
+
+test "bad options and unsafe paths end with code 2 and leave every file alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("bfits-solve")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        prepare(root)?
+        let input = std.sys.Fs.read("$root/in.fits")?
+        std.sys.Fs.write("$root/taken.fits", std.bytes.of_str("old"))?
+        let entries = std.sys.Fs.list(root)?.len()
+        for line in [
+            "@in.fits", "@in.fits --catalog @missing", "@in.fits --catalog @sky --fov 0.1", "@in.fits --catalog @sky --fov 2 --fov-min 1", "@in.fits --catalog @sky --fov-min 3 --fov-max 2", "@in.fits --catalog @sky --ra 10",
+            "@in.fits --catalog @sky --ra 400 --dec 0", "@in.fits --catalog @sky --ra 10 --dec 95", "@in.fits --catalog @sky --radius 5", "@in.fits --catalog @sky --projection zea", "@in.fits --catalog @sky --threads 0", "@in.fits --catalog @sky --unknown",
+            "@in.fits --catalog @sky -o @a.fits --out @b.fits", "@in.fits --catalog @sky --out @in.fits --overwrite", "@in.fits --catalog @sky --out @taken.fits", "@in.fits --catalog @sky --out @a.fits --wcs @a.fits", "@in.fits --catalog @sky --json @sky/a.json",
+        ] {
+            let said = say(root, line)?
+            assert said.code == 2
+            assert said.out.is_empty() && !said.err.is_empty()
+        }
+        assert std.sys.Fs.list(root)?.len() == entries
+        assert std.sys.Fs.read("$root/in.fits")? == input && std.sys.Fs.read_text("$root/taken.fits")? == "old"
+        assert say(root, "@absent.fits --catalog @sky")?.code == 1
+    }
+}
+
+test "tan and tan-sip both solve, and threads change no byte" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("bfits-solve")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        prepare(root)?
+        for way in [("tan", "'RA---TAN'"), ("tan-sip", "'RA---TAN-SIP'")] {
+            for threads in ["1", "4", "8"] { assert say(root, "@in.fits --catalog @sky --projection ${way.0} --threads $threads --output @$threads.fits --wcs @$threads.wcs --overwrite")?.code == 0 }
+            for ending in ["fits", "wcs"] {
+                let first = std.sys.Fs.read("$root/1.$ending")?
+                assert first == std.sys.Fs.read("$root/4.$ending")? && first == std.sys.Fs.read("$root/8.$ending")?
+            }
+            let position = std.text.from_utf8_slice(std.sys.Fs.read("$root/1.wcs")?)?
+            assert position.contains(way.1) && position.contains("A_ORDER") == (way.0 == "tan-sip")
+        }
+    }
+}
+
+test "the json, stats and preview files beside the input survive --overwrite" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("bfits-solve")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        prepare(root)?
+        for name in ["in.fits.json", "in.fits.stats.json", "in.fits.png"] {
+            std.sys.Fs.write("$root/$name", std.bytes.of_str("keep $name"))?
+            for option in ["--out", "--wcs", "--json"] {
+                let said = say(root, "@in.fits --catalog @sky $option @$name --overwrite")?
+                assert said.code == 2 && said.out.is_empty()
+                assert said.err.contains("beside the input")
+                assert std.sys.Fs.read_text("$root/$name")? == "keep $name"
+            }
+        }
+    }
+}

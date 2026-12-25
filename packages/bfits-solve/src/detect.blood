@@ -1,0 +1,224 @@
+namespace bfits_solve
+
+pub const EDGE_BLOCKS: u64 = 8
+const HOLE_REACH: u64 = 7
+const RING_INNER: i64 = 36
+const RING_OUTER: i64 = 52
+const RING_BLOCKS: u64 = 60
+const FLUX_REACH: i64 = 16
+const WINDOW_SPREAD: f64 = 2.88
+const SMOOTHED_NOISE: f32 = 0.375
+const BLOCK_CENTRE: f64 = 0.5
+
+@derive(Copy)
+pub struct Star {
+    x: f64
+    y: f64
+    flux: f64
+}
+
+@derive(Copy)
+struct Blob {
+    dx: f64
+    dy: f64
+    flux: f64
+}
+
+@overflow(wrap)
+priv fn smooth(above: [f32], here: [f32], below: [f32], mut out: [f32]) {
+    for x in 1..out.len() - 1 {
+        out[x] = (above[x - 1] + above[x + 1] + below[x - 1] + below[x + 1] + 2.0 * (above[x] + below[x] + here[x - 1] + here[x + 1]) + 4.0 * here[x]) * 0.0625
+    }
+}
+
+@overflow(wrap)
+priv fn next_above(values: [f32], limits: [f32], from: u64, to: u64) -> u64 {
+    let x = from
+    while x + 8 <= to {
+        let above = std.simd.boolx8.bitmask(std.simd.f32x8.load_slice(values, x) > std.simd.f32x8.load_slice(limits, x))
+        if above != 0 { return x + above.trailing_zeros().to_u64() }
+        x += 8
+    }
+    while x < to && !(values[x] > limits[x]) { x += 1 }
+    x
+}
+
+priv fn subtract(from: [f32], line: [f32], has_holes: bool, mut to: [f32]) {
+    for x in 0..to.len() { to[x] = from[x] - line[x] }
+    if !has_holes { return }
+    for value in mut to {
+        if !value.is_finite() { value = 0.0 }
+    }
+}
+
+@overflow(wrap)
+priv fn is_peak(smoothed: [f32], width: u64, x: u64, i: u64) -> bool {
+    let best = smoothed[i * width + x]
+    for j in 0..7u64 {
+        let from = (i + j - 3) * width + x - 3
+        let line = smoothed[from..from + 7]
+        for k in 0..7u64 {
+            if line[k] > best || line[k] == best && (j < 3 || j == 3 && k < 3) { return false }
+        }
+    }
+    true
+}
+
+priv fn is_near_hole(light: Light, x: u64, y: u64) -> bool {
+    if !light.has_holes { return false }
+    for row in y - HOLE_REACH..y + HOLE_REACH + 1 {
+        for column in x - HOLE_REACH..x + HOLE_REACH + 1 {
+            if !light.values[row * light.width + column].is_finite() { return true }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn ground_around(sky_free: [f32], width: u64, x: u64, i: u64) -> f32 {
+    let ring: [f32; 60] = [0.0; 60]
+    let count: u64 = 0
+    for a in 0..15u64 {
+        for c in 0..15u64 {
+            let down = a.to_i64() - 7
+            let across = c.to_i64() - 7
+            let square = down * down + across * across
+            if square >= RING_INNER && square <= RING_OUTER {
+                ring[count] = sky_free[(i + a - 7) * width + x + c - 7]
+                count += 1
+            }
+        }
+    }
+    std.slice.sort_f32(mut ring)
+    ring[RING_BLOCKS / 2]
+}
+
+@overflow(wrap)
+priv fn is_hot(sky_free: [f32], width: u64, x: u64, i: u64, ground: f32, share: f32) -> bool {
+    let total: f32 = 0.0
+    let largest: f32 = 0.0
+    for a in 0..3u64 {
+        for c in 0..3u64 {
+            let light = std.f32.max(sky_free[(i + a - 1) * width + x + c - 1] - ground, 0.0)
+            total += light
+            largest = std.f32.max(largest, light)
+        }
+    }
+    total <= 0.0 || largest > share * total
+}
+
+@overflow(wrap)
+priv fn blob_at(sky_free: [f32], width: u64, x: u64, i: u64, ground: f32, config: Config) -> Option<Blob> {
+    let dy = 0.0
+    let dx = 0.0
+    for _ in 0..config.centroid_moves {
+        let sum = 0.0
+        let sum_y = 0.0
+        let sum_x = 0.0
+        let weights: [f64; 9] = [0.0; 9]
+        for c in 0..9u64 {
+            let off = c.to_f64() - 4.0 - dx
+            weights[c] = (-(off * off) / WINDOW_SPREAD).exp()
+        }
+        for a in 0..9u64 {
+            let off = a.to_f64() - 4.0 - dy
+            let weight = (-(off * off) / WINDOW_SPREAD).exp()
+            for c in 0..9u64 {
+                let light = weight * weights[c] * (sky_free[(i + a - 4) * width + x + c - 4] - ground).to_f64()
+                sum += light
+                sum_y += light * off
+                sum_x += light * (c.to_f64() - 4.0 - dx)
+            }
+        }
+        if sum <= 0.0 { return .None }
+        dy += 2.0 * sum_y / sum
+        dx += 2.0 * sum_x / sum
+        if !(dy.abs() <= config.centroid_drift_max_blocks && dx.abs() <= config.centroid_drift_max_blocks) { return .None }
+    }
+    let flux = 0.0
+    for a in 0..9u64 {
+        for c in 0..9u64 {
+            let down = a.to_i64() - 4
+            let across = c.to_i64() - 4
+            if down * down + across * across <= FLUX_REACH { flux += (sky_free[(i + a - 4) * width + x + c - 4] - ground).to_f64() }
+        }
+    }
+    if flux > 0.0 { .Some(Blob { dx, dy, flux }) } else { .None }
+}
+
+priv fn strip_stars(light: Light, mesh: SkyMesh, config: Config, first: u64, end: u64) -> Vec<Star> {
+    let width = light.width
+    let rows = end - first + 2 * EDGE_BLOCKS
+    let sky_free = Vec.filled<f32>(rows * width, 0.0)
+    let smoothed = Vec.filled<f32>(rows * width, 0.0)
+    let line = Vec.filled<f32>(width, 0.0)
+    let knots = Vec.filled<f32>(mesh.across, 0.0)
+    for i in 0..rows {
+        let y = first - EDGE_BLOCKS + i
+        mesh_row(mesh.level, mesh, y, mut line, mut knots)
+        subtract(light.values[y * width..(y + 1) * width], line, light.has_holes, mut sky_free.slice_mut(i * width, (i + 1) * width))
+    }
+    for i in 1..rows - 1 {
+        smooth(sky_free[(i - 1) * width..i * width], sky_free[i * width..(i + 1) * width], sky_free[(i + 1) * width..(i + 2) * width], mut smoothed.slice_mut(i * width, (i + 1) * width))
+    }
+    let stars: Vec<Star> = []
+    for i in EDGE_BLOCKS..rows - EDGE_BLOCKS {
+        let y = first - EDGE_BLOCKS + i
+        mesh_row(mesh.noise, mesh, y, mut line, mut knots)
+        for x in 0..width { line[x] = line[x] * SMOOTHED_NOISE * config.detection_sigmas }
+        let row = smoothed[i * width..(i + 1) * width]
+        let x = EDGE_BLOCKS
+        loop {
+            x = next_above(row, line, x, width - EDGE_BLOCKS)
+            if x >= width - EDGE_BLOCKS { break }
+            if is_peak(smoothed, width, x, i) && !is_near_hole(light, x, y) {
+                let ground = ground_around(sky_free, width, x, i)
+                let rise = row[x] - ground
+                let stands_out = rise >= line[x] && rise >= config.rise_share_min * row[x]
+                if stands_out && !is_hot(sky_free, width, x, i, ground, config.hot_pixel_share) {
+                    if blob_at(sky_free, width, x, i, ground, config) is .Some(blob) {
+                        stars.push(Star { x: 2.0 * (x.to_f64() + blob.dx) + BLOCK_CENTRE, y: 2.0 * (y.to_f64() + blob.dy) + BLOCK_CENTRE, flux: blob.flux })
+                    }
+                }
+            }
+            x += 1
+        }
+    }
+    stars
+}
+
+pub fn by_brightness(a: Star, b: Star) -> Ordering {
+    if a.flux != b.flux { return b.flux.cmp(a.flux) }
+    if a.y != b.y { return a.y.cmp(b.y) }
+    a.x.cmp(b.x)
+}
+
+pub fn find_stars(light: Light, mesh: SkyMesh, config: Config, workers: u64) -> Vec<Star> needs { std.tasks.Tasks } {
+    if light.width <= 2 * EDGE_BLOCKS || light.height <= 2 * EDGE_BLOCKS { return [] }
+    let rows = light.height - 2 * EDGE_BLOCKS
+    let strips = std.num.min(config.detection_strips, rows)
+    let parts = std.tasks.for_n_bounded(strips, workers) { i => strip_stars(light, mesh, config, EDGE_BLOCKS + rows * i / strips, EDGE_BLOCKS + rows * (i + 1) / strips) }
+    let stars: Vec<Star> = []
+    for part in parts { stars.append_copy(part) }
+    stars.sort_by { a, b => by_brightness(a, b) }
+    stars
+}
+
+pub fn spread_evenly(stars: [Star], frame: Frame, boxes: f64, most: u64) -> Vec<Star> {
+    let width = frame.width.to_f64()
+    let height = frame.height.to_f64()
+    let side = (width * height / boxes).sqrt()
+    let across = std.num.max((width / side + 0.5).to_u64(), 1)
+    let down = std.num.max((height / side + 0.5).to_u64(), 1)
+    let per_box = share_of(most, across * down)
+    let count = Vec.filled<u64>(across * down, 0)
+    let chosen: Vec<Star> = []
+    for star in stars {
+        let column = std.num.min((star.x * across.to_f64() / width).to_u64(), across - 1)
+        let row = std.num.min((star.y * down.to_f64() / height).to_u64(), down - 1)
+        if count[row * across + column] == per_box { continue }
+        count[row * across + column] += 1
+        chosen.push(star)
+    }
+    chosen
+}

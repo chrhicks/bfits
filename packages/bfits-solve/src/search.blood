@@ -1,0 +1,272 @@
+namespace bfits_solve
+
+const NEIGHBOUR_REACH: f64 = 1.02
+const FIELD_CELL_STARS: u64 = 8
+
+pub struct Picture {
+    frame: Frame
+    few: StarMap
+    table: CodeTable
+    quick_radius: f64
+}
+
+pub fn quick_picture(few: Vec<Flat>, frame: Frame, config: Config) -> Picture {
+    let width = frame.width.to_f64()
+    let height = frame.height.to_f64()
+    Picture {
+        frame: frame.clone(),
+        table: code_table(picture_quads(few, width, height, config), config.code_tolerance),
+        few: star_map(few, width / 2.0, height / 2.0),
+        quick_radius: std.f64.max(config.quick_radius_pixels, config.quick_radius_share * std.f64.min(width, height)),
+    }
+}
+
+pub fn Picture.half_diagonal(picture: Picture) -> f64 { (picture.few.half_width * picture.few.half_width + picture.few.half_height * picture.few.half_height).sqrt() }
+
+@derive(Copy)
+pub struct ScaleRange {
+    least: f64
+    most: f64
+}
+
+pub fn pixels_per_radian(frame: Frame, fov_degrees: f64) -> f64 { frame.height.to_f64() / (2.0 * (fov_degrees * DEGREE / 2.0).tan()) }
+
+@derive(Copy)
+pub struct Pose {
+    tangent_at: SkyPoint
+    turn_x: f64
+    turn_y: f64
+    shift: Flat
+    is_mirrored: bool
+}
+
+pub fn Pose.scale(pose: Pose) -> f64 { (pose.turn_x * pose.turn_x + pose.turn_y * pose.turn_y).sqrt() }
+
+@inline
+pub fn Pose.pixel(pose: Pose, p: Flat) -> Flat {
+    let y = if pose.is_mirrored { -p.y } else { p.y }
+    Flat { x: pose.turn_x * p.x - pose.turn_y * y + pose.shift.x, y: pose.turn_y * p.x + pose.turn_x * y + pose.shift.y }
+}
+
+pub fn Pose.sky(pose: Pose, pixel: Flat) -> SkyPoint {
+    let square = pose.turn_x * pose.turn_x + pose.turn_y * pose.turn_y
+    let dx = pixel.x - pose.shift.x
+    let dy = pixel.y - pose.shift.y
+    let y = (dy * pose.turn_x - dx * pose.turn_y) / square
+    sky_from_plane(Flat { x: (dx * pose.turn_x + dy * pose.turn_y) / square, y: if pose.is_mirrored { -y } else { y } }, pose.tangent_at)
+}
+
+pub fn pose_from(tangent_at: SkyPoint, sky: [Flat], image: [Flat], one: Quad, other: Quad) -> Pose {
+    let sign = if other.is_mirrored { -1.0 } else { 1.0 }
+    let a = sky[one.a.to_u64()]
+    let b = sky[one.b.to_u64()]
+    let from = image[other.a.to_u64()]
+    let to = image[other.b.to_u64()]
+    let sx = b.x - a.x
+    let sy = sign * (b.y - a.y)
+    let px = to.x - from.x
+    let py = to.y - from.y
+    let square = sx * sx + sy * sy
+    let turn_x = (px * sx + py * sy) / square
+    let turn_y = (py * sx - px * sy) / square
+    let middle_x = (a.x + b.x) / 2.0
+    let middle_y = sign * (a.y + b.y) / 2.0
+    Pose {
+        tangent_at,
+        turn_x,
+        turn_y,
+        shift: Flat { x: (from.x + to.x) / 2.0 - (turn_x * middle_x - turn_y * middle_y), y: (from.y + to.y) / 2.0 - (turn_y * middle_x + turn_x * middle_y) },
+        is_mirrored: other.is_mirrored,
+    }
+}
+
+@derive(Copy)
+pub struct Tally {
+    hits: u64
+    seen: u64
+}
+
+pub struct Candidate {
+    pose: Pose
+    middle: SkyPoint
+    reach: f64
+    tally: Tally
+    tile: u64
+    order: u64
+}
+
+@overflow(wrap)
+priv fn tally_in(brightest: Brightest, tangent: Tangent, pose: Pose, middle: SkyPoint, reach: f64, picture: Picture, edge: f64) -> Tally {
+    let grid = brightest.grid
+    let tally = Tally { hits: 0, seen: 0 }
+    let side = ra_reach(middle.dec, reach)
+    for row in 0..grid.rows {
+        let low = grid.cell.low + row.to_f64() * grid.row_height
+        if middle.dec + reach < low || middle.dec - reach > low + grid.row_height { continue }
+        let columns = grid.across[row]
+        let width = grid.cell.width / columns.to_f64()
+        for column in 0..columns {
+            if ra_distance(grid.cell.left + (column.to_f64() + 0.5) * width, middle.ra) > side + width / 2.0 { continue }
+            for star in brightest.in_cell(grid.first[row] + column) {
+                if tangent.depth(star) <= 0.0 { continue }
+                let p = pose.pixel(tangent.flat(star))
+                if !picture.few.shows(p, edge) { continue }
+                tally.seen += 1
+                if picture.few.nearest(p, picture.quick_radius).is_some() { tally.hits += 1 }
+            }
+        }
+    }
+    tally
+}
+
+pub struct Scan {
+    quads: u64
+    agreeing: u64
+    found: Vec<Candidate>
+    border: Vec<Candidate>
+}
+
+@overflow(wrap)
+pub fn scan_tile(brightest: Brightest, tile: u64, picture: Picture, scales: ScaleRange, config: Config) -> Scan {
+    let grid = brightest.grid
+    let scan = Scan { quads: 0, agreeing: 0, found: [], border: [] }
+    let flat: [Flat; 8] = [Flat { x: 0.0, y: 0.0 }; 8]
+    let half_diagonal = picture.half_diagonal()
+    let border_min = if grid.count == 1 { 4 } else { config.border_matches_min }
+    for row in 0..grid.rows {
+        for column in 0..grid.across[row] {
+            let stars = brightest.in_cell(grid.first[row] + column)
+            let count = std.num.min(stars.len(), FIELD_CELL_STARS)
+            if count < 4 { continue }
+            let middle = grid.middle(row, column)
+            let tangent = Tangent.at(middle)
+            for i in 0..count { flat[i] = tangent.flat(stars[i]) }
+            for a in 0..count {
+                for b in a + 1..count {
+                    for c in b + 1..count {
+                        for d in c + 1..count {
+                            scan.quads += 1
+                            let one = quad_of(flat, [a, b, c, d])
+                            let bin = code_bin(one.code)
+                            if picture.table.is_empty_at(bin) { continue }
+                            for e in picture.table.start[bin]..picture.table.start[bin + 1] {
+                                let other = picture.table.quads[picture.table.entry[e.to_u64()].to_u64()]
+                                if !one.agrees(other, config.code_tolerance) { continue }
+                                let pose = pose_from(middle, flat, picture.few.stars, one, other)
+                                let scale = pose.scale()
+                                if !(scale >= scales.least && scale <= scales.most) { continue }
+                                scan.agreeing += 1
+                                let field = pose.sky(Flat { x: 0.0, y: 0.0 })
+                                let reach = std.f64.atan(half_diagonal / scale) * NEIGHBOUR_REACH
+                                let tally = tally_in(brightest, tangent, pose, field, reach, picture, config.quick_edge_pixels)
+                                let candidate = Candidate { pose, middle: field, reach, tally, tile, order: scan.agreeing }
+                                if tally.hits >= config.quick_matches_min { scan.found.push(candidate) } else if tally.hits >= border_min && !grid.cell.holds(field, reach) { scan.border.push(candidate) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    scan
+}
+
+priv fn read_brightest(folder: str, tile: u64, split: u64, per_cell: u64) -> Brightest needs { std.sys.Fs } fails { CatalogueError } {
+    let cell = catalogue_cell(tile)
+    let name = cell.file_name()
+    let bytes = read_tile(folder, name)?
+    brightest_per_cell(name, bytes.view_of(), cell_grid(cell, split), per_cell)?
+}
+
+priv fn scan_file(folder: str, tile: u64, split: u64, picture: Picture, scales: ScaleRange, config: Config) -> Scan needs { std.sys.Fs } fails { CatalogueError } {
+    scan_tile(read_brightest(folder, tile, split, config.cell_stars)?, tile, picture, scales, config)
+}
+
+@derive(Copy)
+struct Visit {
+    tile: u64
+    candidate: u64
+}
+
+priv fn visits_to(border: [Candidate]) -> Vec<Vec<Visit>> {
+    let keys: Vec<u64> = []
+    for i in 0..border.len() {
+        for tile in tiles_near(border[i].middle, border[i].reach) {
+            if tile != border[i].tile { keys.push(tile << 32 | i) }
+        }
+    }
+    std.slice.sort_u64(mut keys)
+    let groups: Vec<Vec<Visit>> = []
+    for key in keys {
+        let visit = Visit { tile: key >> 32, candidate: key & 0xffffffff }
+        let last = groups.len()
+        if last > 0 && groups[last - 1][0].tile == visit.tile { groups[last - 1].push(visit) } else { groups.push([visit]) }
+    }
+    groups
+}
+
+priv fn visit_file(folder: str, visits: [Visit], border: [Candidate], split: u64, picture: Picture, config: Config) -> Vec<Tally> needs { std.sys.Fs } fails { CatalogueError } {
+    let brightest = read_brightest(folder, visits[0].tile, split, config.cell_stars)?
+    let tallies: Vec<Tally> = []
+    for visit in visits {
+        let one = border[visit.candidate]
+        tallies.push(tally_in(brightest, Tangent.at(one.pose.tangent_at), one.pose, one.middle, one.reach, picture, config.quick_edge_pixels))
+    }
+    tallies
+}
+
+pub fn complete_border(folder: str, move border: Vec<Candidate>, split: u64, picture: Picture, config: Config, workers: u64) -> Vec<Candidate> needs { std.sys.Fs, std.tasks.Tasks } fails { CatalogueError } {
+    let groups = visits_to(border)
+    let parts = std.tasks.for_n_bounded(groups.len(), workers) { i => try visit_file(folder, groups[i], border, split, picture, config) }
+    for i in 0..groups.len() {
+        match parts[i] {
+            .Ok(tallies) => {
+                for j in 0..tallies.len() {
+                    let at = groups[i][j].candidate
+                    border[at].tally.hits += tallies[j].hits
+                    border[at].tally.seen += tallies[j].seen
+                }
+            },
+            .Err(fault) => fail fault.clone(),
+        }
+    }
+    border.retain { one => one.tally.hits >= config.quick_matches_min }
+    border
+}
+
+priv fn surprise(tally: Tally, chance: f64) -> f64 {
+    let expected = tally.seen.to_f64() * chance
+    let hits = tally.hits.to_f64()
+    hits * (hits / expected).ln() - hits + expected
+}
+
+pub struct SplitResult {
+    agreeing: u64
+    candidates: Vec<Candidate>
+}
+
+pub fn search_split(folder: str, tiles: [u64], split: u64, picture: Picture, scales: ScaleRange, config: Config, workers: u64) -> SplitResult needs { std.sys.Fs, std.tasks.Tasks } fails { CatalogueError } {
+    let parts = std.tasks.for_n_bounded(tiles.len(), workers) { i => try scan_file(folder, tiles[i], split, picture, scales, config) }
+    let agreeing: u64 = 0
+    let candidates: Vec<Candidate> = []
+    let border: Vec<Candidate> = []
+    for part in parts {
+        match part {
+            .Ok(scan) => {
+                agreeing += scan.agreeing
+                candidates.append_cloned(scan.found)
+                border.append_cloned(scan.border)
+            },
+            .Err(fault) => fail fault.clone(),
+        }
+    }
+    candidates.append_move(complete_border(folder, move border, split, picture, config, workers)?)
+    let chance = picture.few.stars.len().to_f64() * HALF_TURN * picture.quick_radius * picture.quick_radius / (4.0 * picture.few.half_width * picture.few.half_height)
+    candidates.sort_by { a, b =>
+        let left = surprise(a.tally, chance)
+        let right = surprise(b.tally, chance)
+        if left != right { right.cmp(left) } else if a.tile != b.tile { a.tile.cmp(b.tile) } else { a.order.cmp(b.order) }
+    }
+    candidates.truncate(config.candidates_most)
+    SplitResult { agreeing, candidates }
+}

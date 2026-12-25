@@ -1,0 +1,137 @@
+namespace bfits_solve
+
+const SIDECAR_ENDINGS: [str; 3] = [".json", ".stats.json", ".png"]
+
+pub struct OutputPlace {
+    label: str
+    standing: str
+    path: str
+    file: Option<std.sys.FileId>
+    exists: bool
+}
+
+pub struct OutputPlaces {
+    copy: Option<OutputPlace>
+    position: Option<OutputPlace>
+    report: Option<OutputPlace>
+}
+
+pub fn guard_paths(options: Solve, catalogue: str) -> OutputPlaces needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let input = path_text("the input", options.input)?
+    let input_path = std.path.resolve(input)?
+    let input_file = std.sys.Fs.stat_follow_os(options.input)?.file_id()
+    let sidecars = sidecars_of([standing_path(input)?, input_path.clone()])?
+    let catalogue_path = std.path.resolve(catalogue)?
+    let copy = optional_place("--out", options.out)?
+    let position = optional_place("--wcs", options.wcs)?
+    let report = if options.json.is_dash() { Option<OutputPlace>.None } else { Option.Some(place_for("--json", options.json)?) }
+    let places: Vec<OutputPlace> = []
+    for one in [copy.clone(), position.clone(), report.clone()] {
+        if one is .Some(place) { places.push(place.clone()) }
+    }
+    for i in 0..places.len() {
+        let place = places[i]
+        if place.path == input_path || same_file(place.file, input_file) { fail Refusal { reason: "${place.label} is the input file. The input is never replaced" } }
+        for sidecar in sidecars {
+            if sidecar.path == place.standing || sidecar.path == place.path || same_file(sidecar.file, place.file) { fail Refusal { reason: "${place.label} is a ${sidecar.ending} file beside the input. Those belong to the input and are never written" } }
+        }
+        if place.path.starts_with("$catalogue_path/") { fail Refusal { reason: "${place.label} is inside the catalogue folder. Nothing is written there" } }
+        for j in 0..i {
+            if places[j].path == place.path || same_file(places[j].file, place.file) { fail Refusal { reason: "${places[j].label} and ${place.label} are the same file" } }
+        }
+    }
+    for place in places {
+        if place.exists && !options.overwrite { fail Refusal { reason: "the ${place.label} file already exists. Add --overwrite to replace it" } }
+    }
+    OutputPlaces { copy, position, report }
+}
+
+struct Sidecar {
+    ending: str
+    path: str
+    file: Option<std.sys.FileId>
+}
+
+priv fn sidecars_of(inputs: Vec<str>) -> Vec<Sidecar> needs { std.sys.Fs } fails { Refusal } {
+    let sidecars: Vec<Sidecar> = []
+    for input in inputs {
+        for ending in SIDECAR_ENDINGS {
+            let path = "$input$ending"
+            let entry = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+            let file = match entry {
+                .Ok(found) => found.file_id(),
+                .Err(e) => if e.kind is .NotFound { Option<std.sys.FileId>.None } else { fail Refusal { reason: "the $ending file beside the input can't be checked: ${io_reason(e.kind)}" } },
+            }
+            sidecars.push(Sidecar { ending: ending.clone(), path, file })
+        }
+    }
+    sidecars
+}
+
+priv fn standing_path(text: str) -> str needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let given = std.path.parent(text) ?? ""
+    let name = std.path.file_name(text) catch { NotFound { .. } => fail Refusal { reason: "a path needs a file name" } }
+    std.path.join(std.path.resolve(if given.is_empty() { "." } else { given })?, name)
+}
+
+priv fn same_file(a: Option<std.sys.FileId>, b: Option<std.sys.FileId>) -> bool {
+    let .Some(left) = a else { return false }
+    let .Some(right) = b else { return false }
+    left.dev == right.dev && left.low == right.low && left.high == right.high
+}
+
+priv fn path_text(label: str, path: std.path.OsPath) -> str fails { Refusal } {
+    path.to_str() catch { std.Malformed { .. } => fail Refusal { reason: "$label path is not valid UTF-8" } }
+}
+
+priv fn optional_place(label: str, path: Option<std.path.OsPath>) -> Option<OutputPlace> needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let .Some(given) = path else { return .None }
+    .Some(place_for(label, given)?)
+}
+
+priv fn place_for(label: str, path: std.path.OsPath) -> OutputPlace needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    if path.is_dash() { fail Refusal { reason: "$label can't be -. Only --json writes to stdout" } }
+    let text = path_text(label, path)?
+    if text.is_empty() || text.ends_with("/") { fail Refusal { reason: "$label needs a file name" } }
+    let entry = try std.sys.Fs.lstat(text)
+    match entry {
+        .Ok(_) => existing_place(label, path, text)?,
+        .Err(e) => {
+            if !(e.kind is .NotFound) { fail Refusal { reason: "$label can't be used: ${io_reason(e.kind)}" } }
+            new_place(label, text)?
+        },
+    }
+}
+
+priv fn existing_place(label: str, path: std.path.OsPath, text: str) -> OutputPlace needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let target = try std.sys.Fs.stat_follow_os(path)
+    let .Ok(found) = target else { fail Refusal { reason: "$label is a link that points to nothing" } }
+    if !(found.kind is .File) { fail Refusal { reason: "$label exists and is not a plain file" } }
+    OutputPlace { label: label.clone(), standing: standing_path(text)?, path: std.path.resolve(text)?, file: found.file_id(), exists: true }
+}
+
+priv fn new_place(label: str, text: str) -> OutputPlace needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let given_parent = std.path.parent(text) ?? ""
+    let parent = if given_parent.is_empty() { "." } else { given_parent }
+    let folder = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(parent))
+    if !(folder is .Ok(found) && found.kind is .Dir) { fail Refusal { reason: "the folder for $label does not exist" } }
+    let standing = standing_path(text)?
+    OutputPlace { label: label.clone(), standing: standing.clone(), path: standing, file: .None, exists: false }
+}
+
+pub fn io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such file or folder",
+        .Denied => "permission denied",
+        .Exists => "it already exists",
+        .NotDir => "a part of the path is not a folder",
+        .IsDir => "it is a folder",
+        .Invalid => "the path or file is not valid",
+        .NotEmpty => "the folder is not empty",
+        .TimedOut => "it timed out",
+        .BrokenPipe => "the reader went away",
+        .UnexpectedEof => "the file ended early",
+        .WouldBlock => "it is busy",
+        .Other { code } => "system error $code",
+    }
+}
