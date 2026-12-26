@@ -61,7 +61,13 @@ pub fn write_tile_of(folder: str, depth: Depth, index: u64, stars_per_square_deg
         let dec = std.f64.asin(dice.range_f64(low, high))
         stars.push(MadeStar { ra24: (ra / RA_STEP).to_u32(), dec24: (dec / DEC_STEP).to_i32(), code: made_code(dice.unit()) })
     }
-    std.sys.Fs.write("$folder/${cell.name_in(depth)}", tile_bytes(move stars))?
+    write_unsynced("$folder/${cell.name_in(depth)}", tile_bytes(move stars))?
+}
+
+pub fn write_unsynced(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close(move file)?
+    std.sys.Fs.write_all(file, bytes)?
 }
 
 @derive(Copy)

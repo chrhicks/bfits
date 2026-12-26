@@ -68,10 +68,11 @@ priv fn centre_from(cards: [Card], mut notes: Vec<str>) -> Option<SkyPoint> {
 }
 
 priv fn height_from(cards: [Card], frame: Frame, config: Config, mut notes: Vec<str>) -> Option<f64> {
-    if find_card(cards, "XPIXSZ").is_some() && find_card(cards, "FOCALLEN").is_some() {
-        let step = MICRONS_PER_MILLIMETRE_IN_ARCSECONDS * (card_number(cards, "XPIXSZ") ?? 0.0) / (card_number(cards, "FOCALLEN") ?? 0.0)
+    let pixel_card = if (card_number(cards, "XPIXSZ") ?? 0.0) <= 0.0 && card_number(cards, "PIXSIZE1").is_some() { "PIXSIZE1" } else { "XPIXSZ" }
+    if find_card(cards, pixel_card).is_some() && find_card(cards, "FOCALLEN").is_some() {
+        let step = MICRONS_PER_MILLIMETRE_IN_ARCSECONDS * (card_number(cards, pixel_card) ?? 0.0) / (card_number(cards, "FOCALLEN") ?? 0.0)
         if usable_height(step, frame, config) is .Some(height) { return .Some(height) }
-        notes.push("XPIXSZ and FOCALLEN in the header do not give a usable picture height and were ignored")
+        notes.push("$pixel_card and FOCALLEN in the header do not give a usable picture height and were ignored")
     }
     if find_card(cards, "SCALE").is_some() {
         if usable_height(card_number(cards, "SCALE") ?? 0.0, frame, config) is .Some(height) { return .Some(height) }

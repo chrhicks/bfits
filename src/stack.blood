@@ -22,6 +22,7 @@ struct Stacked {
     used: Vec<u64>
     calibration: bfits.stack_report.Calibration
     reference: str
+    reference_index: Option<u64>
     reused: u64
     notes: Vec<str>
 }
@@ -149,7 +150,7 @@ priv fn produce(args: bfits.Stack, choices: Choices, mut watch: bfits.timing.Wat
     let bottom_up = night.header.bottom_up
     let finish = bfits.picture.finish(mut done.stack.planes, done.stack.uncovered, choices.range, args.rgb_equal, plan.workers)
     watch.lap("finish")
-    let facts = facts(night, done.used, done.reference, finish)
+    let facts = facts(night, done.used, done.reference_index, finish)
     bfits.fits_out.write(args.out, facts, done.stack.planes, bottom_up)?
     watch.lap("write")
     if args.preview is .Some(path) {
@@ -221,7 +222,7 @@ priv fn stacked(args: bfits.Stack, choices: Choices, night: bfits.sets.Night, pl
             k += 1
         }
     }
-    Stacked { stack, frames, used, calibration: calibration(night, masters), reference: measured.reference_name.clone(), reused: measured.reused, notes }
+    Stacked { stack, frames, used, calibration: calibration(night, masters), reference: measured.reference_name.clone(), reference_index: measured.reference_index, reused: measured.reused, notes }
 }
 
 priv fn objection(measured: Option<bfits.transforms.Measured>, unreadable: bool, max_rms: f64) -> Option<bfits.sets.Exclusion> {
@@ -276,7 +277,7 @@ priv fn calibration(night: bfits.sets.Night, masters: bfits.cal.Masters) -> bfit
     }
 }
 
-priv fn facts(night: bfits.sets.Night, used: Vec<u64>, reference: str, finish: bfits.picture.Finish) -> bfits.fits_out.Facts {
+priv fn facts(night: bfits.sets.Night, used: Vec<u64>, reference: Option<u64>, finish: bfits.picture.Finish) -> bfits.fits_out.Facts {
     let exposures: Vec<f64> = []
     let facts = bfits.fits_out.Facts {
         width: night.header.width,
@@ -301,10 +302,8 @@ priv fn facts(night: bfits.sets.Night, used: Vec<u64>, reference: str, finish: b
         facts.object = shot.labels.object.clone()
         facts.filter = shot.labels.filter.clone()
     }
-    for light in night.lights {
-        if light.name == reference {
-            if light.shot is .Some(shot) { facts.pointing = shot.labels.pointing.clone() }
-        }
+    if reference is .Some(index) {
+        if night.lights[index].shot is .Some(shot) { facts.pointing = shot.labels.pointing.clone() }
     }
     for i in used {
         if night.lights[i].shot is .Some(shot) {

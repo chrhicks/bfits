@@ -11,7 +11,7 @@ priv fn write_catalogue(folder: str, stars: [MadeStar]) needs { std.sys.Fs } fai
             if dec < cell.low || dec >= cell.high || ra < cell.left || ra >= cell.left + cell.width { continue }
             mine.push(bfits_solve.MadeStar { ra24: (ra / bfits_solve.RA_STEP).round().to_u32(), dec24: (dec / bfits_solve.DEC_STEP).round().to_i32(), code: (100.0 - 25.0 * star.light.log10()).round().to_u32() })
         }
-        std.sys.Fs.write("$folder/${cell.file_name()}", bfits_solve.tile_bytes(move mine))?
+        bfits_solve.write_unsynced("$folder/${cell.file_name()}", bfits_solve.tile_bytes(move mine))?
     }
 }
 

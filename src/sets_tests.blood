@@ -25,10 +25,10 @@ struct Asked {
 
 priv fn only(lights: Vec<str>) -> Asked { Asked { lights: lights.clone(), reference: .None, darks: [], flats: [], dark_flats: [], bias: [], ignore_filter: false } }
 
-priv fn night(asked: Asked) -> bfits.sets.Night needs { std.sys.Fs } fails { bfits.paths.Refusal, bfits.sets.Broken } {
+priv fn request_of(asked: Asked) -> bfits.sets.Request needs { std.sys.Fs } fails { bfits.paths.Refusal } {
     let reference: Option<bfits.paths.Source> = .None
     if asked.reference is .Some(path) { reference = .Some(bfits.paths.sources([path.clone()])?[0].clone()) }
-    bfits.sets.arrange(bfits.sets.Request {
+    bfits.sets.Request {
         lights: bfits.paths.sources(asked.lights)?,
         reference,
         darks: bfits.paths.sources(asked.darks)?,
@@ -39,8 +39,10 @@ priv fn night(asked: Asked) -> bfits.sets.Night needs { std.sys.Fs } fails { bfi
         temperature_tolerance: 2.0,
         ignore_filter: asked.ignore_filter,
         uncooled_tolerance: 10.0,
-    })?
+    }
 }
+
+priv fn night(asked: Asked) -> bfits.sets.Night needs { std.sys.Fs } fails { bfits.paths.Refusal, bfits.sets.Broken } { bfits.sets.arrange(request_of(asked)?)? }
 
 priv fn refusal(asked: Asked) -> str needs { std.sys.Fs } {
     try {
@@ -329,5 +331,119 @@ test "only cameras without a cooler take darks from further away" {
         assert paired(dir, ["EXPTIME = 60", "CCD-TEMP= -5"], ["EXPTIME = 60", "CCD-TEMP= -10"])? == "no dark"
         assert paired(dir, ["EXPTIME = 60", "CCD-TEMP= 22", "SET-TEMP= 14"], ["EXPTIME = 60", "CCD-TEMP= 14"])? == "no dark"
         assert paired(dir, ["EXPTIME = 60", "CCD-TEMP= 22"], ["EXPTIME = 60", "CCD-TEMP= 14", "SET-TEMP= 14"])? == "no dark"
+    }
+}
+
+priv fn dark_names(asked: Asked) -> Vec<str> needs { std.sys.Fs } fails { bfits.paths.Refusal, bfits.sets.Broken } {
+    let plan = night(asked)?
+    let .Some(group) = plan.lights[0].dark else { return [] }
+    [shot.name.clone() for shot in plan.darks[group].shots]
+}
+
+priv fn live_dark_names(asked: Asked) -> Vec<str> needs { std.sys.Fs } fails { bfits.paths.Refusal, bfits.sets.Broken, std.sys.IoError } {
+    let request = request_of(asked)?
+    let .Some(shot) = bfits.sets.look_at(asked.lights[0], std.sys.Fs.read(asked.lights[0])?).shot else { return [] }
+    let darks = bfits.sets.library(request, shot)?.darks
+    let .Some(group) = bfits.sets.matching_dark(darks, shot, request.tolerance()) else { return [] }
+    [one.name.clone() for one in darks[group].shots]
+}
+
+test "a dark with a measured temperature wins over one without, which stays the fallback" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let asked = only([bare(dir, "light.fits", "Light", ["EXPTIME = 60", "CCD-TEMP= 22"])?])
+        bare(dir, "darks/a-unknown.fits", "Dark", ["EXPTIME = 60"])?
+        bare(dir, "darks/b-near.fits", "Dark", ["EXPTIME = 60", "CCD-TEMP= 20"])?
+        asked.darks = ["$root/darks"]
+        assert dark_names(asked)? == ["b-near.fits"]
+        assert live_dark_names(asked)? == ["b-near.fits"]
+        assert night(asked)?.notes.is_empty()
+        bare(dir, "darks/b-near.fits", "Dark", ["EXPTIME = 60", "CCD-TEMP= 14"])?
+        assert dark_names(asked)? == ["b-near.fits"]
+        assert live_dark_names(asked)? == ["b-near.fits"]
+        bare(dir, "darks/b-near.fits", "Dark", ["EXPTIME = 60", "CCD-TEMP= 5"])?
+        assert dark_names(asked)? == ["a-unknown.fits"]
+        assert live_dark_names(asked)? == ["a-unknown.fits"]
+        assert night(asked)?.notes.len() == 1
+    }
+}
+
+test "dark-flats with a measured temperature are not mixed with ones without" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let asked = only([bare(dir, "light.fits", "Light", ["EXPTIME = 60"])?])
+        asked.flats = [bare(dir, "flat.fits", "Flat", ["EXPTIME = 1", "CCD-TEMP= 20"])?]
+        for i in 0..2 { bare(dir, "dark-flats/a$i.fits", "Dark", ["EXPTIME = 1"])? }
+        bare(dir, "dark-flats/b.fits", "Dark", ["EXPTIME = 1", "CCD-TEMP= 21"])?
+        asked.dark_flats = ["$root/dark-flats"]
+        assert [shot.name.clone() for shot in night(asked)?.offsets] == ["b.fits"]
+        asked.dark_flats = ["$root/dark-flats/a0.fits", "$root/dark-flats/a1.fits"]
+        assert night(asked)?.offsets.len() == 2
+    }
+}
+
+test "darks of two offsets are never averaged for a light without OFFSET" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let asked = only([bare(dir, "light.fits", "Light", ["EXPTIME = 60", "CCD-TEMP= 11"])?])
+        asked.darks = ["$root/darks"]
+        for i in 0..2 {
+            bare(dir, "darks/low$i.fits", "Dark", ["EXPTIME = 60", "CCD-TEMP= 10", "OFFSET  = 50"])?
+            bare(dir, "darks/high$i.fits", "Dark", ["EXPTIME = 60", "CCD-TEMP= 11", "OFFSET  = 150"])?
+        }
+        assert dark_names(asked)? == ["low0.fits", "low1.fits"]
+        assert live_dark_names(asked)? == ["low0.fits", "low1.fits"]
+        assert night(asked)?.notes == ["the darks have 2 OFFSET settings; using the 2 with OFFSET 50"]
+        bare(dir, "darks/high2.fits", "Dark", ["EXPTIME = 60", "CCD-TEMP= 11", "OFFSET  = 150"])?
+        assert dark_names(asked)? == ["high0.fits", "high1.fits", "high2.fits"]
+        assert live_dark_names(asked)? == ["high0.fits", "high1.fits", "high2.fits"]
+        asked.lights = [bare(dir, "stated.fits", "Light", ["EXPTIME = 60", "CCD-TEMP= 11", "OFFSET  = 50"])?]
+        assert dark_names(asked)? == ["low0.fits", "low1.fits"]
+        for i in 0..4 { bare(dir, "darks/none$i.fits", "Dark", ["EXPTIME = 60", "CCD-TEMP= 11"])? }
+        assert dark_names(asked)? == ["low0.fits", "low1.fits"]
+    }
+}
+
+test "flats, dark-flats and bias keep to one offset, the flats' own when there is one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let asked = only([bare(dir, "light.fits", "Light", ["EXPTIME = 60"])?])
+        for i in 0..3 {
+            if i < 2 { bare(dir, "flats/low$i.fits", "Flat", ["EXPTIME = 1", "OFFSET  = 50"])? }
+            bare(dir, "flats/high$i.fits", "Flat", ["EXPTIME = 1", "OFFSET  = 150"])?
+            bare(dir, "dark-flats/low$i.fits", "Dark", ["EXPTIME = 1", "OFFSET  = 50"])?
+            bare(dir, "bias/low$i.fits", "Bias", ["EXPTIME = 0", "OFFSET  = 50"])?
+            bare(dir, "darks/low$i.fits", "Dark", ["EXPTIME = 60", "OFFSET  = 50"])?
+        }
+        bare(dir, "dark-flats/high.fits", "Dark", ["EXPTIME = 1", "OFFSET  = 150"])?
+        bare(dir, "bias/high.fits", "Bias", ["EXPTIME = 0", "OFFSET  = 150"])?
+        bare(dir, "darks/high.fits", "Dark", ["EXPTIME = 60", "OFFSET  = 150"])?
+        asked.flats = ["$root/flats"]
+        asked.dark_flats = ["$root/dark-flats"]
+        let plan = night(asked)?
+        assert [shot.name.clone() for shot in plan.flats] == ["high0.fits", "high1.fits", "high2.fits"]
+        assert [shot.name.clone() for shot in plan.offsets] == ["high.fits"]
+        asked.dark_flats = []
+        asked.bias = ["$root/bias"]
+        assert [shot.name.clone() for shot in night(asked)?.offsets] == ["high.fits"]
+        asked.bias = []
+        asked.darks = ["$root/darks"]
+        let borrowed = night(asked)?
+        assert borrowed.offset is .DarkGroup(index) && borrowed.darks[index].shots[0].name == "high.fits"
+        assert borrowed.darks[borrowed.lights[0].dark ?? 9].shots.len() == 3
+        asked.darks = []
+        asked.bias = ["$root/bias/low0.fits"]
+        assert night(asked)?.notes.contains("the flats and the frames subtracted from them have different OFFSET settings; give bias or dark-flats with the flats' OFFSET")
+        asked.flats = ["$root/flats/low0.fits", "$root/flats/low1.fits"]
+        asked.bias = ["$root/bias"]
+        assert night(asked)?.offsets.len() == 3
     }
 }

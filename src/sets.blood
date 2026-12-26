@@ -2,6 +2,7 @@ namespace bfits.sets
 
 const SAME_EXPOSURE: f64 = 0.01
 const FREEZING: f64 = 0.0
+const OTHER_OFFSET: str = "the flats and the frames subtracted from them have different OFFSET settings; give bias or dark-flats with the flats' OFFSET"
 const UNCHECKED: str = "CCD-TEMP is missing from the lights or from their darks; their temperatures were not compared"
 
 pub struct Broken { pub reason: str, pub is_refused: bool = false }
@@ -50,6 +51,8 @@ pub struct Light {
 pub struct DarkGroup {
     pub exposure: Option<f64>
     pub temperature: Option<f64>
+    pub offset: Option<f64>
+    pub offset_rank: u64
     pub shots: Vec<Shot>
 }
 
@@ -128,13 +131,16 @@ pub fn arrange(request: Request) -> Night needs { std.sys.Fs } fails { bfits.pat
         assign_darks(mut lights, darks, request.tolerance())
         require_darks(lights, reference)?
         note_temperatures(lights, darks, tolerance, mut notes)
+        for light in lights {
+            if light.dark is .Some(index) { note_dark_offsets(darks, index, mut notes) }
+        }
     }
     let filter = lights_filter(lights)
     let flats: Vec<Shot> = []
     let offsets: Vec<Shot> = []
     let offset: Offset = .None
     if request.wants.flats {
-        flats = chosen_flats(open_all(request.flats, .Flats, setup)?, filter, request.ignore_filter, mut notes)?
+        flats = chosen_flats(open_all(request.flats, .Flats, setup)?, setup.offset, filter, request.ignore_filter, mut notes)?
         let below = flat_offset(request, setup, darks, flats, mut notes)?
         offsets = below.shots.clone()
         offset = below.offset
@@ -149,18 +155,26 @@ struct FlatOffset {
 }
 
 priv fn flat_offset(request: Request, setup: Setup, darks: Vec<DarkGroup>, flats: Vec<Shot>, mut notes: Vec<str>) -> FlatOffset needs { std.sys.Fs } fails { bfits.paths.Refusal, Broken } {
+    let below = below_flats(request, setup, darks, flats, mut notes)?
+    let subtracted = if below.offset is .DarkGroup(index) { darks[index].shots.clone() } else { below.shots.clone() }
+    if !subtracted.is_empty() && clash(flats[0].labels.offset, subtracted[0].labels.offset) == .Differs { notes.push(OTHER_OFFSET.clone()) }
+    below
+}
+
+priv fn below_flats(request: Request, setup: Setup, darks: Vec<DarkGroup>, flats: Vec<Shot>, mut notes: Vec<str>) -> FlatOffset needs { std.sys.Fs } fails { bfits.paths.Refusal, Broken } {
+    let wanted = if flats[0].labels.offset.is_some() { flats[0].labels.offset } else { setup.offset }
     if !request.wants.darks && (request.wants.dark_flats || request.wants.bias) {
         notes.push("no darks given; subtracting the master ${if request.wants.bias { "bias" } else { "dark-flat" }} from the lights too")
     }
     if request.wants.dark_flats {
-        return FlatOffset { shots: matching_dark_flats(open_all(request.dark_flats, .DarkFlats, setup)?, flats, request.temperature_tolerance)?, offset: .DarkFlats }
+        return FlatOffset { shots: matching_dark_flats(open_all(request.dark_flats, .DarkFlats, setup)?, flats, wanted, request.temperature_tolerance, mut notes)?, offset: .DarkFlats }
     }
     if request.wants.bias {
         let shots = open_all(request.bias, .Bias, setup)?
         if shots.is_empty() { fail nothing(.Bias, "has the same size, gain, offset and binning as the lights") }
-        return FlatOffset { shots, offset: .Bias }
+        return FlatOffset { shots: of_one_offset("bias frames", shots, wanted, mut notes), offset: .Bias }
     }
-    FlatOffset { shots: [], offset: stand_in(darks, flats, mut notes) }
+    FlatOffset { shots: [], offset: stand_in(darks, flats, wanted, mut notes) }
 }
 
 pub struct Library {
@@ -177,10 +191,11 @@ pub fn library(request: Request, light: Shot) -> Library needs { std.sys.Fs } fa
     let darks: Vec<DarkGroup> = if request.wants.darks { dark_groups(open_all(request.darks, .Darks, setup)?, request.temperature_tolerance) } else { [] }
     if matching_dark(darks, light, request.tolerance()) is .Some(index) {
         if light.labels.temperature.is_some() != darks[index].temperature.is_some() { notes.push(UNCHECKED.clone()) }
+        note_dark_offsets(darks, index, mut notes)
         if is_uncooled(light, darks[index]) && request.uncooled_tolerance > request.temperature_tolerance { notes.push("the camera seems to have no cooler; using darks up to ${bfits.report.number(request.uncooled_tolerance, 1)} C from each light") }
     }
     if !request.wants.flats { return Library { darks, flats: [], offsets: [], offset: .None, notes } }
-    let flats = chosen_flats(open_all(request.flats, .Flats, setup)?, light.labels.filter, request.ignore_filter, mut notes)?
+    let flats = chosen_flats(open_all(request.flats, .Flats, setup)?, setup.offset, light.labels.filter, request.ignore_filter, mut notes)?
     let below = flat_offset(request, setup, darks, flats, mut notes)?
     Library { darks, flats, offsets: below.shots, offset: below.offset, notes }
 }
@@ -388,27 +403,88 @@ priv fn middle(values: Vec<Option<f64>>) -> Option<f64> {
 
 priv fn before(a: Option<f64>, b: Option<f64>) -> std.Ordering { (a ?? -std.f64.INFINITY).cmp(b ?? -std.f64.INFINITY) }
 
+@derive(Copy, Eq)
+enum Clash { Agrees, Unknown, Differs }
+
+priv fn clash(wanted: Option<f64>, own: Option<f64>) -> Clash {
+    if wanted.is_none() || own == wanted { return .Agrees }
+    if own.is_none() { .Unknown } else { .Differs }
+}
+
+priv fn Clash.rank(clash: Clash) -> u64 {
+    match clash {
+        .Agrees => 0,
+        .Unknown => 1,
+        .Differs => 2,
+    }
+}
+
+priv fn by_offset(shots: Vec<Shot>) -> Vec<Vec<Shot>> {
+    let sets: Vec<Vec<Shot>> = []
+    for shot in shots {
+        let at: u64 = 0
+        while at < sets.len() && sets[at][0].labels.offset != shot.labels.offset { at += 1 }
+        if at == sets.len() { sets.push([]) }
+        sets[at].push(shot.clone())
+    }
+    sets.sort_by { a, b => b.len().cmp(a.len()).then(before(a[0].labels.offset, b[0].labels.offset)) }
+    sets
+}
+
+priv fn offset_name(offset: Option<f64>) -> str { if offset is .Some(x) { "with OFFSET ${bfits.report.number(x, 3)}" } else { "without OFFSET" } }
+
+priv fn note_offsets(what: str, count: u64, used: Vec<Shot>, mut notes: Vec<str>) {
+    if count < 2 { return }
+    let note = "the $what have $count OFFSET settings; using the ${used.len()} ${offset_name(used[0].labels.offset)}"
+    if !notes.contains(note) { notes.push(note) }
+}
+
+priv fn of_one_offset(what: str, shots: Vec<Shot>, wanted: Option<f64>, mut notes: Vec<str>) -> Vec<Shot> {
+    let sets = by_offset(shots)
+    let best: u64 = 0
+    for i in 0..sets.len() {
+        if clash(wanted, sets[i][0].labels.offset).rank() < clash(wanted, sets[best][0].labels.offset).rank() { best = i }
+    }
+    note_offsets(what, sets.len(), sets[best], mut notes)
+    sets[best].clone()
+}
+
+priv fn note_dark_offsets(groups: Vec<DarkGroup>, chosen: u64, mut notes: Vec<str>) {
+    let ranks: u64 = 0
+    for group in groups {
+        if same_exposure(group.exposure, groups[chosen].exposure) { ranks = std.num.max(ranks, group.offset_rank + 1) }
+    }
+    note_offsets("darks", ranks, groups[chosen].shots, mut notes)
+}
+
 pub fn dark_groups(shots: Vec<Shot>, tolerance: f64) -> Vec<DarkGroup> {
     let groups: Vec<DarkGroup> = []
     for alike in by_exposure(shots) {
-        let order: Vec<u64> = [i for i in 0..alike.len()]
-        order.sort_by { a, b => before(alike[a].labels.temperature, alike[b].labels.temperature).then(a.cmp(b)) }
-        let from: u64 = 0
-        while from < order.len() {
-            let coldest = alike[order[from]].labels.temperature
-            let end = from
-            while end < order.len() && within(coldest, alike[order[end]].labels.temperature, tolerance) { end += 1 }
-            let members = order[from..end].to_vec()
-            members.sort()
-            groups.push(DarkGroup {
-                exposure: middle([alike[i].labels.exposure for i in members]),
-                temperature: middle([alike[i].labels.temperature for i in members]),
-                shots: [alike[i].clone() for i in members],
-            })
-            from = end
-        }
+        let sets = by_offset(alike)
+        for rank in 0..sets.len() { add_by_temperature(mut groups, sets[rank], rank, tolerance) }
     }
     groups
+}
+
+priv fn add_by_temperature(mut groups: Vec<DarkGroup>, alike: Vec<Shot>, offset_rank: u64, tolerance: f64) {
+    let order: Vec<u64> = [i for i in 0..alike.len()]
+    order.sort_by { a, b => before(alike[a].labels.temperature, alike[b].labels.temperature).then(a.cmp(b)) }
+    let from: u64 = 0
+    while from < order.len() {
+        let coldest = alike[order[from]].labels.temperature
+        let end = from
+        while end < order.len() && within(coldest, alike[order[end]].labels.temperature, tolerance) { end += 1 }
+        let members = order[from..end].to_vec()
+        members.sort()
+        groups.push(DarkGroup {
+            exposure: middle([alike[i].labels.exposure for i in members]),
+            temperature: middle([alike[i].labels.temperature for i in members]),
+            offset: alike[0].labels.offset,
+            offset_rank,
+            shots: [alike[i].clone() for i in members],
+        })
+        from = end
+    }
 }
 
 priv fn within(a: Option<f64>, b: Option<f64>, tolerance: f64) -> bool { apart(a, b) <= tolerance }
@@ -442,17 +518,39 @@ pub fn matching_dark(groups: Vec<DarkGroup>, shot: Shot, tolerance: Tolerance) -
 priv fn nearest_group(groups: Vec<DarkGroup>, light: Light, tolerance: Tolerance) -> Option<u64> {
     let .Some(shot) = light.shot else { return .None }
     if light.excluded.is_some() { return .None }
-    let best: Option<u64> = .None
-    let least = std.f64.INFINITY
+    let best: Option<Fitness> = .None
+    let chosen: Option<u64> = .None
     for i in 0..groups.len() {
         let away = unlike(groups[i].temperature, shot.labels.temperature, tolerance.cooled)
         let limit = if is_uncooled(shot, groups[i]) { tolerance.uncooled } else { tolerance.cooled }
-        if same_exposure(groups[i].exposure, shot.labels.exposure) && away <= limit && away < least {
-            best = .Some(i)
-            least = away
+        if !same_exposure(groups[i].exposure, shot.labels.exposure) || away > limit { continue }
+        let own = Fitness {
+            is_temperature_unknown: groups[i].temperature.is_some() != shot.labels.temperature.is_some(),
+            clash: clash(shot.labels.offset, groups[i].offset).rank(),
+            offset_rank: groups[i].offset_rank,
+            away,
+        }
+        if best.is_none() || best is .Some(least) && own.is_better_than(least) {
+            best = .Some(own)
+            chosen = .Some(i)
         }
     }
-    best
+    chosen
+}
+
+@derive(Copy)
+struct Fitness {
+    is_temperature_unknown: bool
+    clash: u64
+    offset_rank: u64
+    away: f64
+}
+
+priv fn Fitness.is_better_than(own: Fitness, other: Fitness) -> bool {
+    if own.is_temperature_unknown != other.is_temperature_unknown { return other.is_temperature_unknown }
+    if own.clash != other.clash { return own.clash < other.clash }
+    if own.offset_rank != other.offset_rank { return own.offset_rank < other.offset_rank }
+    own.away < other.away
 }
 
 priv fn assign_darks(mut lights: Vec<Light>, groups: Vec<DarkGroup>, tolerance: Tolerance) {
@@ -495,7 +593,7 @@ pub fn require_exposure(groups: Vec<DarkGroup>, light: Shot) fails { bfits.paths
     if !(groups.any { group => same_exposure(group.exposure, light.labels.exposure) }) { fail nothing(.Darks, "has the light's exposure (${seconds(light.labels.exposure)}), size, gain, offset and binning") }
 }
 
-pub fn chosen_flats(shots: Vec<Shot>, filter: Option<str>, ignore_filter: bool, mut notes: Vec<str>) -> Vec<Shot> fails { bfits.paths.Refusal } {
+pub fn chosen_flats(shots: Vec<Shot>, wanted: Option<f64>, filter: Option<str>, ignore_filter: bool, mut notes: Vec<str>) -> Vec<Shot> fails { bfits.paths.Refusal } {
     let sets = by_exposure([shot.clone() for shot in shots if ignore_filter || shot.labels.filter == filter])
     if sets.is_empty() { fail nothing(.Flats, if ignore_filter { "has the lights' size and gain" } else { "has the lights' filter, size and gain" }) }
     let best: u64 = 0
@@ -505,30 +603,34 @@ pub fn chosen_flats(shots: Vec<Shot>, filter: Option<str>, ignore_filter: bool, 
     if sets.len() > 1 {
         notes.push("flats have ${sets.len()} exposures; using the ${sets[best].len()} at ${seconds(sets[best][0].labels.exposure)}")
     }
-    sets[best].clone()
+    of_one_offset("flats", sets[best], wanted, mut notes)
 }
 
 pub fn seconds(exposure: Option<f64>) -> str {
     if exposure is .Some(x) { "${bfits.report.number(x, 4)} s" } else { "an unknown exposure" }
 }
 
-pub fn matching_dark_flats(shots: Vec<Shot>, flats: Vec<Shot>, tolerance: f64) -> Vec<Shot> fails { bfits.paths.Refusal } {
+pub fn matching_dark_flats(shots: Vec<Shot>, flats: Vec<Shot>, wanted: Option<f64>, tolerance: f64, mut notes: Vec<str>) -> Vec<Shot> fails { bfits.paths.Refusal } {
     let exposure = middle([flat.labels.exposure for flat in flats])
     let temperature = middle([flat.labels.temperature for flat in flats])
     let matching = [shot.clone() for shot in shots if same_exposure(shot.labels.exposure, exposure) && unlike(shot.labels.temperature, temperature, tolerance) <= tolerance]
     if matching.is_empty() { fail nothing(.DarkFlats, "has the flats' exposure (${seconds(exposure)}), temperature, size and gain") }
-    matching
+    let compatible = first_filled([shot.clone() for shot in matching if clash(wanted, shot.labels.offset) != .Differs], matching)
+    let comparable = first_filled([shot.clone() for shot in compatible if shot.labels.temperature.is_some() == temperature.is_some()], compatible)
+    of_one_offset("dark-flats", comparable, wanted, mut notes)
 }
 
-priv fn stand_in(darks: Vec<DarkGroup>, flats: Vec<Shot>, mut notes: Vec<str>) -> Offset {
+priv fn first_filled(favourites: Vec<Shot>, others: Vec<Shot>) -> Vec<Shot> { if favourites.is_empty() { others.clone() } else { favourites.clone() } }
+
+priv fn stand_in(darks: Vec<DarkGroup>, flats: Vec<Shot>, wanted: Option<f64>, mut notes: Vec<str>) -> Offset {
     let temperature = middle([flat.labels.temperature for flat in flats])
     let best: Option<u64> = .None
-    let least = std.f64.INFINITY
+    let nearest: Option<Fitness> = .None
     for i in 0..darks.len() {
-        let away = apart(darks[i].temperature, temperature)
-        if best.is_none() || away < least {
+        let own = Fitness { is_temperature_unknown: false, clash: clash(wanted, darks[i].offset).rank(), offset_rank: darks[i].offset_rank, away: apart(darks[i].temperature, temperature) }
+        if nearest.is_none() || nearest is .Some(least) && own.is_better_than(least) {
             best = .Some(i)
-            least = away
+            nearest = .Some(own)
         }
     }
     if best is .Some(index) {

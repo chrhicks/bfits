@@ -57,6 +57,18 @@ test "the height comes from pixel size and focal length, then from SCALE" {
     assert scaled.height_degrees is .Some(plain) && (plain - 2.0).abs() < 1.0e-12
 }
 
+test "PIXSIZE1 stands in for a missing XPIXSZ" {
+    let expected = 4000.0 * 206.265 * 4.0 / 400.0 / 3600.0
+    let fallback = hints_of([number("PIXSIZE1", "4"), number("FOCALLEN", "400"), number("SCALE", "1")])
+    assert fallback.height_degrees is .Some(height) && (height - expected).abs() < 1.0e-12 && fallback.notes.is_empty()
+    let both = hints_of([number("PIXSIZE1", "9"), number("XPIXSZ", "4"), number("FOCALLEN", "400")])
+    assert both.height_degrees is .Some(stated) && (stated - expected).abs() < 1.0e-12
+    let zero = hints_of([number("XPIXSZ", "0"), number("PIXSIZE1", "4"), number("FOCALLEN", "400")])
+    assert zero.height_degrees is .Some(kept) && (kept - expected).abs() < 1.0e-12
+    let useless = hints_of([number("PIXSIZE1", "4"), number("FOCALLEN", "0")])
+    assert useless.height_degrees.is_none() && useless.notes.len() == 1
+}
+
 priv fn asked(words: [str]) -> Result<Asked, Refusal> {
     let line: Vec<str> = ["in.fits"]
     for word in words { line.push(word.clone()) }

@@ -183,6 +183,19 @@ priv fn Homography.refit(start: Homography, model: Model, pairs: Vec<bfits.pose.
     .Some(Fitted { map, weights, misses })
 }
 
+priv fn Fitted.survivors(fitted: Fitted) -> u64 {
+    let count: u64 = 0
+    for weight in fitted.weights { if weight > 0.0 { count += 1 } }
+    count
+}
+
+priv fn Homography.refit_as_borne(start: Homography, model: Model, pairs: Vec<bfits.pose.Pair>) -> Option<Fitted> {
+    let fitted = start.refit(model, pairs)
+    if model != .Projective { return fitted }
+    if fitted is .Some(bent) && bent.survivors() >= PLENTY_OF_PAIRS { return fitted }
+    start.refit(.Affine, pairs)
+}
+
 struct Rows {
     order: Vec<u64>
     heights: Vec<f64>
@@ -245,7 +258,7 @@ pub fn refine(reference: Vec<bfits.pose.Star>, frame: Vec<bfits.pose.Star>, vote
         let pairs = map.pairs(reference, frame, rows, step.0)
         if pairs.len() < FEWEST_PAIRS { return Attempt.Failed(.FewPairs) }
         let model = if step.1 == .Projective && pairs.len() < PLENTY_OF_PAIRS { Model.Affine } else { step.1 }
-        let .Some(fitted) = map.refit(model, pairs) else { return Attempt.Failed(.BadShape) }
+        let .Some(fitted) = map.refit_as_borne(model, pairs) else { return Attempt.Failed(.BadShape) }
         map = fitted.map
         used = [pairs[i] for i in 0..pairs.len() if fitted.weights[i] > 0.0]
         rms = root_mean_square(pairs, fitted)

@@ -215,6 +215,33 @@ priv fn relabelled(path: str, card: [u8]) -> Vec<u8> needs { std.sys.Fs } fails 
     bytes
 }
 
+test "the position cards come from the chosen reference, not from a light of the same name" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let stars = bfits.night_sky.stars(5)
+        let words: Vec<str> = ["stack"]
+        for k in 0u64..3 {
+            let pose = POSES[k]
+            let how = bfits.night.taken("Light Frame", 60.0)
+            how.more.push("RA      = ${10 + 10 * k}.5")
+            how.more.push("FOCALLEN= ${400 + 100 * k}")
+            let levels = bfits.night_sky.exposed(bfits.night_sky.seen(stars, bfits.night_sky.turned(pose[0], pose[1], pose[2])), 1.0)
+            words.push(bfits.night.write(dir, "night$k/light_001.fits", how, WIDTH, bfits.night.shaken(levels, bfits.night_sky.NOISE, 40 + k))?)
+        }
+        for k in 0u64..3 {
+            let line = words.clone()
+            for word in ["--ref", "$root/night$k/light_001.fits", "--out", "$root/out$k.fit", "--json", "$root/out$k.json"] { line.push(word.clone()) }
+            assert bfits.run(line) == 0
+            assert report(root, "out$k")?.stacked == 3
+            let picture = bfits.night_sky.read("$root/out$k.fit")?
+            assert bfits.night_sky.number(picture.value("RA")) == 10.5 + 10.0 * k.to_f64()
+            assert bfits.night_sky.number(picture.value("FOCALLEN")) == 400.0 + 100.0 * k.to_f64()
+        }
+    }
+}
+
 test "ignoring filters stacks unlabelled lights with labelled flats, pixel for pixel" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?

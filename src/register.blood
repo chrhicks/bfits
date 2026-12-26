@@ -12,6 +12,7 @@ pub struct Registered {
     pub lights: Vec<Option<bfits.transforms.Measured>>
     pub unreadable: Vec<bool>
     pub reference_name: str
+    pub reference_index: Option<u64>
     pub reference: bfits.normal.Levels
     pub reused: u64
     pub notes: Vec<str>
@@ -100,7 +101,7 @@ pub fn run(night: bfits.sets.Night, masters: bfits.cal.Masters, plan: Plan, mut 
     if plan.save is .Some(path) {
         if ids is .Some(own) { save(path, night, own, known, reference_record, chosen, levels)? }
     }
-    Registered { lights: known, unreadable, reference_name: chosen.name, reference: levels, reused, notes }
+    Registered { lights: known, unreadable, reference_name: chosen.name, reference_index: chosen.index, reference: levels, reused, notes }
 }
 
 priv fn position(all: Vec<u64>, wanted: u64) -> Option<u64> {

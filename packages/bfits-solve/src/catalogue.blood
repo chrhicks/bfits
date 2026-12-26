@@ -303,6 +303,10 @@ pub fn catalogue_cone(catalogue: Catalogue, middle: SkyPoint, reach: f64, most: 
 pub fn find_catalogue(folder: str) -> Catalogue needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
     let present = Set.new<str>()
     for entry in std.sys.Fs.list(folder)? { present.insert(entry.name.clone()) }
+    Catalogue { folder: folder.clone(), depth: deepest_among(present)? }
+}
+
+pub fn deepest_among(present: Set<str>) -> Depth fails { Refusal } {
     for depth in DEEPEST_FIRST {
         let found: u64 = 0
         for tile in 0..CATALOGUE_TILES {
@@ -310,7 +314,7 @@ pub fn find_catalogue(folder: str) -> Catalogue needs { std.sys.Fs } fails { Ref
         }
         if found == 0 { continue }
         if found < CATALOGUE_TILES { fail Refusal { reason: "the --catalog folder is incomplete: ${CATALOGUE_TILES - found} of $CATALOGUE_TILES files named ${depth.name()}_*.1476 are missing. The deepest catalogue in the folder is used, so complete it or remove it" } }
-        return Catalogue { folder: folder.clone(), depth }
+        return depth
     }
     fail Refusal { reason: "the --catalog folder holds no star catalogue: it needs all $CATALOGUE_TILES files named d05_*.1476, d50_*.1476 or d80_*.1476" }
 }

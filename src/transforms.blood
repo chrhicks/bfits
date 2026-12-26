@@ -1,6 +1,6 @@
 namespace bfits.transforms
 
-pub const VERSION: u64 = 3
+pub const VERSION: u64 = 4
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")

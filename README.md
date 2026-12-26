@@ -11,7 +11,7 @@ No daemon, no temporary FITS files, and no external imaging dependencies.
 Requires `blood` `0.0.20` (and its bundled `image` package).
 
 ```sh
-# Check, lint, and run all 433 release tests across the workspace
+# Check, lint, and run all 441 release tests across the workspace
 blood check
 blood lint src/*.blood packages/bfits-bg/src/*.blood packages/bfits-solve/src/*.blood packages/bfits-spcc/src/*.blood
 blood test --release
@@ -82,6 +82,7 @@ Useful flags:
 - `--rgb-equal` equalizes channel sky levels; `--output-norm fixed|minmax` sets output scaling (default `fixed`, divide by 65535).
 - `--ignore-filter` matches lights and flats without comparing `FILTER` header cards.
 - `--uncooled-temp-tolerance <C>` widens dark temperature matching for uncooled cameras without `SET-TEMP` above 0 °C (default `10`). When `--bias` or `--dark-flats` is supplied without `--darks`, the master bias/dark-flat is subtracted from both flats and lights. Hot pixels in darks are detected against a local 5×5 neighborhood so amp glow is not masked.
+- Darks with a `CCD-TEMP` near the light's are used before darks without one. Calibration frames with different `OFFSET` values are never averaged: the light's `OFFSET` decides, or the most common one when the light has none, and a note names the choice.
 - Non-private pointing and optics cards (`RA`, `DEC`, `OBJCTRA`, `OBJCTDEC`, `FOCALLEN`, `XPIXSZ`, `YPIXSZ`) are copied from the reference light into the stack header.
 - `--max-mem <MiB>` caps allocated stacking memory (default `2048`).
 - `--list <FILE>` reads additional light paths from a newline-delimited file.
@@ -156,7 +157,7 @@ bfits solve stack.fit --ra 23.46 --dec 30.64 --radius 5 --fov 2.24
 ```
 
 - `--catalog <DIR>` (or `BFITS_CATALOG`) names a folder with the 1,476 `d05_*.1476`, `d50_*.1476`, or `d80_*.1476` star files (the deepest set present is used, and must be complete). They are read directly; there is no index to build.
-- `--ra`, `--dec` (numeric or sexagesimal text) and `--fov` narrow the search, and are taken from the header when absent. Without `--radius`, a search that finds nothing within 15° goes on over the whole sky; without explicit `--fov*`, a failed header height falls back to blind FOV search. Explicit `--radius`, `--fov`, `--fov-min` and `--fov-max` are strict limits on the answer.
+- `--ra`, `--dec` (decimal degrees) and `--fov` narrow the search, and are taken from the header when absent. In the header, `RA` and `DEC` may be decimal degrees or sexagesimal text (hours and degrees). Without `--radius`, a search that finds nothing within 15° goes on over the whole sky; without explicit `--fov*`, a failed header height falls back to blind FOV search. Explicit `--radius`, `--fov`, `--fov-min` and `--fov-max` are strict limits on the answer.
 - `--projection tan-sip` (default) writes third-order lens distortion terms; `tan` writes a plain gnomonic position for programs that can't read them.
 - `-o`, `--out`, and `--output` write a copy with the same pixels and the position cards, without site, observer, date or mount cards.
 - Fields from 0.1° to 60° high are supported (`d50`/`d80` recommended below 0.25°).
@@ -177,7 +178,7 @@ bfits spcc --list-sensors
 
 - The input is a 32-bit float RGB stack with a TAN, TAN-SIP, or TPV (`PVi_j`) position, from `bfits solve --out` or found on the way with `--solve`. Run `bfits background` first if the sky has a gradient.
 - `--spcc-db <DIR>` (or `BFITS_SPCC_DB`) names the folder with the JSON curve files. The default is `siril/siril-spcc-database` in your data folder. It is only read.
-- `--filter <NAME>` adds a filter in front of a colour camera. A mono sensor takes `--red-filter`, `--green-filter` and `--blue-filter` (common CMOS families such as `Sony IMX571`, `IMX533`, `IMX455`, and `Panasonic MN34230` also resolve their mono family curves when given mono filter flags).
+- `--filter <NAME>` adds a filter in front of a colour camera. A mono sensor takes `--red-filter`, `--green-filter` and `--blue-filter` (common CMOS families such as `Sony IMX571`, `Sony IMX533`, `Sony IMX455`, and `Panasonic MN34230` also resolve their mono family curves when given mono filter flags).
 - Some names, such as `Sony IMX585`, are both a colour and a mono sensor. The three mono filters choose the mono one, and anything else the colour one. `--sensor-type osc|mono` says it outright, for example for a mono sensor with `--narrowband`. `--list-sensors` marks each name `[OSC]` or `[MONO]`; the mark is not part of the name.
 - `--narrowband <NM/WIDTH,NM/WIDTH>` describes a dual-band filter by its lines and widths in nm, or takes a preset: `hoo` (`656.3/3,500.7/3`), `l-extreme` (`656.3/7,500.7/7`), `l-ultimate` (`656.3/3,500.7/3`), `alp-t` (`656.3/5,500.7/5`), `sv220` (`656.3/7,500.7/7`), or `nbz` (`656.3/12,500.7/12`). If the header looks dual-band and no filter is given, `spcc` warns and goes on.
 - `--wb-ref <NAME>` picks what comes out white: `Average Spiral Galaxy` (default), `G2V`, or any name from `--list-wb-refs`.

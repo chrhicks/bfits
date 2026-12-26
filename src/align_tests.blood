@@ -108,6 +108,30 @@ test "another field, a mirror image and too few stars are turned away" {
     assert failure(attempt(few, few)) == "few-pairs"
 }
 
+priv fn with_strays(count: u64, wanted: bfits.align.Homography) -> bfits.align.Attempt {
+    let reference = [bfits.pose.Star { x: 200.0 + 0.93 * star.x, y: 200.0 + 0.9 * star.y, flux: star.flux, snr: star.snr } for star in field(21, count)]
+    let frame = seen(reference, wanted, 0.05)
+    for at in [count - 3, count - 1] { frame[at].x += 1.1 }
+    attempt(reference, frame)
+}
+
+test "thirty pairs that lose two strays are fitted without a bend" {
+    let wanted = turned(0.4, 14.0, -9.0, [0.0; 2])
+    match with_strays(30, wanted) {
+        .Aligned(found) => {
+            assert found.pairs.len() == 28
+            assert found.map.h[6] == 0.0 && found.map.h[7] == 0.0
+            assert error(found.map, wanted) < 0.1
+            assert found.rms < 0.1
+        }
+        .Failed(_) => { assert false }
+    }
+    match with_strays(34, wanted) {
+        .Aligned(found) => { assert found.pairs.len() == 32 && found.map.h[6] != 0.0 }
+        .Failed(_) => { assert false }
+    }
+}
+
 test "a dozen stars are enough when nearly all of them agree" {
     for count in [12u64, 15, 22, 29] {
         let aligned: u64 = 0
