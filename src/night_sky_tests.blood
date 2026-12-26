@@ -114,7 +114,8 @@ pub fn read(path: str) -> Picture needs { std.sys.Fs } fails { std.sys.IoError }
     let size = number(picture.value("NAXIS1")).to_u64() * number(picture.value("NAXIS2")).to_u64()
     let scale = number(picture.value("ADUSCALE"))
     let pedestal = number(picture.value("PEDESTAL"))
-    for colour in 0u64..3 {
+    let planes: u64 = if picture.value("NAXIS") == "3" { number(picture.value("NAXIS3")).to_u64() } else { 1 }
+    for colour in 0..planes {
         let plane: Vec<f64> = []
         for i in 0..size {
             let at = 2880 + (colour * size + i) * 4

@@ -11,6 +11,7 @@ pub struct Report {
     pub live_seconds: Option<f64>
     pub scale: str
     pub output_norm: str
+    pub planes: u64
     pub calibration: Calibration
     pub frames: Vec<Frame>
     pub rejected_low_percent: Vec<f64>

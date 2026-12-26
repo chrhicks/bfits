@@ -38,6 +38,7 @@ priv fn night(asked: Asked) -> bfits.sets.Night needs { std.sys.Fs } fails { bfi
         wants: bfits.sets.Wants { darks: !asked.darks.is_empty(), flats: !asked.flats.is_empty(), dark_flats: !asked.dark_flats.is_empty(), bias: !asked.bias.is_empty() },
         temperature_tolerance: 2.0,
         ignore_filter: asked.ignore_filter,
+        uncooled_tolerance: 10.0,
     })?
 }
 
@@ -113,7 +114,8 @@ test "dark-flats follow the flats' exposure and temperature, not their filter" {
         assert plan.offsets.len() == 1
         assert plan.offsets[0].name == "good.fits"
         assert plan.offset == .DarkFlats
-        assert plan.notes.len() == 1
+        assert plan.notes.len() == 2
+        assert plan.notes[1] == "no darks given; subtracting the master dark-flat from the lights too"
         asked.dark_flats = [std.path.join(dir.path(), "dark-flats/warm.fits")]
         assert refusal(asked).starts_with("--dark-flats: no frame there")
         asked.dark_flats = []
@@ -254,5 +256,78 @@ test "frames keep the order of the arguments and count once" {
         let plan = night(asked)?
         assert plan.reference == .Some(1)
         assert !plan.lights[1].stacked
+    }
+}
+
+priv fn kind_of(stated: str) -> bfits.labels.Kind fails { bfits.fits.Refusal } {
+    bfits.labels.kind(bfits.scene.file(bfits.scene.standard(4, 4, ["IMAGETYP= '$stated'"]), Vec.filled<u16>(16, 500), true)[..2880])?
+}
+
+test "frame types in other programs' spelling" {
+    for name in ["Dark Frame", "DARK", "dark", "DARKFLAT", "DarkFlat", "Flat Dark", "FLATDARK", "flat-dark", "Dark Flat", "MASTER DARK", " Master Dark ", "masterDark", "Master Flat Dark", "MASTER_DARK"] { assert kind_of(name)? == .Dark }
+    for name in ["Flat Field", "FLAT", "MASTER FLAT", "masterFlat", "Master Flat Frame"] { assert kind_of(name)? == .Flat }
+    for name in ["Bias Frame", "BIAS", "MASTER BIAS", "masterbias"] { assert kind_of(name)? == .Bias }
+    for name in ["Light Frame", "LIGHT", "light"] { assert kind_of(name)? == .Light }
+    for name in ["Master Light", "MASTER", "Snapshot", "Darkness"] { assert kind_of(name)? == .Other }
+    assert kind_of("")? == .Unstated
+}
+
+priv fn bare(dir: std.r#test.TempDir, name: str, kind: str, more: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cards: Vec<str> = ["IMAGETYP= '$kind'"]
+    for card in more { cards.push(card.clone()) }
+    let path = std.path.join(dir.path(), name)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write_atomic(path, bfits.scene.file(bfits.scene.standard(4, 4, cards), Vec.filled<u16>(16, 500), true))?
+    path
+}
+
+priv fn paired(dir: std.r#test.TempDir, light: Vec<str>, dark: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let asked = only([bare(dir, "light.fits", "Light", light)?])
+    asked.darks = [bare(dir, "dark.fits", "Dark", dark)?]
+    try { std.text.join(night(asked)?.notes, "; ") } catch {
+        bfits.paths.Refusal { .. } => "no dark"
+        bfits.sets.Broken { reason, .. } => reason
+    }
+}
+
+test "EXPOSURE and ISO are read when EXPTIME and GAIN are missing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        assert paired(dir, ["EXPOSURE= 60"], ["EXPTIME = 60"])? == ""
+        assert paired(dir, ["EXPOSURE= 60"], ["EXPTIME = 30"])? == "no dark"
+        assert paired(dir, ["EXPTIME = 60", "EXPOSURE= 30"], ["EXPTIME = 60"])? == ""
+        assert paired(dir, ["EXPTIME = 60", "ISO     = 800"], ["EXPTIME = 60", "ISO     = 1600"])? == "no dark"
+        assert paired(dir, ["EXPTIME = 60", "ISO     = 800"], ["EXPTIME = 60", "ISOSPEED= 800"])? == ""
+        assert paired(dir, ["EXPTIME = 60", "GAIN    = 1", "ISO     = 800"], ["EXPTIME = 60", "GAIN    = 1", "ISO     = 1600"])? == ""
+    }
+}
+
+test "a missing OFFSET or temperature does not keep darks from their lights, a differing one does" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let unchecked = "CCD-TEMP is missing from the lights or from their darks; their temperatures were not compared"
+        assert paired(dir, ["EXPTIME = 60", "OFFSET  = 50"], ["EXPTIME = 60"])? == ""
+        assert paired(dir, ["EXPTIME = 60"], ["EXPTIME = 60", "OFFSET  = 50"])? == ""
+        assert paired(dir, ["EXPTIME = 60", "OFFSET  = 50"], ["EXPTIME = 60", "OFFSET  = 30"])? == "no dark"
+        assert paired(dir, ["EXPTIME = 60", "GAIN    = 100"], ["EXPTIME = 60"])? == "no dark"
+        assert paired(dir, ["EXPTIME = 60"], ["EXPTIME = 60"])? == ""
+        assert paired(dir, ["EXPTIME = 60", "CCD-TEMP= 20"], ["EXPTIME = 60"])? == unchecked
+        assert paired(dir, ["EXPTIME = 60"], ["EXPTIME = 60", "CCD-TEMP= -10"])? == unchecked
+    }
+}
+
+test "only cameras without a cooler take darks from further away" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        assert paired(dir, ["EXPTIME = 60", "CCD-TEMP= 22"], ["EXPTIME = 60", "CCD-TEMP= 14"])? == "the camera seems to have no cooler; darks up to 8 C away were used for 1 of the lights"
+        assert paired(dir, ["EXPTIME = 60", "CCD-TEMP= 15"], ["EXPTIME = 60", "CCD-TEMP= 14"])? == ""
+        assert paired(dir, ["EXPTIME = 60", "CCD-TEMP= 25"], ["EXPTIME = 60", "CCD-TEMP= 14"])? == "no dark"
+        assert paired(dir, ["EXPTIME = 60", "CCD-TEMP= 5"], ["EXPTIME = 60", "CCD-TEMP= -1"])? == "no dark"
+        assert paired(dir, ["EXPTIME = 60", "CCD-TEMP= -5"], ["EXPTIME = 60", "CCD-TEMP= -10"])? == "no dark"
+        assert paired(dir, ["EXPTIME = 60", "CCD-TEMP= 22", "SET-TEMP= 14"], ["EXPTIME = 60", "CCD-TEMP= 14"])? == "no dark"
+        assert paired(dir, ["EXPTIME = 60", "CCD-TEMP= 22"], ["EXPTIME = 60", "CCD-TEMP= 14", "SET-TEMP= 14"])? == "no dark"
     }
 }

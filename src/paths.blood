@@ -15,6 +15,13 @@ pub struct Wanted {
     pub previews: bool
 }
 
+const FITS_ENDINGS: [str; 3] = [".fits", ".fit", ".fts"]
+
+pub fn is_fits(path: str) -> bool {
+    let folded = bfits.fits.upper(path)
+    FITS_ENDINGS.any { ending => folded.ends_with(bfits.fits.upper(ending)) }
+}
+
 struct Guard {
     trees: Vec<str>
     files: Set<str>
@@ -30,7 +37,7 @@ pub fn plan_batch(inputs: Vec<str>, out: str, wanted: Wanted) -> Vec<Item> needs
     let guard = Guard { trees: [], files: Set.new(), outputs: Set.new() }
     let found: Vec<Found> = []
     for input in inputs { gather(input, mut guard, mut found)? }
-    if found.is_empty() { fail Refusal { reason: "no .fits files in the given paths" } }
+    if found.is_empty() { fail Refusal { reason: "no .fits, .fit or .fts files in the given paths" } }
     if guard.holds(canonical(out)?) { fail Refusal { reason: "--out $out is inside an input directory" } }
     let items: Vec<Item> = []
     for frame in move found {
@@ -78,7 +85,7 @@ priv fn gather(input: str, mut guard: Guard, mut found: Vec<Found>) needs { std.
         return
     }
     guard.trees.push(canonical(input)?)
-    for frame in files_under(input, [".fits"])? {
+    for frame in files_under(input)? {
         guard.protect(frame.input)?
         found.push(Found { input: frame.input.clone(), name: frame.name.clone() })
     }
@@ -91,14 +98,14 @@ priv fn is_folder(input: str) -> bool needs { std.sys.Fs } fails { Refusal } {
     kind == .Dir
 }
 
-priv fn files_under(folder: str, endings: Vec<str>) -> Vec<Found> needs { std.sys.Fs } fails { Refusal } {
+priv fn files_under(folder: str) -> Vec<Found> needs { std.sys.Fs } fails { Refusal } {
     let walk = try { std.fs_ops.walk_dir_report(folder)? } catch {
         std.sys.IoError { kind, .. } => fail Refusal { reason: "cannot list $folder: $kind" }
     }
     if !walk.skipped.is_empty() { fail Refusal { reason: "cannot list ${walk.skipped[0]}" } }
     let inside: Vec<Found> = []
     for entry in walk.entries {
-        if !entry.is_dir && (endings.any { ending => entry.path.ends_with(ending) }) {
+        if !entry.is_dir && is_fits(entry.path) {
             inside.push(Found { input: entry.path.clone(), name: std.path.relative(folder, entry.path) })
         }
     }
@@ -128,7 +135,7 @@ pub fn every_source(inputs: Vec<str>) -> Vec<Source> needs { std.sys.Fs } fails 
     let all: Vec<Source> = []
     for input in inputs {
         let named = !is_folder(input)?
-        let found: Vec<Found> = if named { [Found { input: input.clone(), name: file_name(input) }] } else { files_under(input, [".fits", ".fit"])? }
+        let found: Vec<Found> = if named { [Found { input: input.clone(), name: file_name(input) }] } else { files_under(input)? }
         for one in found {
             all.push(Source { path: one.input.clone(), real: canonical(one.input)?, named })
         }
@@ -173,7 +180,7 @@ pub enum Written { Png, Fits }
 pub fn Protected.check(known: Protected, output: str, written: Written) needs { std.sys.Fs } fails { Refusal } {
     match written {
         .Png => { if !output.ends_with(".png") { fail Refusal { reason: "$output must end in .png" } } }
-        .Fits => { if !output.ends_with(".fit") && !output.ends_with(".fits") { fail Refusal { reason: "$output must end in .fit or .fits" } } }
+        .Fits => { if !is_fits(output) { fail Refusal { reason: "$output must end in .fits, .fit or .fts" } } }
     }
     let places = standing_and_target(output)?
     if (places.any { path => known.guard.files.contains(path) || known.guard.holds(path) }) { fail Refusal { reason: "writing $output would touch the input frames" } }
@@ -200,8 +207,9 @@ priv fn is_foreign(path: str) -> bool needs { std.sys.Fs } fails { Refusal } {
 }
 
 priv fn is_preview_of_a_frame(path: str) -> bool needs { std.sys.Fs } fails { Refusal } {
-    if !path.ends_with(".fits.png") && !path.ends_with(".fit.png") { return false }
+    if !path.ends_with(".png") { return false }
     let frame: view str = path[0..path.len() - 4]
+    if !is_fits(frame) { return false }
     try { std.sys.Fs.exists(frame.to_owned())? } catch {
         std.sys.IoError { kind, .. } => fail Refusal { reason: "cannot read $frame: $kind" }
     }

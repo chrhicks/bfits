@@ -2,7 +2,7 @@ namespace bfits.live_session
 
 const SHAPE_SNR: f64 = 25.0
 const MOST_SHAPED: u64 = 300
-const FEWEST_FIRST_STARS: u64 = 30
+const FEWEST_FIRST_STARS: u64 = 10
 const ALREADY_EXCLUDED: str = "already-excluded"
 
 pub struct Settings {
@@ -78,6 +78,7 @@ pub struct Blend {
     pub gain_measured: bool
     pub weight: f64
     pub levels: bfits.normal.Levels
+    pub colours: u64
 }
 
 pub struct Added {
@@ -231,7 +232,7 @@ priv fn Session.measure(mut session: Session, shot: bfits.sets.Shot, mut added: 
     session.open_library(shot)?
     if session.settings.calibration.wants.darks {
         if session.lead.is_none() { bfits.sets.require_exposure(session.calibration.library.darks, shot)? }
-        let .Some(group) = bfits.sets.matching_dark(session.calibration.library.darks, shot, session.settings.calibration.temperature_tolerance) else {
+        let .Some(group) = bfits.sets.matching_dark(session.calibration.library.darks, shot, session.settings.calibration.tolerance()) else {
             added.because(.Excluded, bfits.sets.Exclusion.NoMatchingDark.text())
             return
         }
@@ -308,7 +309,7 @@ priv fn blend(reference: bfits.normal.Levels, found: bfits.transforms.Found, col
         let ratio = reference.noise[colour] / (gain * found.levels.noise[colour])
         weight += ratio * ratio / colours.to_f64()
     }
-    Blend { gain, gain_measured: found.star_gain.is_some(), weight, levels: found.levels }
+    Blend { gain, gain_measured: found.star_gain.is_some(), weight, levels: found.levels, colours }
 }
 
 priv fn Session.open_library(mut session: Session, shot: bfits.sets.Shot) needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken } {
@@ -336,6 +337,7 @@ priv fn open_calibration(request: bfits.sets.Request, shot: bfits.sets.Shot, rul
         offset = .DarkFlats
     }
     calibration.masters = bfits.cal.build(night_of(shot.header, [], calibration.library.flats, offsets, offset), rules)?
+    if request.wants.darks { calibration.masters.offset = .None }
     calibration.dead = .Some(calibration.masters.flagged.pop() ?? bfits.plane.nothing_hidden())
     calibration
 }
@@ -373,7 +375,7 @@ pub fn Session.is_empty(session: Session) -> bool { session.lead.is_none() }
 
 pub fn Session.notes(session: Session) -> Vec<str> { session.calibration.library.notes.clone() }
 
-pub fn Session.reference(session: Session) -> Option<view bfits.sets.Shot> from { session } { if session.lead is .Some(lead) { .Some(lead.shot) } else { .None } }
+pub fn Session.reference(session: Session) -> Option<bfits.sets.Shot> { if session.lead is .Some(lead) { .Some(lead.shot.clone()) } else { .None } }
 
 pub fn Session.ground(session: Session) -> bfits.live_render.Ground {
     let .Some(lead) = session.lead else { return bfits.live_render.Ground { sky: [0.0; 3], pedestal: 0.0 } }
@@ -391,6 +393,7 @@ pub fn Session.facts(session: Session) -> bfits.fits_out.Facts {
     let facts = bfits.fits_out.Facts {
         width: session.canvas.width,
         height: session.canvas.height,
+        planes: session.canvas.colours(),
         stacked: session.frames,
         exposure: .None,
         live: .None,
@@ -399,6 +402,7 @@ pub fn Session.facts(session: Session) -> bfits.fits_out.Facts {
         instrument: .None,
         object: .None,
         filter: .None,
+        pointing: [],
         scale: bfits.picture.FULL_SCALE,
         pedestal: ground.pedestal,
     }
@@ -408,6 +412,7 @@ pub fn Session.facts(session: Session) -> bfits.fits_out.Facts {
         facts.instrument = lead.shot.labels.instrument.clone()
         facts.object = lead.shot.labels.object.clone()
         facts.filter = lead.shot.labels.filter.clone()
+        facts.pointing = [bfits.labels.Card { name: card.name.clone(), value: binned(card, session.settings.bin) } for card in lead.shot.labels.pointing]
     }
     let known: Vec<f64> = []
     let total: f64 = 0.0
@@ -422,6 +427,13 @@ pub fn Session.facts(session: Session) -> bfits.fits_out.Facts {
     std.slice.sort_f64(mut known)
     facts.exposure = .Some((known[(known.len() - 1) / 2] + known[known.len() / 2]) / 2.0)
     facts
+}
+
+priv fn binned(card: bfits.labels.Card, bin: u64) -> bfits.labels.Value {
+    match card.value {
+        .Number(value) => .Number(if card.is_pixel_size() { value * bin.to_f64() } else { value }),
+        .Text(value) => .Text(value.clone()),
+    }
 }
 
 priv fn effective(native: Option<f64>, bin: u64) -> Option<f64> {

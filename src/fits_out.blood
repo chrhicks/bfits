@@ -10,6 +10,7 @@ const SHORTEST_TEXT: u64 = 8
 pub struct Facts {
     pub width: u64
     pub height: u64
+    pub planes: u64
     pub stacked: u64
     pub exposure: Option<f64>
     pub live: Option<f64>
@@ -18,6 +19,7 @@ pub struct Facts {
     pub instrument: Option<str>
     pub object: Option<str>
     pub filter: Option<str>
+    pub pointing: Vec<bfits.labels.Card>
     pub scale: f64
     pub pedestal: f64
 }
@@ -74,10 +76,10 @@ pub fn header_from(program: str, facts: Facts) -> Vec<u8> {
     let cards = Cards { bytes: [] }
     cards.plain("SIMPLE", "T")
     cards.plain("BITPIX", "-32")
-    cards.plain("NAXIS", "3")
+    cards.plain("NAXIS", if facts.planes == 1 { "2" } else { "3" })
     cards.plain("NAXIS1", "${facts.width}")
     cards.plain("NAXIS2", "${facts.height}")
-    cards.plain("NAXIS3", "3")
+    if facts.planes > 1 { cards.plain("NAXIS3", "${facts.planes}") }
     cards.plain("EXTEND", "T")
     cards.number("BZERO", 0.0)
     cards.number("BSCALE", 1.0)
@@ -91,6 +93,12 @@ pub fn header_from(program: str, facts: Facts) -> Vec<u8> {
     cards.text_if("INSTRUME", facts.instrument)
     cards.text_if("OBJECT", facts.object)
     cards.text_if("FILTER", facts.filter)
+    for card in facts.pointing {
+        match card.value {
+            .Number(value) => cards.number(card.name, value),
+            .Text(value) => cards.text(card.name, value),
+        }
+    }
     cards.number("ADUSCALE", facts.scale)
     cards.number("PEDESTAL", facts.pedestal)
     cards.push("END")
@@ -111,8 +119,7 @@ priv fn fill(file: std.sys.AtomicFile, facts: Facts, planes: Vec<bfits.plane.Pla
     file.write_all(header(facts))?
     let row_bytes = facts.width * 4
     let buffer = Vec.filled<u8>(bfits.plane.PART_ROWS * row_bytes, 0)
-    for colour in 0..3 {
-        let plane = planes[colour % planes.len()]
+    for plane in planes {
         let y: u64 = 0
         while y < facts.height {
             let rows = std.num.min(bfits.plane.PART_ROWS, facts.height - y)
@@ -124,7 +131,7 @@ priv fn fill(file: std.sys.AtomicFile, facts: Facts, planes: Vec<bfits.plane.Pla
             y += rows
         }
     }
-    let over = facts.height * row_bytes * 3 % BLOCK
+    let over = facts.height * row_bytes * facts.planes % BLOCK
     if over > 0 { file.write_all(Vec.filled<u8>(BLOCK - over, 0))? }
 }
 

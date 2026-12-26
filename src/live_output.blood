@@ -112,8 +112,8 @@ pub fn describe(mut w: std.json.Writer, added: bfits.live_session.Added) {
         w.field_f64("gain", bfits.stack_report.rounded(blend.gain, 6))
         w.field_bool("gainMeasured", blend.gain_measured)
         w.field_f64("weight", bfits.stack_report.rounded(blend.weight, 6))
-        few(mut w, "sky", blend.levels.sky, 3)
-        few(mut w, "noise", blend.levels.noise, 3)
+        few(mut w, "sky", blend.levels.sky[..blend.colours], 3)
+        few(mut w, "noise", blend.levels.noise[..blend.colours], 3)
     } else {
         for name in ["gain", "gainMeasured", "weight", "sky", "noise"] { w.field_null(name) }
     }

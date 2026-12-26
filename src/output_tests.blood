@@ -22,16 +22,21 @@ test "the header holds the listed cards and nothing from the site or the clock" 
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
-        let planted: Vec<str> = ["BAYERPAT= 'RGGB'", "INSTRUME= 'Camera''s'", "OBJECT  = 'M 1'", "FILTER  = 'None'", "XBINNING= 1", "YBINNING= 1", "SITELAT = 33.4484", "SITELONG= -112.074", "OBSERVER= 'Planted Person'", "DATE-OBS= '2031-01-02T03:04:05'", "RA      = 83.633", "HISTORY planted"]
+        let planted: Vec<str> = ["BAYERPAT= 'RGGB'", "INSTRUME= 'Camera''s'", "OBJECT  = 'M 1'", "FILTER  = 'None'", "XBINNING= 1", "YBINNING= 1", "SITELAT = 33.4484", "SITELONG= -112.074", "OBSERVER= 'Planted Person'", "DATE-OBS= '2031-01-02T03:04:05'", "RA      = 83.633", "OBJCTRA = '05 34 32'", "DEC     = '+22.01'", "OBJCTDEC= 'Planted Person'", "YPIXSZ  = bad", "XPIXSZ  = 3.76", "HISTORY planted"]
         let picture = one(dir, "a", planted, bfits.night.even(WIDTH, HEIGHT, 900.0), ["--json", "${dir.path()}/a.json", "--save-transforms", "${dir.path()}/t.json"])?
         let names: Vec<str> = []
         for card in picture.cards {
             let name: view str = card[0..8]
             if !name.trim().is_empty() { names.push(name.trim()) }
         }
-        assert names == ["SIMPLE", "BITPIX", "NAXIS", "NAXIS1", "NAXIS2", "NAXIS3", "EXTEND", "BZERO", "BSCALE", "ROWORDER", "PROGRAM", "STACKCNT", "EXPTIME", "LIVETIME", "XBINNING", "YBINNING", "INSTRUME", "OBJECT", "FILTER", "ADUSCALE", "PEDESTAL", "END"]
+        assert names == ["SIMPLE", "BITPIX", "NAXIS", "NAXIS1", "NAXIS2", "NAXIS3", "EXTEND", "BZERO", "BSCALE", "ROWORDER", "PROGRAM", "STACKCNT", "EXPTIME", "LIVETIME", "XBINNING", "YBINNING", "INSTRUME", "OBJECT", "FILTER", "RA", "DEC", "OBJCTRA", "XPIXSZ", "ADUSCALE", "PEDESTAL", "END"]
         assert picture.value("INSTRUME") == "'Camera''s'"
         assert picture.value("NAXIS1") == "128"
+        assert picture.value("NAXIS") == "3"
+        assert picture.value("OBJCTRA") == "'05 34 32'"
+        assert bfits.night_sky.number(picture.value("RA")) == 83.633
+        assert bfits.night_sky.number(picture.value("DEC")) == 22.01
+        assert bfits.night_sky.number(picture.value("XPIXSZ")) == 3.76
         assert picture.value("BITPIX") == "-32"
         for name in ["a.json", "t.json"] {
             let text = std.sys.Fs.read_text("${dir.path()}/$name")?
@@ -55,18 +60,22 @@ test "every Bayer pattern puts each colour in its own plane" {
     }
 }
 
-test "mono frames fill all three planes, and bottom-up frames come out top-down" {
+test "mono frames make one plane, and bottom-up frames come out top-down" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let slope: Vec<f64> = [1000.0 + 5.0 * (i / WIDTH).to_f64() for i in 0..WIDTH * HEIGHT]
         let down = one(dir, "down", ["ROWORDER= 'TOP-DOWN'"], slope, ["--preview", "${dir.path()}/down.png"])?
         let up = one(dir, "up", ["ROWORDER= 'BOTTOM-UP'"], slope, ["--preview", "${dir.path()}/up.png"])?
-        for colour in 0u64..3 {
-            assert (down.planes[colour][10 * WIDTH + 60] - 1050.0).abs() < 0.01
-            assert (up.planes[colour][10 * WIDTH + 60] - 1425.0).abs() < 0.01
-            assert down.planes[colour][60] == 0.0
+        for picture in [down.clone(), up.clone()] {
+            assert picture.value("NAXIS") == "2"
+            assert picture.value("NAXIS3") == ""
+            assert picture.planes.len() == 1
+            assert picture.bytes.len() == 2880 + (WIDTH * HEIGHT * 4 + 2879) / 2880 * 2880
         }
+        assert (down.planes[0][10 * WIDTH + 60] - 1050.0).abs() < 0.01
+        assert (up.planes[0][10 * WIDTH + 60] - 1425.0).abs() < 0.01
+        assert down.planes[0][60] == 0.0
         assert up.value("ROWORDER") == "'TOP-DOWN'"
         assert std.sys.Fs.read("${dir.path()}/down.png")? != std.sys.Fs.read("${dir.path()}/up.png")?
     }

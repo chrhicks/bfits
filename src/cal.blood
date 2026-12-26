@@ -2,6 +2,13 @@ namespace bfits.cal
 
 const SMALLEST_SIGMA: f64 = 1.0
 const DARKEST_FLAT: f64 = 0.05
+const WINDOW: u64 = 5
+const WINDOW_REACH: u64 = 2
+const WINDOW_CELLS: u64 = 25
+const FIRST_KEPT: u64 = 14
+const SMALLEST_SIDE: u64 = 16
+const WIDE: u64 = 8
+const TILE: u64 = 64
 pub const REPAIR_REACH: u64 = 2
 
 @derive(Copy)
@@ -15,6 +22,7 @@ pub struct Masters {
     pub darks: Vec<bfits.plane.Plane>
     pub relief: Option<bfits.plane.Plane>
     pub flagged: Vec<bfits.plane.Mask>
+    pub offset: Option<bfits.plane.Plane> = .None
 }
 
 pub fn colours(sensor: bfits.fits.Sensor) -> u64 { bfits.sweep.channels(sensor) }
@@ -50,7 +58,9 @@ pub fn build(night: bfits.sets.Night, rules: Rules) -> Masters needs { std.sys.F
         .DarkGroup(index) => flat_field(night.flats, .Some(masters.darks[index]), night.header, rules)?,
         .DarkFlats | .Bias => {
             let offset = average(night.offsets, rules)?
-            flat_field(night.flats, .Some(offset), night.header, rules)?
+            let flat = flat_field(night.flats, .Some(offset), night.header, rules)?
+            if night.darks.is_empty() { masters.offset = .Some(offset) }
+            flat
         }
     }
     if masters.flagged.is_empty() { masters.flagged.push(bfits.plane.Mask.new(night.header.width, night.header.height)) }
@@ -109,12 +119,10 @@ priv fn combine_part(shots: Vec<bfits.sets.Shot>, offset: Option<view bfits.plan
     for row in 0..rows {
         let y = index * bfits.plane.PART_ROWS + row
         for i in 0..shots.len() {
-            bfits.kernel.decode_row(row_bytes(maps[i].view_of(), shots[i].header, 0, width, y), shots[i].header.samples, mut raw)
             let line = lines.slice_mut(i * width, (i + 1) * width)
-            match offset {
-                .Some(plane) => subtract(raw, plane.row(y), scales[i], y, mut line),
-                .None => { for x in 0..width { line[x] = raw[x].to_f32() * scales[i][y % 2 * 2 + x % 2] } }
-            }
+            decode(row_bytes(maps[i].view_of(), shots[i].header, 0, width, y), shots[i].header, mut raw, mut line)
+            if offset is .Some(plane) { take_away(plane.row(y), mut line) }
+            rescale(scales[i], y, mut line)
         }
         let x: u64 = 0
         while x < width {
@@ -137,15 +145,31 @@ pub fn close_all(move maps: Vec<std.ReadMap>) fails { std.os.Errno } {
 }
 
 pub fn row_bytes(file: [u8], header: bfits.fits.Header, from: u64, end: u64, y: u64) -> [u8] from { file } {
-    let at = header.data_at + y * header.width * 2
-    file[at + from * 2..at + end * 2]
+    let size = header.sample_bytes()
+    let at = header.data_at + y * header.width * size
+    file[at + from * size..at + end * size]
+}
+
+priv fn decode(bytes: [u8], header: bfits.fits.Header, mut raw: [u16], mut line: [f32]) {
+    match header.stored {
+        .Integers => {
+            bfits.kernel.decode_row(bytes, header.samples, mut raw)
+            widen(raw, mut line)
+        }
+        .Floats => floats(bytes, 1.0, mut line),
+        .NormalisedFloats => floats(bytes, bfits.fits.FULL_SCALE, mut line),
+    }
+}
+
+priv fn floats(bytes: [u8], unit: f32, mut line: [f32]) {
+    for x in 0..line.len() { line[x] = std.f32.from_bits(bfits.fits.float_bits(bytes, x)) * unit }
 }
 
 @overflow(wrap)
-priv fn subtract(raw: [u16], offset: [f32], scales: [f32; 4], y: u64, mut line: [f32]) {
+priv fn rescale(scales: [f32; 4], y: u64, mut line: [f32]) {
     let even = scales[y % 2 * 2]
     let odd = scales[y % 2 * 2 + 1]
-    for x in 0..line.len() { line[x] = (raw[x].to_f32() - offset[x]) * (if x & 1 == 0 { even } else { odd }) }
+    for x in 0..line.len() { line[x] = line[x] * (if x & 1 == 0 { even } else { odd }) }
 }
 
 @overflow(wrap)
@@ -158,13 +182,167 @@ priv fn take_block(lines: [f32], width: u64, x: u64, here: u64, mut samples: [f3
 }
 
 priv fn hot_pixels(dark: bfits.plane.Plane, sensor: bfits.fits.Sensor, rules: Rules) -> bfits.plane.Mask needs { std.tasks.Tasks } {
+    if std.num.min(dark.width, dark.height) < SMALLEST_SIDE { return outside(dark, usual_range(dark, sensor, rules), rules.threads) }
+    let raised = above_neighbours(dark, if sensor == .Mono { 1 } else { 2 }, rules.threads)
+    let mask = outside(raised, usual_range(raised, sensor, rules), rules.threads)
+    keep_beyond_local_noise(mut mask, raised, rules)
+    mask
+}
+
+priv fn usual_range(plane: bfits.plane.Plane, sensor: bfits.fits.Sensor, rules: Rules) -> [Range; 4] needs { std.tasks.Tasks } {
     let usual: [Range; 4] = [Range { low: 0.0, high: 0.0 }; 4]
     for site in 0..4 {
-        let level = dark.level(bfits.plane.nothing_hidden(), if sensor == .Mono { bfits.plane.EVERY_SITE } else { 1 << site }, rules.threads)
+        let level = plane.level(bfits.plane.nothing_hidden(), if sensor == .Mono { bfits.plane.EVERY_SITE } else { 1 << site }, rules.threads)
         let reach = rules.hot_sigma * std.f64.max(level.sigma, SMALLEST_SIGMA)
         usual[site] = Range { low: (level.median - reach).to_f32(), high: (level.median + reach).to_f32() }
     }
-    outside(dark, usual, rules.threads)
+    usual
+}
+
+priv fn keep_beyond_local_noise(mut mask: bfits.plane.Mask, raised: bfits.plane.Plane, rules: Rules) needs { std.tasks.Tasks } {
+    let words = mask.words
+    let rows_per_piece = bfits.sweep.share(raised.parts.len(), rules.threads) * TILE
+    std.tasks.par_for_chunks_mut(mut mask.bits, rows_per_piece * words) { index, mut piece =>
+        let sizes = Vec.filled<f32>(TILE * TILE, 0.0)
+        let rows = piece.len() / words
+        let top: u64 = 0
+        while top < rows {
+            let end = std.num.min(top + TILE, rows)
+            for word in 0..words {
+                let marked: u64 = 0
+                for row in top..end { marked = marked | piece[row * words + word] }
+                if marked != 0 {
+                    let left = word * TILE
+                    let right = std.num.min(left + TILE, raised.width)
+                    let reach = (rules.hot_sigma * bfits.levels.SIGMA_PER_MAD).to_f32() * local_spread(raised, left, index * rows_per_piece + top, mut sizes)
+                    for row in top..end {
+                        let values = raised.row(index * rows_per_piece + row)
+                        for x in left..right {
+                            if values[x].abs() <= reach { piece[row * words + word] = piece[row * words + word] & ~(1 << (x - left)) }
+                        }
+                    }
+                }
+            }
+            top = end
+        }
+    }
+}
+
+priv fn local_spread(raised: bfits.plane.Plane, left: u64, top: u64, mut sizes: [f32]) -> f32 {
+    let from_x = std.num.min(left, raised.width - std.num.min(raised.width, TILE))
+    let from_y = std.num.min(top, raised.height - std.num.min(raised.height, TILE))
+    let count: u64 = 0
+    for y in from_y..std.num.min(from_y + TILE, raised.height) {
+        for value in raised.row(y)[from_x..std.num.min(from_x + TILE, raised.width)] {
+            sizes[count] = value.abs()
+            count += 1
+        }
+    }
+    ranked(mut sizes[..count], count / 2)
+}
+
+priv fn ranked(mut values: [f32], rank: u64) -> f32 {
+    let from: u64 = 0
+    let end = values.len()
+    while end - from > 1 {
+        let pivot = values[rank]
+        let low = from
+        let high = end
+        while low < high {
+            while values[low] < pivot { low += 1 }
+            while values[high - 1] > pivot { high -= 1 }
+            if low < high {
+                let moved = values[low]
+                values[low] = values[high - 1]
+                values[high - 1] = moved
+                low += 1
+                high -= 1
+            }
+        }
+        if rank >= low { from = low } else if rank < high { end = high } else { return pivot }
+    }
+    values[rank]
+}
+
+priv fn above_neighbours(plane: bfits.plane.Plane, step: u64, threads: u64) -> bfits.plane.Plane needs { std.tasks.Tasks } {
+    let parts = std.tasks.for_n_bounded(plane.parts.len(), threads) { part =>
+        let rows = bfits.plane.part_rows(plane.height, part)
+        let values = Vec.filled<f32>(rows * plane.width, 0.0)
+        let near = Vec.filled<f32>(plane.width, 0.0)
+        let far = Vec.filled<f32>(plane.width, 0.0)
+        for row in 0..rows {
+            let y = part * bfits.plane.PART_ROWS + row
+            let centre = Centre.of(y, plane.height, step)
+            medians(plane, centre.at, step, mut near)
+            if centre.beyond > 0.0 {
+                medians(plane, centre.inward, step, mut far)
+                for x in 0..plane.width { near[x] = extended(near[x], far[x], centre.beyond) }
+            }
+            let own = plane.row(y)
+            for x in 0..plane.width { values[row * plane.width + x] = own[x] - near[x] }
+        }
+        values
+    }
+    bfits.plane.Plane { width: plane.width, height: plane.height, parts }
+}
+
+@derive(Copy)
+struct Centre { at: u64, inward: u64, beyond: f32 }
+
+priv fn Centre.of(place: u64, side: u64, step: u64) -> Centre {
+    let reach = WINDOW_REACH * step
+    let at = place
+    while at < reach { at += step }
+    while at + reach >= side { at -= step }
+    let steps = (std.num.max(at, place) - std.num.min(at, place)) / step
+    Centre { at, inward: if at > place { at + reach } else { at - std.num.min(at, reach) }, beyond: steps.to_f32() / WINDOW_REACH.to_f32() }
+}
+
+@inline
+priv fn extended(near: f32, far: f32, beyond: f32) -> f32 { near + beyond * (near - far) }
+
+priv fn medians(plane: bfits.plane.Plane, y: u64, step: u64, mut found: [f32]) {
+    let reach = WINDOW_REACH * step
+    let end = plane.width - reach
+    let x = reach
+    while x < end {
+        let at = std.num.min(x, end - WIDE)
+        std.simd.f32x8.store_slice(window_median(plane, at - reach, y - reach, step), mut found, at)
+        x = at + WIDE
+    }
+    for edge in 0..reach {
+        for place in [edge, plane.width - 1 - edge] {
+            let centre = Centre.of(place, plane.width, step)
+            found[place] = extended(found[centre.at], found[centre.inward], centre.beyond)
+        }
+    }
+}
+
+priv fn window_median(plane: bfits.plane.Plane, left: u64, top: u64, step: u64) -> simd<f32, 8> {
+    let cells: [simd<f32, 8>; 25] = [std.simd.f32x8.splat(0.0); 25]
+    for down in 0..WINDOW {
+        let row = plane.row(top + down * step)
+        for across in 0..WINDOW { cells[down * WINDOW + across] = std.simd.f32x8.load_slice(row, left + across * step) }
+    }
+    let kept = FIRST_KEPT
+    let next = FIRST_KEPT
+    while true {
+        for i in 1..kept { order(mut cells, 0, i) }
+        for i in 1..kept - 1 { order(mut cells, i, kept - 1) }
+        if next == WINDOW_CELLS { return cells[1] }
+        cells[0] = cells[next]
+        next += 1
+        kept -= 1
+    }
+    cells[1]
+}
+
+@inline
+priv fn order(mut cells: [simd<f32, 8>; 25], low: u64, high: u64) {
+    let a = cells[low]
+    let b = cells[high]
+    cells[low] = std.simd.f32x8.min(a, b)
+    cells[high] = std.simd.f32x8.max(a, b)
 }
 
 @derive(Copy)
@@ -268,7 +446,11 @@ pub fn Patch.load(mut patch: Patch, file: [u8], header: bfits.fits.Header, maste
         let line = patch.values.slice_mut(from, from + width)
         bfits.kernel.decode_row(row_bytes(file, header, area.left, area.right, y), header.samples, mut patch.raw[..width])
         widen(patch.raw[..width], mut line)
-        if dark is .Some(index) { take_away(masters.darks[index].row(y)[area.left..area.right], mut line) }
+        if dark is .Some(index) {
+            take_away(masters.darks[index].row(y)[area.left..area.right], mut line)
+        } else if masters.offset is .Some(offset) {
+            take_away(offset.row(y)[area.left..area.right], mut line)
+        }
         if masters.relief is .Some(relief) { multiply(relief.row(y)[area.left..area.right], mut line) }
     }
     if !masters.flagged.is_empty() { patch.repair(masters.flagged[dark ?? 0], header, if header.sensor == .Mono { 1 } else { 2 }) }

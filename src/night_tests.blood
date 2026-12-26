@@ -39,5 +39,6 @@ pub fn arrange(lights: Vec<str>, darks: Vec<str>, flats: Vec<str>, dark_flats: V
         wants: bfits.sets.Wants { darks: !darks.is_empty(), flats: !flats.is_empty(), dark_flats: !dark_flats.is_empty(), bias: false },
         temperature_tolerance: 2.0,
         ignore_filter: false,
+        uncooled_tolerance: 10.0,
     })?
 }

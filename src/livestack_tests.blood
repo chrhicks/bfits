@@ -63,3 +63,69 @@ test "a folder of lights is taken in order and reported" {
         assert !report.contains("\"ms\"")
     }
 }
+
+test "mono lights make one plane live and stacked, with the flat's bias off the lights and pointing kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let width = bfits.night_sky.WIDTH
+        let shade = [bfits.night_sky.dimming(i) for i in 0..width * bfits.night_sky.HEIGHT]
+        let stars = bfits.night_sky.seen(bfits.night_sky.stars(5), bfits.night_sky.turned(0.0, 0.0, 0.0))
+        let taken = bfits.night.taken("Light", 60.0)
+        taken.more = ["ROWORDER= 'TOP-DOWN'", "RA      = 56.75", "DEC     = 24.12", "FOCALLEN= 400", "XPIXSZ  = 3.76"]
+        let field: Vec<f64> = [2000.0 + shade[i] * (500.0 + stars[i]) for i in 0..shade.len()]
+        let panel: Vec<f64> = [2000.0 + shade[i] * 20000.0 for i in 0..shade.len()]
+        for k in 0u64..3 {
+            taken.kind = "Light"
+            bfits.night.write(dir, "lights/l$k.fits", taken, width, bfits.night.shaken(field, 5.0, k))?
+            taken.kind = "Flat"
+            bfits.night.write(dir, "flats/f$k.fits", taken, width, bfits.night.shaken(panel, 20.0, 10 + k))?
+            taken.kind = "MASTER BIAS"
+            bfits.night.write(dir, "bias/b$k.fits", taken, width, bfits.night.shaken(bfits.night.even(width, bfits.night_sky.HEIGHT, 2000.0), 3.0, 20 + k))?
+        }
+        let shared: Vec<str> = ["$root/lights", "--flats", "$root/flats", "--bias", "$root/bias"]
+        let stack: Vec<str> = ["stack", "--out", "$root/s.fit", "--json", "$root/s.json"]
+        let live: Vec<str> = ["livestack", "run", "--accumulate-bin", "1", "--out-fits", "$root/l.fit", "--json", "$root/l.json"]
+        for word in shared {
+            stack.push(word.clone())
+            live.push(word.clone())
+        }
+        assert bfits.run(stack) == 0
+        assert bfits.run(live) == 0
+        for name in ["s", "l"] {
+            let picture = bfits.night_sky.read("$root/$name.fit")?
+            assert picture.value("NAXIS") == "2"
+            assert picture.planes.len() == 1
+            assert bfits.night_sky.number(picture.value("RA")) == 56.75
+            assert bfits.night_sky.number(picture.value("XPIXSZ")) == 3.76
+            let corner: Vec<f64> = []
+            let middle: Vec<f64> = []
+            for y in 0u64..40 {
+                for x in 0u64..40 {
+                    corner.push(picture.planes[0][(y + 10) * width + x + 10])
+                    middle.push(picture.planes[0][(y + 236) * width + x + 300])
+                }
+            }
+            std.slice.sort_f64(mut corner)
+            std.slice.sort_f64(mut middle)
+            assert (corner[800] - middle[800]).abs() < 15.0
+            let report = std.sys.Fs.read_text("$root/$name.json")?
+            assert report.contains("\"planes\":1")
+            assert report.contains("subtracting the master bias from the lights too")
+        }
+    }
+}
+
+test "a first light with few stars starts the stack, one with too few does not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let bright = [bfits.night_sky.Spot { x: star.x, y: star.y, height: 3000.0 } for star in bfits.night_sky.stars(5)]
+        for count in [7u64, 14] {
+            let field = bfits.night_sky.exposed(bfits.night_sky.seen(bright[20..20 + count].to_vec(), bfits.night_sky.turned(0.0, 0.0, 0.0)), 1.0)
+            let light = bfits.night.write(dir, "l$count.fits", bfits.night.taken("Light Frame", 60.0), bfits.night_sky.WIDTH, bfits.night.shaken(field, 8.0, count))?
+            assert bfits.run(["livestack", "run", light, "--out-fits", "${dir.path()}/s$count.fit"]) == (if count == 7 { 1 } else { 0 })
+        }
+    }
+}

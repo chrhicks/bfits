@@ -3,10 +3,26 @@ namespace bfits.labels
 @derive(Copy, Eq)
 pub enum Kind { Light, Dark, Flat, Bias, Other, Unstated }
 
+const POINTING: [str; 9] = ["RA", "DEC", "OBJCTRA", "OBJCTDEC", "FOCALLEN", "XPIXSZ", "YPIXSZ", "PIXSIZE1", "PIXSIZE2"]
+const SEXAGESIMAL: str = "0123456789 :.+-hmsdHMSD"
+
+pub enum Value {
+    Number { value: f64 }
+    Text { value: str }
+}
+
+pub struct Card {
+    pub name: str
+    pub value: Value
+}
+
+pub fn Card.is_pixel_size(card: Card) -> bool { card.name.contains("PIX") }
+
 pub struct Labels {
     pub kind: Kind
     pub exposure: Option<f64>
     pub temperature: Option<f64>
+    pub set_point: Option<f64>
     pub gain: Option<f64>
     pub offset: Option<f64>
     pub across_binning: Option<f64>
@@ -14,39 +30,65 @@ pub struct Labels {
     pub filter: Option<str>
     pub object: Option<str>
     pub instrument: Option<str>
+    pub pointing: Vec<Card>
 }
 
 pub fn read(cards: [u8]) -> Labels fails { bfits.fits.Refusal } {
     Labels {
         kind: kind(cards)?,
-        exposure: bfits.fits.number(cards, "EXPTIME")?,
+        exposure: number_or(cards, "EXPTIME", ["EXPOSURE"])?,
         temperature: bfits.fits.number(cards, "CCD-TEMP")?,
-        gain: bfits.fits.number(cards, "GAIN")?,
+        set_point: bfits.fits.number_if_valid(cards, "SET-TEMP"),
+        gain: number_or(cards, "GAIN", ["ISO", "ISOSPEED"])?,
         offset: bfits.fits.number(cards, "OFFSET")?,
         across_binning: bfits.fits.number(cards, "XBINNING")?,
         down_binning: bfits.fits.number(cards, "YBINNING")?,
         filter: bfits.fits.text(cards, "FILTER")?,
         object: bfits.fits.text(cards, "OBJECT")?,
         instrument: bfits.fits.text(cards, "INSTRUME")?,
+        pointing: pointing(cards),
     }
+}
+
+priv fn number_or(cards: [u8], keyword: str, others: Vec<str>) -> Option<f64> fails { bfits.fits.Refusal } {
+    if bfits.fits.number(cards, keyword)? is .Some(found) { return .Some(found) }
+    for other in others {
+        if bfits.fits.number_if_valid(cards, other) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+priv fn pointing(cards: [u8]) -> Vec<Card> {
+    let kept: Vec<Card> = []
+    for name in POINTING {
+        if bfits.fits.number_if_valid(cards, name) is .Some(value) {
+            kept.push(Card { name: name.clone(), value: .Number(value) })
+        } else if sexagesimal(cards, name) is .Some(value) {
+            kept.push(Card { name: name.clone(), value: .Text(value) })
+        }
+    }
+    kept
+}
+
+priv fn sexagesimal(cards: [u8], name: str) -> Option<str> {
+    let written = bfits.fits.text_if_valid(cards, name) ?? ""
+    let allowed = std.bytes.of_str(SEXAGESIMAL)
+    if written.is_empty() || !(std.bytes.of_str(written).all { byte => allowed.contains(byte) }) { return .None }
+    .Some(written)
 }
 
 pub fn kind(cards: [u8]) -> Kind fails { bfits.fits.Refusal } {
     let .Some(stated) = bfits.fits.text(cards, "IMAGETYP")? else { return .Unstated }
-    match first_word(stated) {
-        "light" => .Light,
-        "dark" => .Dark,
-        "flat" => .Flat,
-        "bias" => .Bias,
+    let words = [word.clone() for word in bfits.fits.upper(stated).replace("_", " ").replace("-", " ").split(" ") if !word.is_empty()]
+    let is_master = !words.is_empty() && words[0].starts_with("MASTER")
+    let plain = [word.clone() for word in std.text.join(words, " ").replace("MASTER", "").split(" ") if !word.is_empty()]
+    if plain.is_empty() { return .Other }
+    if plain.len() > 1 && plain[0] == "FLAT" && plain[1].starts_with("DARK") { return .Dark }
+    match plain[0] {
+        "LIGHT" => if is_master { .Other } else { .Light },
+        "DARK" | "DARKFLAT" | "FLATDARK" => .Dark,
+        "FLAT" => .Flat,
+        "BIAS" => .Bias,
         _ => .Other,
     }
-}
-
-priv fn first_word(text: str) -> str {
-    let word = std.bytes.Bytes.new()
-    for c in std.bytes.of_str(text) {
-        if c == ' ' { break }
-        word.push_byte(if c >= 'A' && c <= 'Z' { c | 0x20 } else { c })
-    }
-    word.to_str() ?? ""
 }

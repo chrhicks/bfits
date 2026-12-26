@@ -211,8 +211,7 @@ priv fn fill(file: std.sys.AtomicFile, program: str, facts: bfits.fits_out.Facts
     let row_bytes = canvas.width * 4
     let block = bfits.plane.PART_ROWS * shown.threads
     let buffer = Vec.filled<u8>(std.num.min(block, canvas.height) * row_bytes, 0)
-    for part in 0u64..3 {
-        let colour = part % canvas.colours()
+    for colour in 0..canvas.colours() {
         let top: u64 = 0
         while top < canvas.height {
             let rows = std.num.min(block, canvas.height - top)
@@ -230,7 +229,7 @@ priv fn fill(file: std.sys.AtomicFile, program: str, facts: bfits.fits_out.Facts
             top += rows
         }
     }
-    let over = canvas.height * row_bytes * 3 % bfits.fits_out.BLOCK
+    let over = canvas.height * row_bytes * facts.planes % bfits.fits_out.BLOCK
     if over > 0 { file.write_all(Vec.filled<u8>(bfits.fits_out.BLOCK - over, 0))? }
 }
 

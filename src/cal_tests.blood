@@ -62,7 +62,7 @@ test "a flat removes vignetting and flicker and leaves the sky's colour alone" {
             flats.push(bfits.night.write(dir, "flat$i.fits", bfits.night.taken("Flat Field", 0.5), WIDTH, bfits.night.shaken(clean, 60.0, i))?)
             offsets.push(bfits.night.write(dir, "offset$i.fits", bfits.night.taken("Dark Frame", 0.5), WIDTH, bfits.night.shaken(bfits.night.even(WIDTH, HEIGHT, 500.0), 3.0, 100 + i))?)
         }
-        let light = bfits.night.write(dir, "light.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, [sky[bfits.night.colour(WIDTH, p)] * vignette(p) for p in 0..WIDTH * HEIGHT])?
+        let light = bfits.night.write(dir, "light.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, [500.0 + sky[bfits.night.colour(WIDTH, p)] * vignette(p) for p in 0..WIDTH * HEIGHT])?
         let night = bfits.night.arrange([light], [], flats, offsets)?
         let masters = bfits.cal.build(night, rules(4))?
         assert masters.flagged[0].count() == 0
@@ -100,7 +100,7 @@ test "dark-flat subtraction is exact and a dead flat pixel is repaired" {
         panel[70 * WIDTH + 30] = 512.0
         let flat = bfits.night.write(dir, "flat.fits", bfits.night.taken("Flat Field", 0.5), WIDTH, panel)?
         let offset = bfits.night.write(dir, "offset.fits", bfits.night.taken("Dark Frame", 0.5), WIDTH, [512.0 + (p % 5).to_f64() for p in 0..shape.len()])?
-        let light = bfits.night.write(dir, "light.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, [256.0 * part for part in shape])?
+        let light = bfits.night.write(dir, "light.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, [512.0 + (p % 5).to_f64() + 256.0 * shape[p] for p in 0..shape.len()])?
         let night = bfits.night.arrange([light], [], [flat], [offset])?
         let masters = bfits.cal.build(night, rules(2))?
         assert masters.flagged[0].count() == 1
@@ -144,5 +144,95 @@ test "a dense hot-pixel map is exact and takes no more memory than an empty one"
             for threads in [2u64, 7, 16] { assert bfits.cal.build(night, rules(threads))?.flagged[0].bits == masters.flagged[0].bits }
         }
         assert used[0] == used[1]
+    }
+}
+
+priv fn glow(i: u64) -> f64 {
+    let x = (WIDTH - 1 - i % WIDTH).to_f64()
+    let y = (i / WIDTH).to_f64() - 75.0
+    1500.0 * (-(x * x + y * y) / 6400.0).exp()
+}
+
+priv fn grainy(levels: Vec<f64>, seed: u64) -> Vec<f64> {
+    let dice = std.rand.seeded(seed)
+    [levels[i] + (16.0 + glow(i)).sqrt() * dice.normal() for i in 0..levels.len()]
+}
+
+test "amplifier glow is not hot pixels, and hot and dead pixels inside it still are" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let bad: [(u64, u64); 8] = [(99, 75), (98, 77), (90, 80), (91, 80), (0, 0), (50, 10), (99, 149), (70, 63)]
+        let smooth = [1000.0 + glow(p) for p in 0..WIDTH * HEIGHT]
+        for pattern in ["BAYERPAT= 'RGGB'", "COMMENT mono"] {
+            for has_bad in [false, true] {
+                let levels = smooth.clone()
+                if has_bad { for i in 0..bad.len() { levels[bad[i].1 * WIDTH + bad[i].0] += if i % 2 == 0 { 400.0 } else { -900.0 } } }
+                let kind = bfits.night.taken("Dark Frame", 300.0)
+                kind.more = [pattern.clone()]
+                let darks: Vec<str> = []
+                for i in 0..9 { darks.push(bfits.night.write(dir, "dark$i.fits", kind, WIDTH, grainy(levels, i))?) }
+                kind.kind = "Light Frame"
+                let light = bfits.night.write(dir, "light.fits", kind, WIDTH, levels)?
+                let flagged = bfits.cal.build(bfits.night.arrange([light], darks, [], [])?, rules(3))?.flagged
+                assert flagged[0].count() == (if has_bad { bad.len() } else { 0 })
+                if has_bad { for spot in bad { assert flagged[0].has(spot.0, spot.1) } }
+            }
+        }
+    }
+}
+
+priv fn written_floats(path: str, kind: str, exposure: f64, levels: Vec<f64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cards: Vec<str> = ["SIMPLE  =                    T", "BITPIX  = -32", "NAXIS   = 2", "NAXIS1  = $WIDTH", "NAXIS2  = $HEIGHT", "IMAGETYP= '$kind'", "EXPTIME = $exposure", "CCD-TEMP= -10", "BAYERPAT= 'RGGB'", "ROWORDER= 'TOP-DOWN'"]
+    let halves: Vec<u16> = []
+    for level in levels {
+        let bits = level.to_f32().to_bits()
+        halves.push((bits >> 16).to_u16())
+        halves.push((bits & 0xffff).to_u16())
+    }
+    std.sys.Fs.write_atomic(path, bfits.scene.file(cards, halves, false))?
+}
+
+test "float masters, in camera levels or from 0 to 1, calibrate like 16-bit ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dark = [500.0 + (p % 7).to_f64() for p in 0..WIDTH * HEIGHT]
+        let flat = [500.0 + (20000.0 * vignette(p)).floor() for p in 0..WIDTH * HEIGHT]
+        let light = bfits.night.write(dir, "light.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, [dark[p] + 1500.0 * vignette(p) for p in 0..WIDTH * HEIGHT])?
+        let camera_dark = bfits.night.write(dir, "dark.fits", bfits.night.taken("MASTER DARK", 60.0), WIDTH, dark)?
+        let camera_flat = bfits.night.write(dir, "flat.fits", bfits.night.taken("MASTER FLAT", 0.5), WIDTH, flat)?
+        let night = bfits.night.arrange([light.clone()], [camera_dark], [camera_flat], [])?
+        let wanted = calibrated(night, bfits.cal.build(night, rules(2))?, whole())?
+        for value in wanted { assert (value / wanted[0] - 1.0).abs() < 0.002 }
+        for unit in [1.0f64, 65535.0] {
+            let float_dark = "${dir.path()}/dark-$unit.fits"
+            let float_flat = "${dir.path()}/flat-$unit.fits"
+            written_floats(float_dark, "Dark", 60.0, [level / unit for level in dark])?
+            written_floats(float_flat, "masterFlat", 0.5, [level / unit for level in flat])?
+            let floats = bfits.night.arrange([light.clone()], [float_dark], [float_flat], [])?
+            let values = calibrated(floats, bfits.cal.build(floats, rules(2))?, whole())?
+            for i in 0..values.len() { assert (values[i] - wanted[i]).abs() < 0.02 }
+        }
+    }
+}
+
+test "without darks the bias comes off the lights as well, with darks it does not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let light = bfits.night.write(dir, "light.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, [2000.0 + 600.0 * vignette(p) for p in 0..WIDTH * HEIGHT])?
+        let flat = bfits.night.write(dir, "flat.fits", bfits.night.taken("Flat Field", 0.5), WIDTH, [2000.0 + 20000.0 * vignette(p) for p in 0..WIDTH * HEIGHT])?
+        let below = bfits.night.write(dir, "below.fits", bfits.night.taken("Dark Frame", 0.5), WIDTH, bfits.night.even(WIDTH, HEIGHT, 2000.0))?
+        let dark = bfits.night.write(dir, "dark.fits", bfits.night.taken("Dark Frame", 60.0), WIDTH, bfits.night.even(WIDTH, HEIGHT, 2000.0))?
+        let without = bfits.night.arrange([light.clone()], [], [flat.clone()], [below.clone()])?
+        let masters = bfits.cal.build(without, rules(2))?
+        assert masters.offset.is_some()
+        let values = calibrated(without, masters, whole())?
+        for value in values { assert (value / values[0] - 1.0).abs() < 0.003 }
+        let with = bfits.night.arrange([light], [dark], [flat], [below])?
+        let both = bfits.cal.build(with, rules(2))?
+        assert both.offset.is_none()
+        assert calibrated(with, both, whole())? == values
     }
 }

@@ -114,7 +114,7 @@ pub struct Batch {
 
 @derive(cli.Command)
 pub struct Stack {
-    @cli.Command(positional: true, help: "Light frames, or directories to search for .fits and .fit files")
+    @cli.Command(positional: true, help: "Light frames, or directories to search for .fits, .fit and .fts files")
     lights: Vec<str>,
     @cli.Command(help: "Also stack the lights named in this text file, one per line", value_name: "FILE")
     list: Option<str>,
@@ -124,15 +124,17 @@ pub struct Stack {
     darks: Vec<str>,
     @cli.Command(help: "Flat frame or directory; repeat for several", value_name: "PATH", section: "Calibration")
     flats: Vec<str>,
-    @cli.Command(help: "Dark frame with the flats' exposure, or directory; repeat for several", value_name: "PATH", section: "Calibration")
+    @cli.Command(help: "Dark frame with the flats' exposure, or directory; repeat for several. Without darks it comes off the lights too", value_name: "PATH", section: "Calibration")
     dark_flats: Vec<str>,
-    @cli.Command(help: "Bias frame or directory, instead of dark-flats; repeat for several", value_name: "PATH", section: "Calibration")
+    @cli.Command(help: "Bias frame or directory, instead of dark-flats; repeat for several. Without darks it comes off the lights too", value_name: "PATH", section: "Calibration")
     bias: Vec<str>,
     @cli.Command(help: "Match lights and flats without comparing their FILTER cards", section: "Calibration")
     ignore_filter: bool,
     @cli.Command(help: "Most degrees C between a frame and its darks", default: "2", section: "Calibration")
     dark_temp_tolerance: f64,
-    @cli.Command(help: "Repair pixels this many sigmas from the master dark's median", default: "10", section: "Calibration")
+    @cli.Command(help: "The same for a camera without a cooler: no SET-TEMP cards and nothing at or below 0 C", default: "10", section: "Calibration")
+    uncooled_temp_tolerance: f64,
+    @cli.Command(help: "Repair pixels this many sigmas from the master dark around them", default: "10", section: "Calibration")
     hot_sigma: f64,
     @cli.Command(help: "Sigmas below which calibration samples are rejected", default: "3", section: "Calibration")
     cal_sigma_low: f64,
@@ -194,15 +196,17 @@ pub struct LiveServe {
     darks: Vec<str>,
     @cli.Command(help: "Flat frame or directory; repeat for several", value_name: "PATH", section: "Calibration")
     flats: Vec<str>,
-    @cli.Command(help: "Dark frame with the flats' exposure, or directory; repeat for several", value_name: "PATH", section: "Calibration")
+    @cli.Command(help: "Dark frame with the flats' exposure, or directory; repeat for several. Without darks it comes off the lights too", value_name: "PATH", section: "Calibration")
     dark_flats: Vec<str>,
-    @cli.Command(help: "Bias frame or directory, instead of dark-flats; repeat for several", value_name: "PATH", section: "Calibration")
+    @cli.Command(help: "Bias frame or directory, instead of dark-flats; repeat for several. Without darks it comes off the lights too", value_name: "PATH", section: "Calibration")
     bias: Vec<str>,
     @cli.Command(help: "Match lights and flats without comparing their FILTER cards", section: "Calibration")
     ignore_filter: bool,
     @cli.Command(help: "Most degrees C between a frame and its darks", default: "2", section: "Calibration")
     dark_temp_tolerance: f64,
-    @cli.Command(help: "Repair pixels this many sigmas from the master dark's median", default: "10", section: "Calibration")
+    @cli.Command(help: "The same for a camera without a cooler: no SET-TEMP cards and nothing at or below 0 C", default: "10", section: "Calibration")
+    uncooled_temp_tolerance: f64,
+    @cli.Command(help: "Repair pixels this many sigmas from the master dark around them", default: "10", section: "Calibration")
     hot_sigma: f64,
     @cli.Command(help: "Sigmas below which calibration samples are rejected", default: "3", section: "Calibration")
     cal_sigma_low: f64,
@@ -232,7 +236,7 @@ pub struct LiveServe {
 
 @derive(cli.Command)
 pub struct LiveRun {
-    @cli.Command(positional: true, help: "Light frames, or directories to search for .fits and .fit files")
+    @cli.Command(positional: true, help: "Light frames, or directories to search for .fits, .fit and .fts files")
     lights: Vec<str>,
     @cli.Command(help: "Write the stretched picture here", value_name: "PATH", section: "Output")
     out_png: Option<str>,
@@ -240,7 +244,7 @@ pub struct LiveRun {
     bin: u64,
     @cli.Command(help: "Write this part of the stack at full size; repeat for several", value_name: "X,Y,W,H:PATH", section: "Output")
     crop: Vec<str>,
-    @cli.Command(help: "Write the stack here as 32-bit float colour FITS", value_name: "PATH", section: "Output")
+    @cli.Command(help: "Write the stack here as 32-bit float FITS, with three planes for colour lights and one for mono", value_name: "PATH", section: "Output")
     out_fits: Option<str>,
     @cli.Command(help: "Write a report here", value_name: "PATH", section: "Output")
     json: Option<str>,
@@ -254,15 +258,17 @@ pub struct LiveRun {
     darks: Vec<str>,
     @cli.Command(help: "Flat frame or directory; repeat for several", value_name: "PATH", section: "Calibration")
     flats: Vec<str>,
-    @cli.Command(help: "Dark frame with the flats' exposure, or directory; repeat for several", value_name: "PATH", section: "Calibration")
+    @cli.Command(help: "Dark frame with the flats' exposure, or directory; repeat for several. Without darks it comes off the lights too", value_name: "PATH", section: "Calibration")
     dark_flats: Vec<str>,
-    @cli.Command(help: "Bias frame or directory, instead of dark-flats; repeat for several", value_name: "PATH", section: "Calibration")
+    @cli.Command(help: "Bias frame or directory, instead of dark-flats; repeat for several. Without darks it comes off the lights too", value_name: "PATH", section: "Calibration")
     bias: Vec<str>,
     @cli.Command(help: "Match lights and flats without comparing their FILTER cards", section: "Calibration")
     ignore_filter: bool,
     @cli.Command(help: "Most degrees C between a frame and its darks", default: "2", section: "Calibration")
     dark_temp_tolerance: f64,
-    @cli.Command(help: "Repair pixels this many sigmas from the master dark's median", default: "10", section: "Calibration")
+    @cli.Command(help: "The same for a camera without a cooler: no SET-TEMP cards and nothing at or below 0 C", default: "10", section: "Calibration")
+    uncooled_temp_tolerance: f64,
+    @cli.Command(help: "Repair pixels this many sigmas from the master dark around them", default: "10", section: "Calibration")
     hot_sigma: f64,
     @cli.Command(help: "Sigmas below which calibration samples are rejected", default: "3", section: "Calibration")
     cal_sigma_low: f64,

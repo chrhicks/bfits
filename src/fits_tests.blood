@@ -85,6 +85,53 @@ test "colour patterns and offsets" {
     assert refused_card(["BAYERPAT= 'RGGB'", "XBAYROFF= 0.5"]) == "invalid XBAYROFF"
 }
 
+test "colour patterns in other programs' spelling" {
+    let rggb = read(["BAYERPAT= 'RGGB'"])?.sensor
+    for card in ["BAYERPAT= 'rggb'", "BAYERPAT= '  RGGB  '", "BAYERPAT= ' Rggb'", "COLORTYP= 'RGGB'", "COLORTYP= 'rggb    '"] { assert read([card.clone()])?.sensor == rggb }
+    assert read(["COLORTYP= 'BGGR'", "BAYERPAT= 'RGGB'"])?.sensor == rggb
+    assert read(["COLORTYP= 'RGGB'", "BAYERPAT= ''"])?.sensor == rggb
+    for card in ["COLORTYP= 'MONO'", "COLORTYP= 'GRAY2'", "COLORTYP= 3", "COLORTYP= 'RGGB"] { assert read([card.clone()])?.sensor == .Mono }
+    assert refused_card(["BAYERPAT= 'X-TRANS'"]) == "unsupported BAYERPAT"
+    assert refused_card(["COLORTYP= 'X-Trans'"]) == "unsupported COLORTYP"
+}
+
+test "PIXSIZE1 stands in for XPIXSZ" {
+    let usual = read(["XPIXSZ  = 2.9", "FOCALLEN= 250"])?.arcsec_per_pixel
+    assert usual.is_some()
+    assert read(["PIXSIZE1= 2.9", "FOCALLEN= 250"])?.arcsec_per_pixel == usual
+    assert read(["XPIXSZ  = 2.9", "PIXSIZE1= 5.8", "FOCALLEN= 250"])?.arcsec_per_pixel == usual
+    assert read(["PIXSIZE1= 'big'", "FOCALLEN= 250"])?.arcsec_per_pixel == .None
+}
+
+fn floats(more: Vec<str>, values: Vec<f32>) -> Vec<u8> {
+    let cards: Vec<str> = ["SIMPLE  =                    T", "BITPIX  = -32", "NAXIS   = 2", "NAXIS1  = 4", "NAXIS2  = ${values.len() / 4}"]
+    for card in more { cards.push(card.clone()) }
+    let halves: Vec<u16> = []
+    for value in values {
+        let bits = value.to_bits()
+        halves.push((bits >> 16).to_u16())
+        halves.push((bits & 0xffff).to_u16())
+    }
+    bfits.scene.file(cards, halves, false)
+}
+
+fn stored(file: [u8]) -> str {
+    try { if parse_calibration(file)?.stored is .NormalisedFloats { "normalised" } else { "levels" } } catch { refusal => refusal.message() }
+}
+
+test "32-bit float frames serve as calibration masters, never as lights" {
+    let levels = floats(["BSCALE  = 1", "BZERO   = 0"], Vec.filled<f32>(8, 1000.0))
+    assert refused(levels) == "unsupported BITPIX"
+    assert parse_calibration(levels)?.data_len == 32
+    assert stored(levels) == "levels"
+    assert stored(floats([], [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 1.0])) == "normalised"
+    assert stored(floats([], [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 1.5])) == "levels"
+    assert stored(floats(["BZERO   = 32768"], Vec.filled<f32>(8, 1.0))) == "unsupported BZERO"
+    assert stored(levels[..2880 + 28]) == "truncated"
+    for odd in [std.f32.NAN, std.f32.INFINITY] { assert stored(floats([], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, odd])).starts_with("unsupported BLANK") }
+    assert parse_calibration(bfits.scene.file(bfits.scene.standard(4, 2, []), Vec.filled<u16>(8, 700), true))?.stored == .Integers
+}
+
 test "values" {
     assert read(["BAYERPAT= 'RGGB'", "BAYERPAT= 'BGGR'"])?.sensor == .Bayer([.Red, .Green, .Green, .Blue])
     assert read(["XPIXSZ  = 4.0D0", "FOCALLEN= 2.0D+02"])?.arcsec_per_pixel == .Some(206.265 * 4.0 / 200.0)

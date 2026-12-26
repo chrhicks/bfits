@@ -86,7 +86,7 @@ test "nothing to do and nothing to read" {
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
         write("$root/in/notes.txt")?
-        assert planned(["$root/in"], "$root/out").contains("no .fits files")
+        assert planned(["$root/in"], "$root/out").contains("no .fits, .fit or .fts files")
         assert planned(["$root/missing.fits"], "$root/out").contains("cannot read")
     }
 }
@@ -190,5 +190,16 @@ test "commands refuse to overwrite and leave every file alone" {
         assert bfits.run(["batch", frame.clone(), "--out", "$root/missing/../out"]) == 0
         assert std.sys.Fs.exists("$root/out/i.fits.png")?
         assert std.sys.Fs.exists("$root/out/i.fits.stats.json")?
+    }
+}
+
+test "FITS files are found whatever the case of .fit, .fits or .fts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        for name in ["in/e.fit", "in/d.fts", "in/c.FIT", "in/b.FITS", "in/a.FTS", "in/f.Fits", "in/g.fits.txt", "in/fits", "in/h.xisf"] { write("$root/$name")? }
+        assert planned(["$root/in"], "$root/out") == " a.FTS b.FITS c.FIT d.fts e.fit f.Fits"
+        assert [file_name(source.path) for source in sources(["$root/in"])?] == ["a.FTS", "b.FITS", "c.FIT", "d.fts", "e.fit", "f.Fits"]
     }
 }

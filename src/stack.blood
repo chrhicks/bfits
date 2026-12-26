@@ -52,6 +52,7 @@ priv fn choices(args: bfits.Stack) -> Choices fails { cli.Usage } {
     if !args.bias.is_empty() && !args.dark_flats.is_empty() { fail cli.refuse("--bias and --dark-flats cannot be used together") }
     if args.flats.is_empty() && !(args.bias.is_empty() && args.dark_flats.is_empty()) { fail cli.refuse("--dark-flats and --bias need --flats") }
     if args.lights.is_empty() && args.list.is_none() { fail cli.refuse("no lights given") }
+    bfits.options.not_negative("--uncooled-temp-tolerance", args.uncooled_temp_tolerance)?
     let threads = bfits.options.at_least_one("--threads", args.threads)?
     bfits.options.at_least_one("--files", args.files)?
     bfits.options.at_least_one("--max-mem", args.max_mem)?
@@ -103,6 +104,7 @@ priv fn request(args: bfits.Stack) -> bfits.sets.Request needs { std.sys.Fs } fa
         wants: bfits.sets.Wants { darks: !args.darks.is_empty(), flats: !args.flats.is_empty(), dark_flats: !args.dark_flats.is_empty(), bias: !args.bias.is_empty() },
         temperature_tolerance: args.dark_temp_tolerance,
         ignore_filter: args.ignore_filter,
+        uncooled_tolerance: args.uncooled_temp_tolerance,
     }
     let given = lights
     let frames: Vec<bfits.paths.Source> = []
@@ -127,14 +129,15 @@ priv fn need(night: bfits.sets.Night) -> bfits.budget.Need {
     let largest = std.num.max(night.flats.len(), night.offsets.len())
     for group in night.darks { largest = std.num.max(largest, group.shots.len()) }
     let lights: u64 = 0
+    let keeps_offset = night.darks.is_empty() && !night.offsets.is_empty()
     for light in night.lights { if light.excluded.is_none() { lights += 1 } }
     bfits.budget.Need {
         header: night.header,
         lights,
-        dark_groups: night.darks.len(),
+        dark_groups: if keeps_offset { 1 } else { night.darks.len() },
         largest_set: std.num.max(largest, 1u64),
         flat: !night.flats.is_empty(),
-        flat_offset: !night.offsets.is_empty(),
+        flat_offset: !night.darks.is_empty(),
     }
 }
 
@@ -146,7 +149,7 @@ priv fn produce(args: bfits.Stack, choices: Choices, mut watch: bfits.timing.Wat
     let bottom_up = night.header.bottom_up
     let finish = bfits.picture.finish(mut done.stack.planes, done.stack.uncovered, choices.range, args.rgb_equal, plan.workers)
     watch.lap("finish")
-    let facts = facts(night, done.used, finish)
+    let facts = facts(night, done.used, done.reference, finish)
     bfits.fits_out.write(args.out, facts, done.stack.planes, bottom_up)?
     watch.lap("write")
     if args.preview is .Some(path) {
@@ -273,11 +276,12 @@ priv fn calibration(night: bfits.sets.Night, masters: bfits.cal.Masters) -> bfit
     }
 }
 
-priv fn facts(night: bfits.sets.Night, used: Vec<u64>, finish: bfits.picture.Finish) -> bfits.fits_out.Facts {
+priv fn facts(night: bfits.sets.Night, used: Vec<u64>, reference: str, finish: bfits.picture.Finish) -> bfits.fits_out.Facts {
     let exposures: Vec<f64> = []
     let facts = bfits.fits_out.Facts {
         width: night.header.width,
         height: night.header.height,
+        planes: bfits.cal.colours(night.header.sensor),
         stacked: used.len(),
         exposure: .None,
         live: .None,
@@ -286,6 +290,7 @@ priv fn facts(night: bfits.sets.Night, used: Vec<u64>, finish: bfits.picture.Fin
         instrument: .None,
         object: .None,
         filter: .None,
+        pointing: [],
         scale: finish.scale,
         pedestal: finish.pedestal,
     }
@@ -295,6 +300,11 @@ priv fn facts(night: bfits.sets.Night, used: Vec<u64>, finish: bfits.picture.Fin
         facts.instrument = shot.labels.instrument.clone()
         facts.object = shot.labels.object.clone()
         facts.filter = shot.labels.filter.clone()
+    }
+    for light in night.lights {
+        if light.name == reference {
+            if light.shot is .Some(shot) { facts.pointing = shot.labels.pointing.clone() }
+        }
     }
     for i in used {
         if night.lights[i].shot is .Some(shot) {
@@ -325,6 +335,7 @@ priv fn report(args: bfits.Stack, facts: bfits.fits_out.Facts, finish: bfits.pic
         live_seconds: facts.live,
         scale: args.scale.clone(),
         output_norm: args.output_norm.clone(),
+        planes: facts.planes,
         calibration: done.calibration,
         frames: done.frames,
         rejected_low_percent: [bfits.stack_report.percent(tally.low, samples) for tally in done.stack.tallies],
