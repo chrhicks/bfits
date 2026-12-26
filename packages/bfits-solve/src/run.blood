@@ -33,16 +33,15 @@ pub fn run_solve(options: Solve) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
 
 priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$PROGRAM_NAME: $text") }
 
-priv fn catalogue_folder(options: Solve) -> str needs { std.sys.Fs, std.sys.Env } fails { Refusal, std.sys.IoError } {
+priv fn catalogue_from(options: Solve) -> Catalogue needs { std.sys.Fs, std.sys.Env } fails { Refusal, std.sys.IoError } {
     let folder = match options.catalog {
         .Some(path) => path.to_str() catch { std.Malformed { .. } => fail Refusal { reason: "the --catalog path is not valid UTF-8" } },
         .None => std.sys.Env.var(CATALOGUE_VARIABLE) ?? "",
     }
-    if folder.is_empty() { fail Refusal { reason: "--catalog is missing: give the folder with the d05_*.1476 files, or set $CATALOGUE_VARIABLE" } }
+    if folder.is_empty() { fail Refusal { reason: "--catalog is missing: give the folder with the d05_*.1476, d50_*.1476 or d80_*.1476 files, or set $CATALOGUE_VARIABLE" } }
     let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(folder))
     if !(found is .Ok(info) && info.kind is .Dir) { fail Refusal { reason: "the --catalog folder does not exist" } }
-    check_catalogue(folder)?
-    folder
+    find_catalogue(folder)?
 }
 
 priv fn solve(options: Solve) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { Refusal, CatalogueError, std.sys.IoError, std.os.Errno } {
@@ -55,8 +54,8 @@ priv fn solve(options: Solve) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
     let header = read_header(file)?
     let frame = read_frame(header, file.len())?
     let plan = search_plan(asked, header.cards, frame, config)?
-    let folder = catalogue_folder(options)?
-    let places = guard_paths(options, folder)?
+    let catalogue = catalogue_from(options)?
+    let places = guard_paths(options, catalogue.folder)?
     let metadata = kept_metadata(header.cards)
     let notes = plan.notes.clone()
     let pixels_end = frame.data_at + frame.data_bytes()
@@ -72,8 +71,11 @@ priv fn solve(options: Solve) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
     let light = half_size(file, frame, config, workers.effective)
     let stars = if sky_mesh(light, config, workers.effective) is .Some(mesh) { find_stars(light, mesh, config, workers.effective) } else { Vec.new<Star>() }
     let detected = std.sys.Clock.now()
-    let outcome = solve_stars(folder, stars, frame, plan.limits, config, workers.effective)?
+    let outcome = solve_with(catalogue, stars, frame, plan.limits, config, workers.effective)?
     if plan.limits.centre.is_some() && !plan.limits.is_radius_strict && outcome.progress.is_whole_sky { notes.push("nothing was found near the search centre, so the whole sky was searched") }
+    if outcome.progress.is_hint_dropped { notes.push("the picture height from the header fits no place in the searched sky, so other heights were searched") }
+    let expected = if plan.limits.strict_heights.is_some() { plan.limits.strict_heights } else { plan.limits.hinted_heights }
+    if outcome.ending is .Unsolved(_) && catalogue.depth is .D05 && expected is .Some(range) && range.least_degrees < config.fov_narrow_degrees { notes.push("the d05 catalogue holds few stars for a picture this small. A d50 or d80 catalogue holds more") }
     let writing = std.sys.Clock.now()
     let is_complete = true
     if outcome.ending is .Solved(solution) {

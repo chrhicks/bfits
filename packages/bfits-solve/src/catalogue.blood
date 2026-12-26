@@ -8,8 +8,32 @@ pub const SECTION_MARK: u32 = 0xffffff
 pub const RA_STEP: f64 = 6.283185307179586 / 16777215.0
 pub const DEC_STEP: f64 = 1.5707963267948966 / 8388607.0
 pub const BAND_HEIGHT: f64 = 3.141592653589793 / 35.0
-const CATALOGUE_FILE_BYTES: u64 = 150000
+const PREFIX_STARS_MIN: u64 = 8192
+const PREFIX_RECORDS_PER_STAR: u64 = 4
+const WHOLE_FILE: u64 = 18446744073709551615
 const BAND_CELLS: [u64; 36] = [1, 3, 9, 15, 21, 27, 33, 38, 43, 48, 52, 56, 60, 63, 65, 67, 68, 69, 69, 68, 67, 65, 63, 60, 56, 52, 48, 43, 38, 33, 27, 21, 15, 9, 3, 1]
+
+@derive(Copy, Eq)
+pub enum Depth {
+    D05
+    D50
+    D80
+}
+
+const DEEPEST_FIRST: [Depth; 3] = [Depth.D80, Depth.D50, Depth.D05]
+
+pub fn Depth.name(depth: Depth) -> str {
+    match depth {
+        .D05 => "d05",
+        .D50 => "d50",
+        .D80 => "d80",
+    }
+}
+
+pub struct Catalogue {
+    folder: str
+    depth: Depth
+}
 
 pub enum CatalogueError {
     Broken { name: str, reason: str }
@@ -46,7 +70,7 @@ pub fn SkyCell.is_polar(cell: SkyCell) -> bool { cell.band == 0 || cell.band == 
 
 priv fn two_digit(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
 
-pub fn SkyCell.file_name(cell: SkyCell) -> str { "d05_${two_digit(cell.band + 1)}${two_digit(cell.column + 1)}.1476" }
+pub fn SkyCell.name_in(cell: SkyCell, depth: Depth) -> str { "${depth.name()}_${two_digit(cell.band + 1)}${two_digit(cell.column + 1)}.1476" }
 
 priv fn ra_reach(dec: f64, reach: f64) -> f64 {
     if dec.abs() + reach >= QUARTER_TURN { return HALF_TURN }
@@ -165,6 +189,7 @@ pub struct Brightest {
     stars: Vec<Vector>
     count: Vec<u64>
     per_cell: u64
+    is_full: bool
 }
 
 pub fn Brightest.in_cell(brightest: Brightest, cell: u64) -> [Vector] { brightest.stars[cell * brightest.per_cell..cell * brightest.per_cell + brightest.count[cell]] }
@@ -188,7 +213,7 @@ pub fn brightest_per_cell(name: str, file: [u8], grid: CellGrid, per_cell: u64) 
     for cell in 0..grid.count {
         for i in cell * per_cell..cell * per_cell + count[cell] { stars[i] = points[i].vector() }
     }
-    Brightest { grid: grid.clone(), stars, count, per_cell }
+    Brightest { grid: grid.clone(), stars, count, per_cell, is_full: full == grid.count }
 }
 
 pub fn stars_around(name: str, file: [u8], tile: u64, middle: SkyPoint, reach: f64, most: u64) -> Vec<CatalogueStar> fails { CatalogueError } {
@@ -207,21 +232,58 @@ pub fn stars_around(name: str, file: [u8], tile: u64, middle: SkyPoint, reach: f
     found
 }
 
-pub fn read_tile(folder: str, name: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { CatalogueError } {
-    let bytes = std.bytes.Bytes.with_capacity(CATALOGUE_FILE_BYTES)
-    std.sys.Fs.read_into("$folder/$name", mut bytes) catch { std.sys.IoError { kind, .. } => fail .Unreadable { name: name.clone(), kind } }
-    bytes
+priv fn read_start(path: str, records: u64, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let wanted = if records >= size / CATALOGUE_RECORD_BYTES { size } else { CATALOGUE_HEAD_BYTES + records * CATALOGUE_RECORD_BYTES }
+    while into.len() < wanted {
+        if std.sys.Fs.read_at(fd, into.len(), wanted - into.len(), mut into)? == 0 { break }
+    }
+    size < CATALOGUE_HEAD_BYTES || (size - CATALOGUE_HEAD_BYTES) % CATALOGUE_RECORD_BYTES == 0
 }
 
-priv fn tile_around(folder: str, tile: u64, middle: SkyPoint, reach: f64, most: u64) -> Vec<CatalogueStar> needs { std.sys.Fs } fails { CatalogueError } {
-    let name = catalogue_cell(tile).file_name()
-    let bytes = read_tile(folder, name)?
-    stars_around(name, bytes.view_of(), tile, middle, reach, most)?
+struct Tile {
+    name: str
+    bytes: std.bytes.Bytes
+    is_whole: bool
 }
 
-pub fn catalogue_cone(folder: str, middle: SkyPoint, reach: f64, most: u64, workers: u64) -> Vec<CatalogueStar> needs { std.sys.Fs, std.tasks.Tasks } fails { CatalogueError } {
-    let tiles = tiles_near(middle, reach)
-    let parts = std.tasks.for_n_bounded(tiles.len(), workers) { i => try tile_around(folder, tiles[i], middle, reach, most) }
+priv fn read_tile(catalogue: Catalogue, tile: u64, records: u64) -> Tile needs { std.sys.Fs } fails { CatalogueError } {
+    let name = catalogue_cell(tile).name_in(catalogue.depth)
+    let bytes = std.bytes.Bytes.new()
+    let is_even = read_start("${catalogue.folder}/$name", records, mut bytes) catch { std.sys.IoError { kind, .. } => fail .Unreadable { name: name.clone(), kind } }
+    if !is_even { fail .Broken { name, reason: "it is cut off" } }
+    let is_whole = records == WHOLE_FILE || bytes.len() < CATALOGUE_HEAD_BYTES + records * CATALOGUE_RECORD_BYTES
+    Tile { name, bytes: move bytes, is_whole }
+}
+
+priv fn prefix_records(stars: u64) -> u64 { std.num.max(stars * PREFIX_RECORDS_PER_STAR, PREFIX_STARS_MIN) }
+
+pub fn read_brightest(catalogue: Catalogue, tile: u64, split: u64, per_cell: u64) -> Brightest needs { std.sys.Fs } fails { CatalogueError } {
+    let grid = cell_grid(catalogue_cell(tile), split)
+    let start = read_tile(catalogue, tile, prefix_records(grid.count * per_cell))?
+    let brightest = brightest_per_cell(start.name, start.bytes.view_of(), grid, per_cell)?
+    if brightest.is_full || start.is_whole { return brightest }
+    let whole = read_tile(catalogue, tile, WHOLE_FILE)?
+    brightest_per_cell(whole.name, whole.bytes.view_of(), grid, per_cell)?
+}
+
+pub fn brightest_of_tile(catalogue: Catalogue, tile: u64, most: u64) -> Vec<CatalogueStar> needs { std.sys.Fs } fails { CatalogueError } {
+    let anywhere = SkyPoint { ra: 0.0, dec: 0.0 }
+    let start = read_tile(catalogue, tile, prefix_records(most))?
+    let stars = stars_around(start.name, start.bytes.view_of(), tile, anywhere, HALF_TURN, most)?
+    if stars.len() == most || start.is_whole { return stars }
+    let whole = read_tile(catalogue, tile, WHOLE_FILE)?
+    stars_around(whole.name, whole.bytes.view_of(), tile, anywhere, HALF_TURN, most)?
+}
+
+priv fn tile_around(catalogue: Catalogue, tile: u64, middle: SkyPoint, reach: f64, most: u64) -> Vec<CatalogueStar> needs { std.sys.Fs } fails { CatalogueError } {
+    let whole = read_tile(catalogue, tile, WHOLE_FILE)?
+    stars_around(whole.name, whole.bytes.view_of(), tile, middle, reach, most)?
+}
+
+pub fn by_rank(parts: [Result<Vec<CatalogueStar>, CatalogueError>]) -> Vec<CatalogueStar> fails { CatalogueError } {
     let all: Vec<CatalogueStar> = []
     for part in parts {
         match part {
@@ -233,12 +295,24 @@ pub fn catalogue_cone(folder: str, middle: SkyPoint, reach: f64, most: u64, work
     all
 }
 
-pub fn check_catalogue(folder: str) needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+pub fn catalogue_cone(catalogue: Catalogue, middle: SkyPoint, reach: f64, most: u64, workers: u64) -> Vec<CatalogueStar> needs { std.sys.Fs, std.tasks.Tasks } fails { CatalogueError } {
+    let tiles = tiles_near(middle, reach)
+    by_rank(std.tasks.for_n_bounded(tiles.len(), workers) { i => try tile_around(catalogue, tiles[i], middle, reach, most) })?
+}
+
+pub fn find_catalogue(folder: str) -> Catalogue needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
     let present = Set.new<str>()
     for entry in std.sys.Fs.list(folder)? { present.insert(entry.name.clone()) }
-    let absent: u64 = 0
-    for tile in 0..CATALOGUE_TILES {
-        if !present.contains(catalogue_cell(tile).file_name()) { absent += 1 }
+    for depth in DEEPEST_FIRST {
+        let found: u64 = 0
+        for tile in 0..CATALOGUE_TILES {
+            if present.contains(catalogue_cell(tile).name_in(depth)) { found += 1 }
+        }
+        if found == 0 { continue }
+        if found < CATALOGUE_TILES { fail Refusal { reason: "the --catalog folder is incomplete: ${CATALOGUE_TILES - found} of $CATALOGUE_TILES files named ${depth.name()}_*.1476 are missing. The deepest catalogue in the folder is used, so complete it or remove it" } }
+        return Catalogue { folder: folder.clone(), depth }
     }
-    if absent > 0 { fail Refusal { reason: "the --catalog folder is incomplete: $absent of $CATALOGUE_TILES files named d05_*.1476 are missing" } }
+    fail Refusal { reason: "the --catalog folder holds no star catalogue: it needs all $CATALOGUE_TILES files named d05_*.1476, d50_*.1476 or d80_*.1476" }
 }
+
+pub fn check_catalogue(folder: str) needs { std.sys.Fs } fails { Refusal, std.sys.IoError } { let _ = find_catalogue(folder)? }

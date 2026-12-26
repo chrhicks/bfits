@@ -145,6 +145,30 @@ test "a missed hint falls back to the whole sky only without a radius" {
     }
 }
 
+test "a wrong height in the header is dropped, a wrong height option is not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_made_sky("$base/sky")?
+        let canvas = made_field("$base/sky", SHOT)?
+        for scale in [("15", false), ("30", true), ("10", true)] {
+            std.sys.Fs.write("$base/in.fits", stored(canvas, .Unsigned, ExtraCards { numbers: [("SCALE", scale.0.clone())] }))?
+            let answer = answer_to(["$base/in.fits", "--catalog", "$base/sky"])?
+            let report = answer.report()?
+            assert answer.code == EXIT_SOLVED && miss_arcseconds(report, SHOT)? < 3.0
+            assert report.get("search")?.get("fovHintDropped")? is .Bool(is_dropped) && is_dropped == scale.1
+            assert answer.err.contains("the picture height from the header fits no place") == scale.1
+        }
+        for words in [["--fov", "5"], ["--fov-min", "4"], ["--fov-max", "2"]] {
+            let line: Vec<str> = ["$base/in.fits", "--catalog", "$base/sky"]
+            for word in words { line.push(word.clone()) }
+            let answer = answer_to(line)?
+            assert answer.code == EXIT_UNSOLVED && answer.report()?.get("search")?.get("fovHintDropped")? is .Bool(false)
+        }
+    }
+}
+
 test "unsafe paths and bad inputs end with code 2 and write nothing" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-solve")?

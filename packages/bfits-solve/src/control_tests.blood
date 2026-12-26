@@ -111,6 +111,26 @@ test "noise, darks, flats and false stars are never solved" {
     }
 }
 
+test "false stars are not solved as very wide or very narrow fields" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_sky_of("$base/sky", .D50, 5.0)?
+        for seed in 11..14u64 {
+            for picture in [noise(seed), dark(seed), flat(seed), random_field(seed), clusters(seed), lattice(seed)] {
+                std.sys.Fs.write("$base/control.fits", stored(picture, .Unsigned, ExtraCards {}))?
+                for range in [("15", "60"), ("0.1", "0.3")] {
+                    let answer = answer_to(["$base/control.fits", "--catalog", "$base/sky", "--fov-min", range.0.clone(), "--fov-max", range.1.clone()])?
+                    assert answer.code == EXIT_UNSOLVED
+                    let report = answer.report()?
+                    if report.get("logOdds")? is .Number(_) { assert number_at(report, "logOdds")? < SCORE_MOST }
+                }
+            }
+        }
+    }
+}
+
 test "a true field whose stars were moved about is not solved" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-solve")?

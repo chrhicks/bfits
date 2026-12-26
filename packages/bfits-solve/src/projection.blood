@@ -59,6 +59,17 @@ pub fn sky_from_plane(at: Flat, middle: SkyPoint) -> SkyPoint {
     }
 }
 
+pub fn Vector.dot(a: Vector, b: Vector) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+pub fn Vector.cross(a: Vector, b: Vector) -> Vector { Vector { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+
+pub fn Vector.unit(a: Vector) -> Vector {
+    let size = a.dot(a).sqrt()
+    Vector { x: a.x / size, y: a.y / size, z: a.z / size }
+}
+
+pub fn Vector.point(a: Vector) -> SkyPoint { SkyPoint { ra: normal_ra(std.f64.atan2(a.y, a.x)), dec: std.f64.atan2(a.z, (a.x * a.x + a.y * a.y).sqrt()) } }
+
 pub struct Tangent {
     east: Vector
     north: Vector
@@ -73,6 +84,12 @@ pub fn Tangent.at(p: SkyPoint) -> Tangent {
         north: Vector { x: -sin_dec * cos_ra, y: -sin_dec * sin_ra, z: cos_dec },
         out: Vector { x: cos_dec * cos_ra, y: cos_dec * sin_ra, z: sin_dec },
     }
+}
+
+pub fn Tangent.facing(out: Vector) -> Tangent {
+    let level = (out.x * out.x + out.y * out.y).sqrt()
+    let east = if level > 0.0 { Vector { x: -out.y / level, y: out.x / level, z: 0.0 } } else { Vector { x: 1.0, y: 0.0, z: 0.0 } }
+    Tangent { east, north: out.cross(east), out }
 }
 
 @inline

@@ -12,7 +12,7 @@ pub struct Limits {
     centre: Option<SkyPoint>
     radius: f64
     is_radius_strict: bool
-    heights: Heights
+    hinted_heights: Option<Heights>
     strict_heights: Option<Heights>
 }
 
@@ -47,6 +47,8 @@ pub struct Progress {
     verified: u64
     best_score: Option<f64>
     is_whole_sky: bool
+    is_hint_dropped: bool
+    heights: Heights
     quads_ns: u64
     search_ns: u64
     refine_ns: u64
@@ -88,7 +90,7 @@ pub fn is_within(wcs: Wcs, picture_height: u64, limits: Limits) -> bool {
 }
 
 struct Scene {
-    folder: str
+    catalogue: Catalogue
     picture: Picture
     sample: Sample
     all: StarMap
@@ -115,12 +117,15 @@ priv fn finish(verdict: Verdict, is_mirrored: bool, near: [CatalogueStar], scene
     .None
 }
 
-priv fn judge(candidates: [Candidate], scene: Scene, mut progress: Progress) -> Option<Ending> needs { std.sys.Fs, std.tasks.Tasks } fails { CatalogueError } {
+priv fn judge(candidates: [Candidate], bright: Option<BrightSky>, scene: Scene, mut progress: Progress) -> Option<Ending> needs { std.sys.Fs, std.tasks.Tasks } fails { CatalogueError } {
     for candidate in candidates {
         progress.verified += 1
         let .Some(start) = pose_wcs(candidate.pose, scene.all.half_width, scene.all.half_height) else { continue }
         let reach = std.f64.atan(scene.picture.half_diagonal() / candidate.pose.scale()) * scene.config.cone_margin
-        let near = catalogue_cone(scene.folder, start.middle, reach, scene.config.cone_stars, scene.workers)?
+        let near = match bright {
+            .Some(sky) => sky.around(start.middle, reach),
+            .None => catalogue_cone(scene.catalogue, start.middle, reach, scene.config.cone_stars, scene.workers)?,
+        }
         let .Some(verdict) = verify(start, near, scene.sample, progress.hypotheses, scene.config) else { continue }
         if !(progress.best_score is .Some(held) && held >= verdict.score) { progress.best_score = .Some(verdict.score) }
         if !(verdict.score > scene.config.accept_score) { continue }
@@ -135,39 +140,153 @@ priv fn judge(candidates: [Candidate], scene: Scene, mut progress: Progress) -> 
     .None
 }
 
-priv fn search_tiles(tiles: [u64], scene: Scene, mut progress: Progress) -> Option<Ending> needs { std.sys.Fs, std.tasks.Tasks } fails { CatalogueError } {
+@derive(Copy, Eq)
+pub enum Regime {
+    Narrow
+    Usual
+    Wide
+}
+
+@derive(Copy)
+pub struct Stage {
+    regime: Regime
+    heights: Heights
+}
+
+pub fn stages_of(range: Heights, config: Config) -> Vec<Stage> {
+    let stages: Vec<Stage> = []
+    let narrow = config.fov_narrow_degrees
+    let wide = config.fov_wide_degrees
+    if range.most_degrees >= narrow && range.least_degrees <= wide {
+        stages.push(Stage { regime: .Usual, heights: Heights { least_degrees: std.f64.max(range.least_degrees, narrow), most_degrees: std.f64.min(range.most_degrees, wide) } })
+    }
+    if range.most_degrees > wide { stages.push(Stage { regime: .Wide, heights: Heights { least_degrees: std.f64.max(range.least_degrees, wide), most_degrees: range.most_degrees } }) }
+    if range.least_degrees < narrow { stages.push(Stage { regime: .Narrow, heights: Heights { least_degrees: range.least_degrees, most_degrees: std.f64.min(range.most_degrees, narrow) } }) }
+    stages
+}
+
+priv fn scales_of(frame: Frame, heights: Heights, margin: f64) -> ScaleRange {
+    ScaleRange { least: pixels_per_radian(frame, heights.most_degrees) / margin, most: pixels_per_radian(frame, heights.least_degrees) * margin }
+}
+
+priv fn region_of(heights: Heights, scene: Scene) -> Option<Cap> {
+    let .Some(centre) = scene.limits.centre else { return .None }
+    let around = std.f64.atan(scene.picture.half_diagonal() / pixels_per_radian(scene.picture.frame, heights.most_degrees)) * scene.config.cone_margin
+    .Some(Cap { middle: centre, reach: scene.limits.radius + around })
+}
+
+priv fn search_tiles(stage: Stage, is_near: bool, scene: Scene, mut progress: Progress) -> Option<Ending> needs { std.sys.Fs, std.tasks.Tasks } fails { CatalogueError } {
     let frame = scene.picture.frame
     let config = scene.config
-    let heights = scene.limits.heights
-    let margin = 1.0 + config.fov_search_margin
-    let scales = ScaleRange { least: pixels_per_radian(frame, heights.most_degrees) / margin, most: pixels_per_radian(frame, heights.least_degrees) * margin }
+    let heights = stage.heights
+    let area = if is_near { region_of(heights, scene) } else { Option<Cap>.None }
+    let tiles: Vec<u64> = []
+    if area is .Some(cap) { tiles = tiles_near(cap.middle, cap.reach) } else {
+        for tile in 0..CATALOGUE_TILES { tiles.push(tile) }
+    }
+    let scales = scales_of(frame, heights, 1.0 + config.fov_search_margin)
     let short = std.num.min(frame.width, frame.height)
     let short_least = field_degrees(short, 1.0 / pixels_per_radian(frame, heights.least_degrees))
     let short_most = field_degrees(short, 1.0 / pixels_per_radian(frame, heights.most_degrees))
-    for split in config.splits {
+    let splits = if stage.regime is .Narrow { config.narrow_splits.to_vec() } else { config.splits.to_vec() }
+    for split in splits {
         let cell = BAND_DEGREES / split.to_f64()
         if cell < config.cell_of_fov_min * short_least || cell > config.cell_of_fov_max * short_most { continue }
         progress.split = .Some(split)
         let started = std.perf.now_ns()
         let refined_before = progress.refine_ns
-        let found = search_split(scene.folder, tiles, split, scene.picture, scales, config, scene.workers)?
+        let found = search_split(scene.catalogue, tiles, split, scene.picture, scales, config, scene.workers)?
         progress.hypotheses += found.agreeing
-        let ending = judge(found.candidates, scene, mut progress)?
+        let ending = judge(found.candidates, .None, scene, mut progress)?
         progress.search_ns += std.perf.now_ns() - started - (progress.refine_ns - refined_before)
         if ending.is_some() { return ending }
     }
     .None
 }
 
-pub fn solve_stars(folder: str, stars: Vec<Star>, frame: Frame, limits: Limits, config: Config, workers: u64) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } fails { CatalogueError } {
+priv fn search_caps(stage: Stage, is_near: bool, scene: Scene, mut bright: Option<BrightSky>, mut progress: Progress) -> Option<Ending> needs { std.sys.Fs, std.tasks.Tasks } fails { CatalogueError } {
+    let config = scene.config
+    let area = if is_near { region_of(stage.heights, scene) } else { Option<Cap>.None }
+    progress.split = .None
+    if bright.is_none() {
+        let started = std.perf.now_ns()
+        bright = .Some(bright_sky(scene.catalogue, config, scene.workers)?)
+        progress.search_ns += std.perf.now_ns() - started
+    }
+    let .Some(sky) = bright else { return .None }
+    for step in height_steps(stage.heights, config.wide_height_step) {
+        let started = std.perf.now_ns()
+        let refined_before = progress.refine_ns
+        let found = search_wide(sky, step, area, scene.picture, scales_of(scene.picture.frame, step, 1.0 + config.fov_search_margin), config, scene.workers)
+        progress.hypotheses += found.agreeing
+        let ending = judge(found.candidates, bright, scene, mut progress)?
+        progress.search_ns += std.perf.now_ns() - started - (progress.refine_ns - refined_before)
+        if ending.is_some() { return ending }
+    }
+    .None
+}
+
+priv fn widened(held: Heights, more: Heights) -> Heights { Heights { least_degrees: std.f64.min(held.least_degrees, more.least_degrees), most_degrees: std.f64.max(held.most_degrees, more.most_degrees) } }
+
+@derive(Copy)
+struct Step {
+    stage: Stage
+    is_near: bool
+    is_past_hint: bool
+}
+
+priv fn steps_over(stages: [Stage], is_near: bool, is_past_hint: bool) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    for stage in stages { steps.push(Step { stage, is_near, is_past_hint }) }
+    steps
+}
+
+priv fn steps_of(limits: Limits, has_near: bool, config: Config) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    let has_far = !has_near || !limits.is_radius_strict
+    if limits.strict_heights is .Some(asked) {
+        if has_near { steps.append_copy(steps_over(stages_of(asked, config), true, false)) }
+        if has_far { steps.append_copy(steps_over(stages_of(asked, config), false, false)) }
+        return steps
+    }
+    let hinted = if limits.hinted_heights is .Some(range) { stages_of(range, config) } else { Vec.new<Stage>() }
+    let usual = [Stage { regime: .Usual, heights: Heights { least_degrees: config.fov_narrow_degrees, most_degrees: config.fov_wide_degrees } }]
+    let unusual = [
+        Stage { regime: .Wide, heights: Heights { least_degrees: config.fov_wide_degrees, most_degrees: config.fov_most_degrees } },
+        Stage { regime: .Narrow, heights: Heights { least_degrees: config.fov_least_degrees, most_degrees: config.fov_narrow_degrees } },
+    ]
+    let is_past_hint = !hinted.is_empty()
+    if has_near {
+        steps.append_copy(steps_over(hinted, true, false))
+        steps.append_copy(steps_over(usual, true, is_past_hint))
+    }
+    if has_far {
+        steps.append_copy(steps_over(hinted, false, false))
+        steps.append_copy(steps_over(usual, false, is_past_hint))
+    }
+    if has_near { steps.append_copy(steps_over(unusual, true, is_past_hint)) }
+    if has_far { steps.append_copy(steps_over(unusual, false, is_past_hint)) }
+    steps
+}
+
+pub fn solve_stars(folder: str, stars: Vec<Star>, frame: Frame, limits: Limits, config: Config, workers: u64) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } fails { Refusal, CatalogueError } {
+    let catalogue = find_catalogue(folder) catch {
+        std.sys.IoError { kind, .. } => fail CatalogueError.Unreadable { name: "*.1476", kind },
+        e => fail e,
+    }
+    solve_with(catalogue, stars, frame, limits, config, workers)?
+}
+
+pub fn solve_with(catalogue: Catalogue, stars: Vec<Star>, frame: Frame, limits: Limits, config: Config, workers: u64) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } fails { CatalogueError } {
     let started = std.perf.now_ns()
-    let progress = Progress { split: .None, hypotheses: 0, verified: 0, best_score: .None, is_whole_sky: limits.centre.is_none() || limits.radius >= HALF_TURN, quads_ns: 0, search_ns: 0, refine_ns: 0 }
+    let heights = limits.strict_heights ?? (limits.hinted_heights ?? Heights { least_degrees: config.fov_narrow_degrees, most_degrees: config.fov_wide_degrees })
+    let progress = Progress { split: .None, hypotheses: 0, verified: 0, best_score: .None, is_whole_sky: limits.centre.is_none() || limits.radius >= HALF_TURN, is_hint_dropped: false, heights, quads_ns: 0, search_ns: 0, refine_ns: 0 }
     let few = centred(spread_evenly(stars, frame, config.even_boxes, config.few_stars), frame)
     if few.len() < config.stars_min { return Outcome { ending: .Unsolved(.TooFewStars), progress } }
     let half_width = frame.width.to_f64() / 2.0
     let half_height = frame.height.to_f64() / 2.0
     let scene = Scene {
-        folder: folder.clone(),
+        catalogue: catalogue.clone(),
         picture: quick_picture(few, frame, config),
         sample: density_sample(centred(spread_evenly(stars, frame, config.even_boxes, config.sample_stars), frame), half_width, half_height),
         all: star_map(centred(stars, frame), half_width, half_height),
@@ -176,15 +295,13 @@ pub fn solve_stars(folder: str, stars: Vec<Star>, frame: Frame, limits: Limits, 
         workers,
     }
     progress.quads_ns = std.perf.now_ns() - started
-    if limits.centre is .Some(centre) && !progress.is_whole_sky {
-        let around = std.f64.atan(scene.picture.half_diagonal() / pixels_per_radian(frame, limits.heights.most_degrees)) * config.cone_margin
-        let ending = search_tiles(tiles_near(centre, limits.radius + around), scene, mut progress)?
+    let bright: Option<BrightSky> = .None
+    for step in steps_of(limits, !progress.is_whole_sky, config) {
+        progress.heights = widened(progress.heights, step.stage.heights)
+        progress.is_whole_sky = progress.is_whole_sky || !step.is_near
+        progress.is_hint_dropped = step.is_past_hint
+        let ending = if step.stage.regime is .Wide { search_caps(step.stage, step.is_near, scene, mut bright, mut progress)? } else { search_tiles(step.stage, step.is_near, scene, mut progress)? }
         if ending is .Some(end) { return Outcome { ending: end.clone(), progress } }
-        if limits.is_radius_strict { return Outcome { ending: .Unsolved(.NoMatch), progress } }
-        progress.is_whole_sky = true
     }
-    let tiles: Vec<u64> = []
-    for tile in 0..CATALOGUE_TILES { tiles.push(tile) }
-    let ending = search_tiles(tiles, scene, mut progress)? ?? Ending.Unsolved(.NoMatch)
-    Outcome { ending, progress }
+    Outcome { ending: .Unsolved(.NoMatch), progress }
 }

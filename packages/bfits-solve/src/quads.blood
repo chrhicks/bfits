@@ -83,7 +83,7 @@ priv fn push_variants(q: Quad, tolerance: f64, mut out: Vec<Quad>) {
     if (q.code[0] - q.code[2]).abs() <= 2.0 * tolerance { out.push(q.exchanged()) }
 }
 
-pub fn picture_quads(stars: [Flat], width: f64, height: f64, config: Config) -> Vec<Quad> {
+priv fn window_keys(stars: [Flat], width: f64, height: f64, config: Config) -> Vec<u64> {
     let short = std.f64.min(width, height)
     let keys: Vec<u64> = []
     for share in config.window_shares {
@@ -110,16 +110,42 @@ pub fn picture_quads(stars: [Flat], width: f64, height: f64, config: Config) -> 
         }
     }
     std.slice.sort_u64(mut keys)
-    let quads: Vec<Quad> = []
-    for i in 0..keys.len() {
-        if i > 0 && keys[i] == keys[i - 1] { continue }
-        let key = keys[i]
-        let plain = quad_of(stars, [key >> 3 * STAR_BITS, key >> 2 * STAR_BITS & STAR_MASK, key >> STAR_BITS & STAR_MASK, key & STAR_MASK])
-        for q in [plain, plain.mirrored()] {
-            push_variants(q, config.code_tolerance, mut quads)
-            if (q.code[0] + q.code[2] - 1.0).abs() <= 2.0 * config.code_tolerance { push_variants(q.turned(), config.code_tolerance, mut quads) }
-        }
+    keys.dedup()
+    keys
+}
+
+priv fn members_of(key: u64) -> [u64; 4] { [key >> 3 * STAR_BITS, key >> 2 * STAR_BITS & STAR_MASK, key >> STAR_BITS & STAR_MASK, key & STAR_MASK] }
+
+priv fn push_all(plain: Quad, tolerance: f64, mut out: Vec<Quad>) {
+    for q in [plain, plain.mirrored()] {
+        push_variants(q, tolerance, mut out)
+        if (q.code[0] + q.code[2] - 1.0).abs() <= 2.0 * tolerance { push_variants(q.turned(), tolerance, mut out) }
     }
+}
+
+pub fn picture_quads(stars: [Flat], width: f64, height: f64, config: Config) -> Vec<Quad> {
+    let quads: Vec<Quad> = []
+    for key in window_keys(stars, width, height, config) { push_all(quad_of(stars, members_of(key)), config.code_tolerance, mut quads) }
+    quads
+}
+
+pub fn quad_on_sphere(rays: [Vector], members: [u64; 4]) -> Quad {
+    let sum = Vector { x: 0.0, y: 0.0, z: 0.0 }
+    for member in members { sum = Vector { x: sum.x + rays[member].x, y: sum.y + rays[member].y, z: sum.z + rays[member].z } }
+    let tangent = Tangent.facing(sum.unit())
+    let flat: [Flat; 4] = [Flat { x: 0.0, y: 0.0 }; 4]
+    for i in 0..4u64 { flat[i] = tangent.flat(rays[members[i]]) }
+    let q = quad_of(flat, [0, 1, 2, 3])
+    Quad { a: members[q.a.to_u64()].to_u32(), b: members[q.b.to_u64()].to_u32(), c: members[q.c.to_u64()].to_u32(), d: members[q.d.to_u64()].to_u32(), ..q }
+}
+
+pub fn ray_of(pixel: Flat, focal_pixels: f64) -> Vector { Vector { x: pixel.x, y: pixel.y, z: focal_pixels }.unit() }
+
+pub fn wide_picture_quads(stars: [Flat], width: f64, height: f64, focal_pixels: f64, config: Config) -> Vec<Quad> {
+    let rays: Vec<Vector> = []
+    for star in stars { rays.push(ray_of(star, focal_pixels)) }
+    let quads: Vec<Quad> = []
+    for key in window_keys(stars, width, height, config) { push_all(quad_on_sphere(rays, members_of(key)), config.code_tolerance, mut quads) }
     quads
 }
 

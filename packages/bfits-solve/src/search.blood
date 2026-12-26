@@ -171,15 +171,8 @@ pub fn scan_tile(brightest: Brightest, tile: u64, picture: Picture, scales: Scal
     scan
 }
 
-priv fn read_brightest(folder: str, tile: u64, split: u64, per_cell: u64) -> Brightest needs { std.sys.Fs } fails { CatalogueError } {
-    let cell = catalogue_cell(tile)
-    let name = cell.file_name()
-    let bytes = read_tile(folder, name)?
-    brightest_per_cell(name, bytes.view_of(), cell_grid(cell, split), per_cell)?
-}
-
-priv fn scan_file(folder: str, tile: u64, split: u64, picture: Picture, scales: ScaleRange, config: Config) -> Scan needs { std.sys.Fs } fails { CatalogueError } {
-    scan_tile(read_brightest(folder, tile, split, config.cell_stars)?, tile, picture, scales, config)
+priv fn scan_file(catalogue: Catalogue, tile: u64, split: u64, picture: Picture, scales: ScaleRange, config: Config) -> Scan needs { std.sys.Fs } fails { CatalogueError } {
+    scan_tile(read_brightest(catalogue, tile, split, config.cell_stars)?, tile, picture, scales, config)
 }
 
 @derive(Copy)
@@ -205,8 +198,8 @@ priv fn visits_to(border: [Candidate]) -> Vec<Vec<Visit>> {
     groups
 }
 
-priv fn visit_file(folder: str, visits: [Visit], border: [Candidate], split: u64, picture: Picture, config: Config) -> Vec<Tally> needs { std.sys.Fs } fails { CatalogueError } {
-    let brightest = read_brightest(folder, visits[0].tile, split, config.cell_stars)?
+priv fn visit_file(catalogue: Catalogue, visits: [Visit], border: [Candidate], split: u64, picture: Picture, config: Config) -> Vec<Tally> needs { std.sys.Fs } fails { CatalogueError } {
+    let brightest = read_brightest(catalogue, visits[0].tile, split, config.cell_stars)?
     let tallies: Vec<Tally> = []
     for visit in visits {
         let one = border[visit.candidate]
@@ -215,9 +208,9 @@ priv fn visit_file(folder: str, visits: [Visit], border: [Candidate], split: u64
     tallies
 }
 
-pub fn complete_border(folder: str, move border: Vec<Candidate>, split: u64, picture: Picture, config: Config, workers: u64) -> Vec<Candidate> needs { std.sys.Fs, std.tasks.Tasks } fails { CatalogueError } {
+pub fn complete_border(catalogue: Catalogue, move border: Vec<Candidate>, split: u64, picture: Picture, config: Config, workers: u64) -> Vec<Candidate> needs { std.sys.Fs, std.tasks.Tasks } fails { CatalogueError } {
     let groups = visits_to(border)
-    let parts = std.tasks.for_n_bounded(groups.len(), workers) { i => try visit_file(folder, groups[i], border, split, picture, config) }
+    let parts = std.tasks.for_n_bounded(groups.len(), workers) { i => try visit_file(catalogue, groups[i], border, split, picture, config) }
     for i in 0..groups.len() {
         match parts[i] {
             .Ok(tallies) => {
@@ -245,8 +238,8 @@ pub struct SplitResult {
     candidates: Vec<Candidate>
 }
 
-pub fn search_split(folder: str, tiles: [u64], split: u64, picture: Picture, scales: ScaleRange, config: Config, workers: u64) -> SplitResult needs { std.sys.Fs, std.tasks.Tasks } fails { CatalogueError } {
-    let parts = std.tasks.for_n_bounded(tiles.len(), workers) { i => try scan_file(folder, tiles[i], split, picture, scales, config) }
+pub fn search_split(catalogue: Catalogue, tiles: [u64], split: u64, picture: Picture, scales: ScaleRange, config: Config, workers: u64) -> SplitResult needs { std.sys.Fs, std.tasks.Tasks } fails { CatalogueError } {
+    let parts = std.tasks.for_n_bounded(tiles.len(), workers) { i => try scan_file(catalogue, tiles[i], split, picture, scales, config) }
     let agreeing: u64 = 0
     let candidates: Vec<Candidate> = []
     let border: Vec<Candidate> = []
@@ -260,7 +253,11 @@ pub fn search_split(folder: str, tiles: [u64], split: u64, picture: Picture, sca
             .Err(fault) => fail fault.clone(),
         }
     }
-    candidates.append_move(complete_border(folder, move border, split, picture, config, workers)?)
+    candidates.append_move(complete_border(catalogue, move border, split, picture, config, workers)?)
+    SplitResult { agreeing, candidates: ranked(move candidates, picture, config) }
+}
+
+pub fn ranked(move candidates: Vec<Candidate>, picture: Picture, config: Config) -> Vec<Candidate> {
     let chance = picture.few.stars.len().to_f64() * HALF_TURN * picture.quick_radius * picture.quick_radius / (4.0 * picture.few.half_width * picture.few.half_height)
     candidates.sort_by { a, b =>
         let left = surprise(a.tally, chance)
@@ -268,5 +265,5 @@ pub fn search_split(folder: str, tiles: [u64], split: u64, picture: Picture, sca
         if left != right { right.cmp(left) } else if a.tile != b.tile { a.tile.cmp(b.tile) } else { a.order.cmp(b.order) }
     }
     candidates.truncate(config.candidates_most)
-    SplitResult { agreeing, candidates }
+    candidates
 }

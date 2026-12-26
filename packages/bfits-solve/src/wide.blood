@@ -1,0 +1,175 @@
+namespace bfits_solve
+
+const EQUAL_AREA_RADIUS: f64 = 0.5641895835477563
+const CAP_STARS_MOST: u64 = 8
+
+pub struct BrightSky {
+    stars: Vec<CatalogueStar>
+    for_quads: Vec<CatalogueStar>
+    for_tally: Vec<CatalogueStar>
+}
+
+pub fn bright_sky(catalogue: Catalogue, config: Config, workers: u64) -> BrightSky needs { std.sys.Fs, std.tasks.Tasks } fails { CatalogueError } {
+    let parts = std.tasks.for_n_bounded(CATALOGUE_TILES, workers) { tile => try brightest_of_tile(catalogue, tile, config.wide_tile_stars) }
+    BrightSky { stars: by_rank(parts)?, for_quads: by_rank(first_of_each(parts, config.wide_tile_quad_stars))?, for_tally: by_rank(first_of_each(parts, config.wide_tile_tally_stars))? }
+}
+
+priv fn first_of_each(parts: [Result<Vec<CatalogueStar>, CatalogueError>], most: u64) -> Vec<Result<Vec<CatalogueStar>, CatalogueError>> {
+    let firsts: Vec<Result<Vec<CatalogueStar>, CatalogueError>> = []
+    for part in parts {
+        match part {
+            .Ok(stars) => firsts.push(.Ok(stars[0..std.num.min(most, stars.len())].to_vec())),
+            .Err(fault) => firsts.push(.Err(fault.clone())),
+        }
+    }
+    firsts
+}
+
+pub fn BrightSky.around(sky: BrightSky, middle: SkyPoint, reach: f64) -> Vec<CatalogueStar> {
+    let out = middle.vector()
+    let nearest = reach.cos()
+    let near: Vec<CatalogueStar> = []
+    for star in sky.stars {
+        if star.direction.dot(out) >= nearest { near.push(star) }
+    }
+    near
+}
+
+pub fn camera_pose(sky_a: Vector, sky_b: Vector, a: Flat, b: Flat, is_mirrored: bool) -> Option<Pose> {
+    let normal = sky_a.cross(sky_b)
+    let sine_square = normal.dot(normal)
+    if !(sine_square > 0.0) { return .None }
+    let a_square = a.x * a.x + a.y * a.y
+    let b_square = b.x * b.x + b.y * b.y
+    let twist = a.x * b.y - a.y * b.x
+    let half = (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) - sine_square * (a_square + b_square)
+    let root = half * half + 4.0 * sine_square * (twist * twist - sine_square * a_square * b_square)
+    if !(root >= 0.0) { return .None }
+    let focal_square = (half + root.sqrt()) / (2.0 * sine_square)
+    if !(focal_square > 0.0) { return .None }
+    let focal = focal_square.sqrt()
+    let camera_first = ray_of(a, focal)
+    let camera_third = camera_first.cross(ray_of(b, focal)).unit()
+    let camera_second = camera_third.cross(camera_first)
+    let sky_third = normal.unit()
+    let sky_second = sky_third.cross(sky_a)
+    let sign = if is_mirrored { -1.0 } else { 1.0 }
+    let out = blended(sky_a, sky_second, sky_third, Vector { x: camera_first.z, y: camera_second.z, z: sign * camera_third.z })
+    let across = blended(sky_a, sky_second, sky_third, Vector { x: camera_first.x, y: camera_second.x, z: sign * camera_third.x })
+    let tangent_at = out.point()
+    let tangent = Tangent.at(tangent_at)
+    .Some(Pose { tangent_at, turn_x: focal * across.dot(tangent.east), turn_y: -sign * focal * across.dot(tangent.north), shift: Flat { x: 0.0, y: 0.0 }, is_mirrored })
+}
+
+priv fn blended(a: Vector, b: Vector, c: Vector, shares: Vector) -> Vector {
+    Vector { x: a.x * shares.x + b.x * shares.y + c.x * shares.z, y: a.y * shares.x + b.y * shares.y + c.y * shares.z, z: a.z * shares.x + b.z * shares.y + c.z * shares.z }
+}
+
+pub fn height_steps(heights: Heights, step: f64) -> Vec<Heights> {
+    let count = std.num.max(((heights.most_degrees / heights.least_degrees).ln() / step.ln()).ceil().to_u64(), 1)
+    let ratio = (heights.most_degrees / heights.least_degrees).pow(1.0 / count.to_f64())
+    let steps: Vec<Heights> = []
+    for i in 0..count { steps.push(Heights { least_degrees: heights.least_degrees * ratio.pow(i.to_f64()), most_degrees: heights.least_degrees * ratio.pow((i + 1).to_f64()) }) }
+    steps
+}
+
+@derive(Copy)
+pub struct Cap {
+    middle: SkyPoint
+    reach: f64
+}
+
+pub fn caps_over(reach: f64, spacing: f64, within: Option<Cap>) -> Vec<Cap> {
+    let caps: Vec<Cap> = []
+    let rows = (HALF_TURN / (reach * spacing)).ceil().to_u64() + 1
+    for row in 0..rows {
+        let dec = HALF_TURN * row.to_f64() / (rows - 1).to_f64() - QUARTER_TURN
+        let columns = std.num.max((TURN * dec.cos() / (reach * spacing)).ceil().to_u64(), 1)
+        for column in 0..columns {
+            let middle = SkyPoint { ra: TURN * column.to_f64() / columns.to_f64(), dec }
+            if within is .Some(limit) && separation(limit.middle, middle) > limit.reach { continue }
+            caps.push(Cap { middle, reach })
+        }
+    }
+    caps
+}
+
+@overflow(wrap)
+priv fn tally_bright(sky: BrightSky, pose: Pose, picture: Picture, reach: f64, edge: f64) -> Tally {
+    let tangent = Tangent.at(pose.tangent_at)
+    let nearest = reach.cos()
+    let tally = Tally { hits: 0, seen: 0 }
+    for star in sky.for_tally {
+        if tangent.depth(star.direction) < nearest { continue }
+        let p = pose.pixel(tangent.flat(star.direction))
+        if !picture.few.shows(p, edge) { continue }
+        tally.seen += 1
+        if picture.few.nearest(p, picture.quick_radius).is_some() { tally.hits += 1 }
+    }
+    tally
+}
+
+@overflow(wrap)
+priv fn scan_cap(sky: BrightSky, cap: Cap, index: u64, picture: Picture, scales: ScaleRange, config: Config, mut scan: Scan) {
+    let near: [Vector; 8] = [Vector { x: 0.0, y: 0.0, z: 0.0 }; 8]
+    let most = std.num.min(config.wide_cap_stars, CAP_STARS_MOST)
+    let count: u64 = 0
+    let out = cap.middle.vector()
+    let nearest = cap.reach.cos()
+    for star in sky.for_quads {
+        if star.direction.dot(out) < nearest { continue }
+        near[count] = star.direction
+        count += 1
+        if count == most { break }
+    }
+    for a in 0..count {
+        for b in a + 1..count {
+            for c in b + 1..count {
+                for d in c + 1..count {
+                    scan.quads += 1
+                    let one = quad_on_sphere(near, [a, b, c, d])
+                    let bin = code_bin(one.code)
+                    if picture.table.is_empty_at(bin) { continue }
+                    for e in picture.table.start[bin]..picture.table.start[bin + 1] {
+                        let other = picture.table.quads[picture.table.entry[e.to_u64()].to_u64()]
+                        if !one.agrees(other, config.code_tolerance) { continue }
+                        let .Some(pose) = camera_pose(near[one.a.to_u64()], near[one.b.to_u64()], picture.few.stars[other.a.to_u64()], picture.few.stars[other.b.to_u64()], other.is_mirrored) else { continue }
+                        let scale = pose.scale()
+                        if !(scale >= scales.least && scale <= scales.most) { continue }
+                        scan.agreeing += 1
+                        let reach = std.f64.atan(picture.half_diagonal() / scale)
+                        let tally = tally_bright(sky, pose, picture, reach, config.quick_edge_pixels)
+                        if tally.hits >= config.quick_matches_min { scan.found.push(Candidate { pose, middle: pose.tangent_at, reach, tally, tile: index, order: scan.agreeing }) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn wide_picture(picture: Picture, heights: Heights, config: Config) -> Picture {
+    let frame = picture.frame
+    let focal = pixels_per_radian(frame, (heights.least_degrees * heights.most_degrees).sqrt())
+    Picture { table: code_table(wide_picture_quads(picture.few.stars, frame.width.to_f64(), frame.height.to_f64(), focal, config), config.code_tolerance), few: picture.few.clone(), frame: frame.clone(), quick_radius: picture.quick_radius }
+}
+
+pub fn search_wide(sky: BrightSky, heights: Heights, within: Option<Cap>, picture: Picture, scales: ScaleRange, config: Config, workers: u64) -> SplitResult needs { std.tasks.Tasks } {
+    let bent = wide_picture(picture, heights, config)
+    let short = std.num.min(picture.frame.width, picture.frame.height)
+    let radians = field_degrees(short, 1.0 / pixels_per_radian(picture.frame, (heights.least_degrees * heights.most_degrees).sqrt())) * DEGREE
+    let caps: Vec<Cap> = []
+    for share in config.window_shares { caps.append_move(caps_over(share * radians * EQUAL_AREA_RADIUS, config.wide_cap_spacing, within)) }
+    let tasks = share_of(caps.len(), config.wide_caps_per_task)
+    let parts = std.tasks.for_n_bounded(tasks, workers) { task =>
+        let scan = Scan { quads: 0, agreeing: 0, found: [], border: [] }
+        for i in task * config.wide_caps_per_task..std.num.min((task + 1) * config.wide_caps_per_task, caps.len()) { scan_cap(sky, caps[i], i, bent, scales, config, mut scan) }
+        scan
+    }
+    let agreeing: u64 = 0
+    let candidates: Vec<Candidate> = []
+    for scan in parts {
+        agreeing += scan.agreeing
+        candidates.append_cloned(scan.found)
+    }
+    SplitResult { agreeing, candidates: ranked(move candidates, picture, config) }
+}

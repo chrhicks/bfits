@@ -105,3 +105,73 @@ test "a tile holds a field only when no part of it leaves" {
     let cap = catalogue_cell(CATALOGUE_TILES - 1)
     assert cap.holds(SkyPoint { ra: 3.0, dec: QUARTER_TURN }, 0.02)
 }
+
+priv fn write_names(folder: str, depth: Depth) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for index in 0..CATALOGUE_TILES { std.sys.Fs.write("$folder/${catalogue_cell(index).name_in(depth)}", [])? }
+}
+
+priv fn depth_in(folder: str) -> Result<Depth, str> needs { std.sys.Fs } {
+    let catalogue = find_catalogue(folder) catch {
+        Refusal { reason } => return .Err(reason),
+        std.sys.IoError { .. } => return .Err("unreadable"),
+    }
+    .Ok(catalogue.depth)
+}
+
+test "the deepest catalogue of a folder is used and must be complete" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let folder = std.test.TempDir.path(temp).clone()
+        assert depth_in(folder) is .Err(empty) && empty.contains("holds no star catalogue")
+        write_names(folder, .D05)?
+        assert depth_in(folder) is .Ok(.D05)
+        write_names(folder, .D50)?
+        assert depth_in(folder) is .Ok(.D50)
+        write_names(folder, .D80)?
+        assert depth_in(folder) is .Ok(.D80)
+        std.sys.Fs.remove("$folder/${catalogue_cell(700).name_in(.D50)}")?
+        assert depth_in(folder) is .Ok(.D80)
+        std.sys.Fs.remove("$folder/${catalogue_cell(700).name_in(.D80)}")?
+        std.sys.Fs.remove("$folder/${catalogue_cell(1475).name_in(.D80)}")?
+        assert depth_in(folder) is .Err(broken) && broken.contains("2 of 1476 files named d80_*.1476 are missing")
+    }
+}
+
+test "reading the start of a tile gives the same stars as reading all of it" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let catalogue = Catalogue { folder: std.test.TempDir.path(temp).clone(), depth: .D80 }
+        let tile: u64 = 700
+        let cell = catalogue_cell(tile)
+        let name = cell.name_in(.D80)
+        let dice = std.rand.seeded(9)
+        let stars: Vec<MadeStar> = []
+        for i in 0..30000u64 {
+            let share = if i < 29000 { 0.5 * dice.unit() } else { 0.5 + 0.5 * dice.unit() }
+            stars.push(MadeStar { ra24: ((cell.left + share * cell.width) / RA_STEP).to_u32(), dec24: (dice.range_f64(cell.low, cell.high) / DEC_STEP).to_i32(), code: if i < 29000 { 60 + (i / 1000).to_u32() } else { 100 } })
+        }
+        let file = tile_bytes(move stars)
+        std.sys.Fs.write("${catalogue.folder}/$name", file)?
+        for split in [1u64, 4, 24, 96] {
+            let grid = cell_grid(cell, split)
+            let whole = brightest_per_cell(name, file, grid, 6)?
+            let read = read_brightest(catalogue, tile, split, 6)?
+            for i in 0..grid.count {
+                let expected = whole.in_cell(i)
+                let got = read.in_cell(i)
+                assert got.len() == expected.len()
+                for k in 0..got.len() { assert got[k].dot(expected[k]) > 1.0 - 1.0e-14 }
+            }
+        }
+        for most in [200u64, 9000, 40000] {
+            let read = brightest_of_tile(catalogue, tile, most)?
+            let whole = stars_around(name, file, tile, SkyPoint { ra: 0.0, dec: 0.0 }, HALF_TURN, most)?
+            assert read.len() == std.num.min(most, 30000) && read.len() == whole.len()
+            for i in 0..read.len() { assert read[i].rank == whole[i].rank }
+        }
+        std.sys.Fs.write("${catalogue.folder}/$name", file[0..file.len() - 2].to_vec())?
+        assert (try brightest_of_tile(catalogue, tile, 200)) is .Err(.Broken { .. })
+    }
+}

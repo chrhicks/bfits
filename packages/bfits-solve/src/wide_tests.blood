@@ -1,0 +1,69 @@
+namespace bfits_solve
+
+test "two stars give the camera back" {
+    let dice = std.rand.seeded(21)
+    for i in 0..400u64 {
+        let focal = dice.range_f64(500.0, 4000.0)
+        let angle = dice.unit() * TURN
+        let is_mirrored = i % 2 == 1
+        let pose = Pose { tangent_at: SkyPoint { ra: dice.unit() * TURN, dec: std.f64.asin(dice.range_f64(-1.0, 1.0)) }, turn_x: focal * angle.cos(), turn_y: focal * angle.sin(), shift: Flat { x: 0.0, y: 0.0 }, is_mirrored }
+        let pixels: Vec<Flat> = []
+        for _ in 0..6 { pixels.push(Flat { x: dice.range_f64(-450.0, 450.0), y: dice.range_f64(-300.0, 300.0) }) }
+        if (pixels[0].x - pixels[1].x).abs() < 20.0 { continue }
+        let .Some(found) = camera_pose(pose.sky(pixels[0]).vector(), pose.sky(pixels[1]).vector(), pixels[0], pixels[1], is_mirrored) else { assert false }
+        assert (found.scale() / focal - 1.0).abs() < 1.0e-6
+        assert separation(found.tangent_at, pose.tangent_at) < 1.0e-6
+        let tangent = Tangent.at(found.tangent_at)
+        for pixel in pixels {
+            let back = found.pixel(tangent.flat(pose.sky(pixel).vector()))
+            assert (back.x - pixel.x).abs() < 0.01 && (back.y - pixel.y).abs() < 0.01
+        }
+    }
+}
+
+test "stars that lie on each other give no camera" {
+    let star = SkyPoint { ra: 1.0, dec: 0.5 }.vector()
+    assert camera_pose(star, star, Flat { x: 10.0, y: 0.0 }, Flat { x: -10.0, y: 5.0 }, false).is_none()
+}
+
+test "the height steps join up and cover the range" {
+    for range in [Heights { least_degrees: 15.0, most_degrees: 60.0 }, Heights { least_degrees: 38.0, most_degrees: 42.0 }, Heights { least_degrees: 20.0, most_degrees: 20.0 }] {
+        let steps = height_steps(range, 1.12)
+        assert steps[0].least_degrees == range.least_degrees && (steps[steps.len() - 1].most_degrees / range.most_degrees - 1.0).abs() < 1.0e-12
+        for i in 0..steps.len() {
+            assert steps[i].most_degrees / steps[i].least_degrees < 1.12 + 1.0e-9
+            if i > 0 { assert (steps[i].least_degrees / steps[i - 1].most_degrees - 1.0).abs() < 1.0e-12 }
+        }
+    }
+}
+
+test "every point of the sky is well inside a cap" {
+    let dice = std.rand.seeded(4)
+    for reach in [0.04f64, 0.1, 0.3] {
+        let caps = caps_over(reach, 0.75, .None)
+        let near = Cap { middle: SkyPoint { ra: 6.2, dec: 1.4 }, reach: 0.2 }
+        let fewer = caps_over(reach, 0.75, .Some(near))
+        assert fewer.len() < caps.len()
+        for _ in 0..300 {
+            let p = SkyPoint { ra: dice.unit() * TURN, dec: std.f64.asin(dice.range_f64(-1.0, 1.0)) }
+            let nearest = HALF_TURN
+            for cap in caps { nearest = std.f64.min(nearest, separation(cap.middle, p)) }
+            assert nearest < 0.6 * reach
+        }
+    }
+}
+
+test "a range is searched by the method that fits each height" {
+    let config = Config {}
+    let kinds = [
+        (Heights { least_degrees: 0.3, most_degrees: 15.0 }, [Regime.Usual].to_vec()),
+        (Heights { least_degrees: 0.1, most_degrees: 0.2 }, [Regime.Narrow].to_vec()),
+        (Heights { least_degrees: 20.0, most_degrees: 60.0 }, [Regime.Wide].to_vec()),
+        (Heights { least_degrees: 0.1, most_degrees: 60.0 }, [Regime.Usual, Regime.Wide, Regime.Narrow].to_vec()),
+    ]
+    for kind in kinds {
+        let stages = stages_of(kind.0, config)
+        assert stages.len() == kind.1.len()
+        for i in 0..stages.len() { assert stages[i].regime == kind.1[i] && stages[i].heights.least_degrees >= kind.0.least_degrees && stages[i].heights.most_degrees <= kind.0.most_degrees }
+    }
+}
