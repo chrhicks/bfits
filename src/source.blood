@@ -1,0 +1,93 @@
+namespace bfits.source
+
+pub struct Reading {
+    pub ask: bfits_fits.Ask = bfits_fits.Ask {}
+    pub threads: u64 = 8
+}
+
+pub struct Packing {
+    pub ask: bfits_fits.Ask
+    pub reader_bytes: u64
+    pub restart_bytes: u64
+}
+
+pub struct Packed {
+    pub picture: bfits_fits.Picture
+    pub restarts: Option<bfits_fits.Restarts>
+}
+
+@derive(Copy, Eq)
+pub enum Purpose { Light, Calibration }
+
+pub struct Body {
+    pub header: bfits.fits.Header
+    pub unpacked: Vec<u8>
+}
+
+pub fn picture(file: [u8], ask: bfits_fits.Ask) -> bfits_fits.Picture fails { bfits.fits.Refusal } {
+    bfits_fits.open_picture(file, ask) catch { bfits_fits.Fault { reason } => {
+        bfits.fits.check_start(file)?
+        fail bfits.fits.Refusal.Container(reason)
+    } }
+}
+
+pub fn unpacked(file: [u8], picture: bfits_fits.Picture, threads: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { bfits.fits.Refusal } {
+    if picture.is_in_place() { return [] }
+    picture.unpacked(file, threads) catch { bfits_fits.Fault { reason } => fail bfits.fits.Refusal.Container(reason) }
+}
+
+pub fn body(file: [u8], picture: bfits_fits.Picture, purpose: Purpose, keeps_pixels: bool, threads: u64) -> Body needs { std.tasks.Tasks } fails { bfits.fits.Refusal } {
+    let header = bfits.fits.outline(picture.head, picture.pixels_at(), picture.pixels_len(file))?
+    let unpacked: Vec<u8> = if keeps_pixels || header.needs_look() { unpacked(file, picture, threads)? } else { [] }
+    if !header.needs_look() { return Body { header, unpacked } }
+    let data = if picture.is_in_place() { file } else { unpacked.view_of() }
+    let seen = if purpose == .Light { header.of_light(data)? } else { header.of_calibration(data)? }
+    Body { header: seen, unpacked }
+}
+
+pub fn packing(picture: bfits_fits.Picture, ask: bfits_fits.Ask) -> Option<Packing> {
+    if picture.is_in_place() { return .None }
+    .Some(Packing { ask: ask.clone(), reader_bytes: picture.reader_bytes() + picture.row_bytes(), restart_bytes: picture.restart_bytes() })
+}
+
+pub fn unpacked_again(file: [u8], packing: Option<Packing>, threads: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { bfits_fits.Fault } {
+    let .Some(how) = packing else { return [] }
+    bfits_fits.open_picture(file, how.ask)?.unpacked(file, threads)?
+}
+
+pub fn reopened(path: str, packing: Option<Packing>, has_restarts: bool, threads: u64) -> Option<Packed> needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.sets.Broken } {
+    let .Some(how) = packing else { return .None }
+    try { .Some(opened(path, how.ask, has_restarts, threads)?) } catch {
+        std.sys.IoError { kind, .. } => fail bfits.sets.Broken { reason: "cannot read $path: $kind" }
+        std.os.Errno { code } => fail bfits.sets.Broken { reason: "system error $code" }
+        bfits_fits.Fault { reason } => fail bfits.sets.Broken { reason: "cannot read $path: $reason" }
+    }
+}
+
+priv fn opened(path: str, ask: bfits_fits.Ask, has_restarts: bool, threads: u64) -> Packed needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, bfits_fits.Fault } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer std.ReadMap.close(move map)?
+    let picture = bfits_fits.open_picture(map.view_of(), ask)?
+    let restarts: Option<bfits_fits.Restarts> = if has_restarts { picture.restarts(map.view_of(), threads)? } else { .None }
+    Packed { picture, restarts }
+}
+
+pub struct Lane {
+    reader: bfits_fits.RowReader
+    bytes: Vec<u8>
+}
+
+pub fn Lane.new() -> Lane { Lane { reader: bfits_fits.RowReader.new(), bytes: [] } }
+
+pub fn Lane.row(mut lane: Lane, file: [u8], packed: Packed, from: u64, end: u64, y: u64) -> [u8] from { lane } fails { bfits_fits.Fault } {
+    let length = (end - from) * packed.picture.sample_bytes
+    if lane.bytes.len() < length { lane.bytes = Vec.filled<u8>(length, 0) }
+    lane.reader.read(file, packed.picture, packed.restarts, 0, y, from, mut lane.bytes.slice_mut(0, length))?
+    lane.bytes[..length]
+}
+
+pub fn add_notes(mut notes: Vec<str>, found: Vec<str>) {
+    for note in found {
+        if !notes.contains(note) { notes.push(note.clone()) }
+    }
+}

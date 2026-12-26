@@ -28,7 +28,7 @@ pub fn shaken(levels: [f64], noise: f64, seed: u64) -> Vec<f64> {
 
 pub fn colour(width: u64, i: u64) -> u64 { i / width % 2 + i % width % 2 }
 
-pub fn arrange(lights: Vec<str>, darks: Vec<str>, flats: Vec<str>, dark_flats: Vec<str>) -> bfits.sets.Night needs { std.sys.Fs } fails { bfits.paths.Refusal, bfits.sets.Broken } {
+pub fn arrange(lights: Vec<str>, darks: Vec<str>, flats: Vec<str>, dark_flats: Vec<str>) -> bfits.sets.Night needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken } {
     bfits.sets.arrange(bfits.sets.Request {
         lights: bfits.paths.sources(lights)?,
         reference: .None,

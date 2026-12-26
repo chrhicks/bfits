@@ -5,12 +5,14 @@ pub struct Job {
     pub stars: Option<bfits.stars.Limits>
     pub preview: Option<bfits.preview.Tone>
     pub threads: u64
+    pub ask: bfits_fits.Ask = bfits_fits.Ask {}
 }
 
 pub struct Product {
     pub stats: Option<bfits.report.Stats>
     pub png: Option<Vec<u8>>
     pub watch: bfits.timing.Watch
+    pub notes: Vec<str> = []
 }
 
 pub enum Failure {
@@ -46,8 +48,16 @@ priv fn mapped(path: str, job: Job) -> Product needs { std.sys.Fs, std.tasks.Tas
 }
 
 pub fn process(file: [u8], job: Job, move watch: bfits.timing.Watch) -> Product needs { std.tasks.Tasks } fails { Failure } {
-    let header = try { bfits.fits.parse(file)? } catch { refusal => fail Failure.Refused(refusal) }
-    let pixels = file[header.data_at..header.data_at + header.data_len]
+    let picture = try { bfits.source.picture(file, job.ask)? } catch { refusal => fail Failure.Refused(refusal) }
+    let body = try { bfits.source.body(file, picture, .Light, true, job.threads)? } catch { refusal => fail Failure.Refused(refusal) }
+    if !picture.is_in_place() { watch.lap("unpack") }
+    let pixels = body.header.pixels(if picture.is_in_place() { file } else { body.unpacked.view_of() })
+    let product = measured(pixels, body.header, job, move watch)?
+    product.notes = picture.notes.clone()
+    product
+}
+
+priv fn measured(pixels: [u8], header: bfits.fits.Header, job: Job, move watch: bfits.timing.Watch) -> Product needs { std.tasks.Tasks } fails { Failure } {
     if header.stored != .Integers { return process_floats(pixels, header, job, move watch)? }
     let plan = plan_of(header, job, job.stats)?
     let bands = bfits.sweep.bands(plan, job.threads)

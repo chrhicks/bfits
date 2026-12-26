@@ -1,5 +1,14 @@
 namespace bfits.fits
 
+pub fn parse(file: [u8]) -> Header fails { Refusal } { plain(file)?.of_light(file)? }
+
+fn parse_calibration(file: [u8]) -> Header fails { Refusal } { plain(file)?.of_calibration(file)? }
+
+fn plain(file: [u8]) -> Header fails { Refusal } {
+    let picture = bfits.source.picture(file, bfits_fits.Ask {})?
+    outline(picture.head, picture.pixels_at(), file.len())?
+}
+
 fn read(more: Vec<str>) -> Header fails { Refusal } { parse(bfits.scene.file(bfits.scene.standard(4, 2, more), Vec.filled<u16>(8, 700), true))? }
 
 fn refused(file: [u8]) -> str {

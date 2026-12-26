@@ -2,7 +2,7 @@ namespace bfits
 
 /// Measures raw FITS camera frames and draws previews of them.
 @derive(cli.Command)
-@cli.Command(name: "bfits", version: "0.8.0")
+@cli.Command(name: "bfits", version: "1.0.0")
 pub enum App {
     /// Measure one frame, and draw its preview in the same pass if asked.
     Analyze { args: Analyze },
@@ -54,6 +54,10 @@ pub struct Analyze {
     threads: u64,
     @cli.Command(help: "Print the time of each stage to standard error as JSON")
     benchmark: bool,
+    @cli.Command(help: "Read this picture of a file with several: its number, 0 for the first part, or its EXTNAME. If absent, the first part if it holds a picture, else SCI, else the first picture", value_name: "SPEC", section: "Input")
+    hdu: Option<str>,
+    @cli.Command(help: "Read the whole picture. If absent, only the part named by TRIMSEC or DATASEC in the header is read", section: "Input")
+    no_trim: bool,
 }
 
 @derive(cli.Command)
@@ -72,11 +76,15 @@ pub struct Preview {
     threads: u64,
     @cli.Command(help: "Print the time of each stage to standard error as JSON")
     benchmark: bool,
+    @cli.Command(help: "Read this picture of a file with several: its number, 0 for the first part, or its EXTNAME. If absent, the first part if it holds a picture, else SCI, else the first picture", value_name: "SPEC", section: "Input")
+    hdu: Option<str>,
+    @cli.Command(help: "Read the whole picture. If absent, only the part named by TRIMSEC or DATASEC in the header is read", section: "Input")
+    no_trim: bool,
 }
 
 @derive(cli.Command)
 pub struct Batch {
-    @cli.Command(positional: true, help: "FITS files with 16-bit integers or 32-bit floats, or directories to search for .fits files; NaN and infinite pixels are left out")
+    @cli.Command(positional: true, help: "FITS files with 16-bit integers or 32-bit floats, or directories to search for .fits, .fit and .fts files, packed as .fz or not; NaN and infinite pixels are left out")
     paths: Vec<str>,
     @cli.Command(help: "Write results under this directory", value_name: "DIR")
     out: str,
@@ -110,11 +118,15 @@ pub struct Batch {
     threads: u64,
     @cli.Command(help: "Print the time of each stage to standard error as JSON")
     benchmark: bool,
+    @cli.Command(help: "Read this picture of a file with several: its number, 0 for the first part, or its EXTNAME. If absent, the first part if it holds a picture, else SCI, else the first picture", value_name: "SPEC", section: "Input")
+    hdu: Option<str>,
+    @cli.Command(help: "Read the whole picture. If absent, only the part named by TRIMSEC or DATASEC in the header is read", section: "Input")
+    no_trim: bool,
 }
 
 @derive(cli.Command)
 pub struct Stack {
-    @cli.Command(positional: true, help: "Light frames, or directories to search for .fits, .fit and .fts files: all 16-bit integers, or all 32-bit floats from 0 to 1 or in camera counts. NaN and infinite pixels are left out")
+    @cli.Command(positional: true, help: "Light frames, or directories to search for .fits, .fit and .fts files, packed as .fz or not: all 16-bit integers, or all 32-bit floats from 0 to 1 or in camera counts. NaN and infinite pixels are left out")
     lights: Vec<str>,
     @cli.Command(help: "Also stack the lights named in this text file, one per line", value_name: "FILE")
     list: Option<str>,
@@ -176,6 +188,10 @@ pub struct Stack {
     threads: u64,
     @cli.Command(help: "Print the time of each stage to standard error as JSON")
     benchmark: bool,
+    @cli.Command(help: "Read this picture of files with several, in lights and calibration frames: its number, 0 for the first part, or its EXTNAME. If absent, the first part if it holds a picture, else SCI, else the first picture", value_name: "SPEC", section: "Input")
+    hdu: Option<str>,
+    @cli.Command(help: "Read whole pictures. If absent, only the part named by TRIMSEC or DATASEC in each header is read", section: "Input")
+    no_trim: bool,
 }
 
 @derive(cli.Command)
@@ -232,11 +248,15 @@ pub struct LiveServe {
     target: f64,
     @cli.Command(help: "Most parallel workers", default: "8")
     threads: u64,
+    @cli.Command(help: "Read this picture of files with several, in lights and calibration frames: its number, 0 for the first part, or its EXTNAME. If absent, the first part if it holds a picture, else SCI, else the first picture", value_name: "SPEC", section: "Input")
+    hdu: Option<str>,
+    @cli.Command(help: "Read whole pictures. If absent, only the part named by TRIMSEC or DATASEC in each header is read", section: "Input")
+    no_trim: bool,
 }
 
 @derive(cli.Command)
 pub struct LiveRun {
-    @cli.Command(positional: true, help: "Light frames, or directories to search for .fits, .fit and .fts files: all 16-bit integers, or all 32-bit floats from 0 to 1 or in camera counts. NaN and infinite pixels are left out")
+    @cli.Command(positional: true, help: "Light frames, or directories to search for .fits, .fit and .fts files, packed as .fz or not: all 16-bit integers, or all 32-bit floats from 0 to 1 or in camera counts. NaN and infinite pixels are left out")
     lights: Vec<str>,
     @cli.Command(help: "Write the stretched picture here", value_name: "PATH", section: "Output")
     out_png: Option<str>,
@@ -294,6 +314,10 @@ pub struct LiveRun {
     target: f64,
     @cli.Command(help: "Most parallel workers", default: "8")
     threads: u64,
+    @cli.Command(help: "Read this picture of files with several, in lights and calibration frames: its number, 0 for the first part, or its EXTNAME. If absent, the first part if it holds a picture, else SCI, else the first picture", value_name: "SPEC", section: "Input")
+    hdu: Option<str>,
+    @cli.Command(help: "Read whole pictures. If absent, only the part named by TRIMSEC or DATASEC in each header is read", section: "Input")
+    no_trim: bool,
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } {

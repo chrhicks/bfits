@@ -1,0 +1,57 @@
+namespace bfits_spcc
+
+const BORDER: bfits_fits.Border = bfits_fits.Border { left: 31, top: 4, right: 12, bottom: 9 }
+
+test "an extension, a packed stack and one inside its overscan get the colours of the plain one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot {})?
+        assert answer_to(base, ["-o", "$base/expected.fits"])?.code == 0
+        let expected = std.sys.Fs.read("$base/expected.fits")?
+        let plain = bfits_fits.plain_from(std.sys.Fs.read("$base/in.fits")?)?
+        let framed = plain.framed(BORDER, "DATASEC ", [("CRPIX1", BORDER.left), ("CRPIX2", BORDER.top)])
+        let ways: Vec<(str, Vec<u8>, str)> = [
+            ("extension", bfits_fits.joined([bfits_fits.empty_primary([]), plain.extension("ERR"), plain.extension("SCI")]), "HDU 2 (SCI) is read"),
+            ("packed", plain.packed("SCI", .Gzip), ""),
+            ("framed", framed.file(), "the part named by DATASEC is read: columns 32 to 931, rows 5 to 704"),
+            ("framed and packed", framed.packed("SCI", .Gzip), "the part named by DATASEC is read: columns 32 to 931, rows 5 to 704"),
+        ]
+        for way in ways {
+            std.sys.Fs.write("$base/in.fits", way.1)?
+            for threads in ["1", "8"] {
+                let answer = answer_to(base, ["-o", "$base/out.fits", "--threads", threads.clone(), "--overwrite"])?
+                assert answer.code == 0
+                assert "${answer.out}${answer.err}".contains(way.2)
+                assert std.sys.Fs.read("$base/out.fits")? == expected
+            }
+        }
+        std.sys.Fs.write("$base/in.fits", framed.file())?
+        assert answer_to(base, ["-o", "$base/whole.fits", "--no-trim"])?.code == 0
+        let output = std.sys.Fs.read("$base/whole.fits")?
+        let header = bfits_bg.read_header(output)?
+        let frame = bfits_bg.read_frame(header, output.len())?
+        assert frame.width == 943 && frame.height == 713 && bfits_bg.card_number(header.cards, "CRPIX1") == Option.Some(481.5)
+        assert bfits_bg.card_number(bfits_bg.read_header(expected)?.cards, "CRPIX1") == Option.Some(450.5)
+    }
+}
+
+test "an absent HDU and a cut packed stack are refused and nothing is written" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot {})?
+        let packed = bfits_fits.plain_from(std.sys.Fs.read("$base/in.fits")?)?.packed("SCI", .Gzip)
+        std.sys.Fs.write("$base/in.fits", packed)?
+        for asked in [("CAT", "the file has no such HDU. Pictures are in HDU 1 (SCI)"), ("0", "holds no picture")] {
+            let refused = answer_to(base, ["-o", "$base/out.fits", "--hdu", asked.0.clone()])?
+            assert refused.code == 2 && refused.err.contains(asked.1)
+        }
+        std.sys.Fs.write("$base/in.fits", packed[0..packed.len() / 2].to_vec())?
+        let cut = answer_to(base, ["-o", "$base/out.fits"])?
+        assert cut.code == 2 && cut.err.contains("the file ends before its last pixel")
+        assert !std.sys.Fs.exists("$base/out.fits")?
+    }
+}

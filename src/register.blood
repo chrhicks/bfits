@@ -164,17 +164,19 @@ priv fn scan_all(night: bfits.sets.Night, masters: bfits.cal.Masters, plan: Plan
         try { scan(light, masters, plan.settings.stars, split.threads)? } catch {
             std.sys.IoError { .. } => .None
             std.os.Errno { .. } => .None
+            bfits_fits.Fault { .. } => .None
         }
     }
 }
 
-priv fn scan(light: bfits.sets.Light, masters: bfits.cal.Masters, limits: bfits.stars.Limits, threads: u64) -> Option<Scan> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
+priv fn scan(light: bfits.sets.Light, masters: bfits.cal.Masters, limits: bfits.stars.Limits, threads: u64) -> Option<Scan> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, bfits_fits.Fault } {
     let .Some(shot) = light.shot else { return .None }
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(shot.path))?
     defer std.ReadMap.close(move map)?
-    let file = map.view_of()
+    let unpacked = bfits.source.unpacked_again(map.view_of(), shot.packing, threads)?
+    let file = if shot.packing.is_some() { unpacked.view_of() } else { map.view_of() }
     if file.len() < shot.header.data_at + shot.header.data_len { return .None }
-    let pixels = file[shot.header.data_at..shot.header.data_at + shot.header.data_len]
+    let pixels = shot.header.pixels(file)
     let catalogue = bfits.floats.find(pixels, shot.header, limits, threads)
     .Some(Scan {
         stars: bfits.normal.without_vignetting(bfits.pose.brightest(catalogue), masters),

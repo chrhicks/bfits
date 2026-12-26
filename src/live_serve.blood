@@ -3,6 +3,8 @@ namespace bfits.live_serve
 @derive(Copy, Eq)
 enum Verb { Add, Picture, Crop, Save, Status, Reset, Quit }
 
+const OPTIONAL: [str; 3] = ["bin", "hdu", "noTrim"]
+
 struct Line {
     cmd: Option<str>
     path: Option<str>
@@ -12,6 +14,8 @@ struct Line {
     y: Option<u64>
     width: Option<u64>
     height: Option<u64>
+    hdu: Option<str>
+    no_trim: Option<bool>
     unknown: Option<str>
     given: Vec<str>
 }
@@ -31,7 +35,7 @@ priv fn verb(name: str) -> Option<Verb> {
 
 priv fn Verb.fields(verb: Verb) -> Vec<str> {
     match verb {
-        .Add => ["path"],
+        .Add => ["path", "hdu", "noTrim"],
         .Picture => ["out", "bin"],
         .Crop => ["out", "x", "y", "width", "height"],
         .Save => ["out"],
@@ -97,7 +101,7 @@ priv fn refusal(cmd: Option<str>, code: str, message: str) -> str {
 }
 
 priv fn read(bytes: [u8]) -> Line fails { bfits.live_output.Problem } {
-    let line = Line { cmd: .None, path: .None, out: .None, bin: .None, x: .None, y: .None, width: .None, height: .None, unknown: .None, given: [] }
+    let line = Line { cmd: .None, path: .None, out: .None, bin: .None, x: .None, y: .None, width: .None, height: .None, hdu: .None, no_trim: .None, unknown: .None, given: [] }
     try {
         std.bytes.validate_utf8(bytes)?
         let whole = std.json.Cursor.new(bytes)
@@ -126,6 +130,8 @@ priv fn Line.take(mut line: Line, field: std.json.Field) fails { std.json.Bad, b
         "y" => { line.y = .Some(whole(name, field.value)?) }
         "width" => { line.width = .Some(whole(name, field.value)?) }
         "height" => { line.height = .Some(whole(name, field.value)?) }
+        "hdu" => { line.hdu = .Some(text(name, field.value)?) }
+        "noTrim" => { line.no_trim = .Some(flag(name, field.value)?) }
         _ => { if line.unknown.is_none() { line.unknown = .Some(name) } }
     }
 }
@@ -140,13 +146,17 @@ priv fn whole(name: str, value: std.json.Cursor) -> u64 fails { bfits.live_outpu
     try { value.as_u64()? } catch { _ => fail bfits.live_output.problem("bad-field", "$name must be a whole number, 0 or more") }
 }
 
+priv fn flag(name: str, value: std.json.Cursor) -> bool fails { bfits.live_output.Problem } {
+    try { value.as_bool()? } catch { _ => fail bfits.live_output.problem("bad-field", "$name must be true or false") }
+}
+
 priv fn check_fields(line: Line, verb: Verb, cmd: str) fails { bfits.live_output.Problem } {
     let known = verb.fields()
     for name in line.given {
         if name != "cmd" && !known.contains(name) { fail bfits.live_output.problem("unknown-field", "$cmd has no field $name") }
     }
     for name in known {
-        if name != "bin" && !line.given.contains(name) { fail bfits.live_output.problem("bad-field", "$cmd needs $name") }
+        if !(OPTIONAL.any { one => one == name }) && !line.given.contains(name) { fail bfits.live_output.problem("bad-field", "$cmd needs $name") }
     }
 }
 
@@ -155,7 +165,9 @@ priv fn act(mut session: bfits.live_session.Session, line: Line, verb: Verb, mut
     match verb {
         .Add => {
             let path = line.path ?? ""
-            let added = try { session.add(path)? } catch { bfits.live_session.Failure { reason, .. } => fail bfits.live_output.problem("calibration", reason) }
+            let usual = session.settings.calibration.reading.ask.clone()
+            let ask = bfits_fits.Ask { hdu: if line.hdu.is_some() { line.hdu.clone() } else { usual.hdu }, is_whole: line.no_trim ?? usual.is_whole }
+            let added = try { session.add_picture(path, ask)? } catch { bfits.live_session.Failure { reason, .. } => fail bfits.live_output.problem("calibration", reason) }
             bfits.live_output.describe(mut w, added)
             bfits.live_output.add_costs(mut w, added.costs)
         }

@@ -1,0 +1,151 @@
+namespace bfits_fits
+
+const PACKED_BLOCK: u64 = 32
+
+@derive(Copy)
+pub enum Packer { Rice, Gzip }
+
+struct BitWriter {
+    bytes: Vec<u8>
+    held: u64
+    count: u64
+}
+
+@overflow(wrap)
+priv fn BitWriter.push(mut out: BitWriter, value: u64, bits: u64) {
+    let left = bits
+    while left > 0 {
+        let taken = std.num.min(8 - out.count, left)
+        left -= taken
+        out.held = out.held << taken | value >> left & (1 << taken) - 1
+        out.count += taken
+        if out.count == 8 {
+            out.bytes.push((out.held & 0xff).to_u8())
+            out.held = 0
+            out.count = 0
+        }
+    }
+}
+
+priv fn BitWriter.zeros(mut out: BitWriter, count: u64) {
+    for _ in 0..count { out.push(0, 1) }
+}
+
+priv fn rice_encoded(values: [i64], shape: RiceShape) -> Vec<u8> {
+    let out = BitWriter { bytes: [], held: 0, count: 0 }
+    let most = (1u64 << shape.value_bits) - 1
+    out.push(folded_bits(values[0], most), shape.value_bits)
+    let last = values[0]
+    let turn = 1i64 << shape.value_bits.to_i64()
+    let next: u64 = 0
+    while next < values.len() {
+        let steps: Vec<u64> = []
+        for value in values[next..std.num.min(next + PACKED_BLOCK, values.len())] {
+            let step = value - last
+            if step >= turn / 2 { step -= turn }
+            if step < -(turn / 2) { step += turn }
+            steps.push(if step < 0 { (-step * 2 - 1).to_u64() } else { (step * 2).to_u64() })
+            last = value
+        }
+        next += steps.len()
+        push_block(mut out, steps, shape)
+    }
+    if out.count > 0 { out.push(0, 8 - out.count) }
+    out.bytes
+}
+
+@overflow(wrap)
+priv fn folded_bits(value: i64, most: u64) -> u64 { value.to_u64() & most }
+
+priv fn push_block(mut out: BitWriter, steps: [u64], shape: RiceShape) {
+    if !(steps.any { step => step > 0 }) {
+        out.push(0, shape.selector_bits)
+        return
+    }
+    let best = steps.len() * shape.value_bits
+    let kept = shape.raw_selector
+    for way in 0..shape.raw_selector {
+        let cost = steps.len() * (way + 1)
+        for step in steps { cost += step >> way }
+        if cost < best {
+            best = cost
+            kept = way
+        }
+    }
+    out.push(kept + 1, shape.selector_bits)
+    for step in steps {
+        if kept == shape.raw_selector {
+            out.push(step, shape.value_bits)
+        } else {
+            out.zeros(step >> kept)
+            out.push(1, 1)
+            out.push(step & (1 << kept) - 1, kept)
+        }
+    }
+}
+
+priv fn row_values(row: [u8], is_float: bool) -> Vec<i64> {
+    let width = if is_float { 4u64 } else { 2 }
+    Vec.from_fn(row.len() / width) { i => if is_float { std.f32.from_bits(std.bytes.load_u32_be(row, i * 4)).to_f64().round().to_i64() } else { std.bytes.load_u16_be(row, i * 2).to_i16().to_i64() } }
+}
+
+pub fn Plain.packed(plain: Plain, name: str, packer: Packer) -> Vec<u8> {
+    let is_float = plain.sample_bytes() == 4
+    let row_bytes = plain.number("NAXIS1") * plain.sample_bytes()
+    let rows = plain.data.len() / row_bytes
+    let is_scaled = is_float && packer is .Rice
+    let table = std.bytes.Bytes.new()
+    let heap: Vec<u8> = []
+    for row in 0..rows {
+        let data = plain.data[row * row_bytes..(row + 1) * row_bytes]
+        let coded = match packer {
+            .Rice => rice_encoded(row_values(data, is_float), rice_shape(plain.sample_bytes()) ?? RiceShape { value_bits: 16, selector_bits: 4, raw_selector: 14 }),
+            .Gzip => std.compress.gzip.compress(data),
+        }
+        table.push_u32_be(coded.len().to_u32())
+        table.push_u32_be(heap.len().to_u32())
+        if is_scaled {
+            table.push_u64_be(1.0f64.to_bits())
+            table.push_u64_be(0.0f64.to_bits())
+        }
+        heap.append_move(coded)
+    }
+    let table_width = if is_scaled { 24u64 } else { 8 }
+    let fields = if is_scaled { 3u64 } else { 1 }
+    let method = if packer is .Rice { "RICE_1" } else { "GZIP_1" }
+    let cards: Vec<str> = [
+        "XTENSION= 'BINTABLE'", "BITPIX  = 8", "NAXIS   = 2", "NAXIS1  = $table_width", "NAXIS2  = $rows", "PCOUNT  = ${heap.len()}", "GCOUNT  = 1", "TFIELDS = $fields",
+        "TTYPE1  = 'COMPRESSED_DATA'", "TFORM1  = '1PB'", "ZIMAGE  = T", "ZCMPTYPE= '$method'", "EXTNAME = '$name'",
+    ]
+    if is_scaled { for card in ["TTYPE2  = 'ZSCALE'", "TFORM2  = '1D'", "TTYPE3  = 'ZZERO'", "TFORM3  = '1D'", "ZQUANTIZ= 'NO_DITHER'"] { cards.push(card.clone()) } }
+    if packer is .Rice { for card in ["ZNAME1  = 'BLOCKSIZE'", "ZVAL1   = $PACKED_BLOCK", "ZNAME2  = 'BYTEPIX'", "ZVAL2   = ${plain.sample_bytes()}"] { cards.push(card.clone()) } }
+    for card in plain.cards {
+        let title = card_name(card, 0)
+        if title == "SIMPLE" { continue }
+        cards.push(if title == "BITPIX" || title.starts_with("NAXIS") { "Z$title${" ".repeat(7 - title.len())}${card[8..]}" } else { card.clone() })
+    }
+    table.push_bytes(heap)
+    joined([empty_primary([]), made_part(cards, table.view_of())])
+}
+
+test "the packer of the tests is undone to the last bit" {
+    provide { std.tasks.PoolTasks } {
+        let dice = std.rand.seeded(3)
+        let ints = std.bytes.Bytes.new()
+        let floats = std.bytes.Bytes.new()
+        for i in 0u64..4000 {
+            let wide = if i < 900 { 0.0 } else if i < 2000 { 40.0 } else { 60000.0 }
+            let level = std.f64.clamp(30000.0 + wide * (dice.unit() - 0.5), 0.0, 65535.0).round()
+            ints.push_u16_be((level - 32768.0).to_i16().to_u16())
+            floats.push_u32_be(level.to_f32().to_bits())
+        }
+        for one in [("16", ints.view_of()), ("-32", floats.view_of())] {
+            let plain = plain_of(["SIMPLE  = T", "BITPIX  = ${one.0}", "NAXIS   = 2", "NAXIS1  = 400", "NAXIS2  = 10"], one.1)
+            for packer in [Packer.Rice, Packer.Gzip] {
+                let file = plain.packed("SCI", packer)
+                assert open_picture(file, Ask {})?.unpacked(file, 3)? == plain.data
+                assert reads_agree(file, Ask {}, true)?
+            }
+        }
+    }
+}

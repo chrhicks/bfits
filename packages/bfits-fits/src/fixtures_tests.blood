@@ -92,7 +92,7 @@ pub fn Plain.tiled(plain: Plain, name: str) -> Vec<u8> {
     made_part(cards, table.view_of())
 }
 
-priv fn Plain.sample_bytes(plain: Plain) -> u64 {
+pub fn Plain.sample_bytes(plain: Plain) -> u64 {
     for card in plain.cards {
         if card_integer(card, "BITPIX") is .Some(bits) { return (if bits < 0 { 0 - bits } else { bits }).to_u64() / 8 }
     }

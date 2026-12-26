@@ -11,9 +11,9 @@ No daemon, no temporary FITS files, and no external imaging dependencies.
 Requires `blood` `0.0.20` (and its bundled `image` package).
 
 ```sh
-# Check, lint, and run all 441 release tests across the workspace
+# Check, lint, and run all 499 release tests across the workspace
 blood check
-blood lint src/*.blood packages/bfits-bg/src/*.blood packages/bfits-solve/src/*.blood packages/bfits-spcc/src/*.blood
+blood lint src/*.blood packages/*/src/*.blood
 blood test --release
 
 # Build the release binary
@@ -28,7 +28,7 @@ other tools.
 
 ### `analyze`, `preview`, and `batch`
 
-Measure one 16-bit Bayer FITS frame (sky level, background noise, pixel scale,
+Measure one Bayer or mono FITS frame, 16-bit or 32-bit float (sky level, background noise, pixel scale,
 star count, median HFD, median elongation) and optionally draw its stretched
 RGB PNG preview in the same pass:
 
@@ -45,8 +45,11 @@ Useful flags:
 - `--list-stars` includes every detected star in the JSON report. `x` and `y` are positions in the FITS array as stored: `y` 0 is the first stored row, whatever `ROWORDER` says. Only previews are turned the right way up.
 - `--bin <1..8>` controls preview binning after the 2×2 colour step (default `2`).
 - `--snr`, `--shape-snr`, `--max-shaped`, `--saturation`, and `--hot-fraction` tune star detection and hot-pixel rejection. Default hot-pixel rejection keeps undersampled sharp stars (`FWHM` ~1 px) with multi-pixel support, multi-scale binning finds oversampled wide stars (`FWHM` 10–24 px), and the default saturation limit scales down automatically for unscaled 12-bit (`4095`) and 14-bit (`16383`) frames.
-- Directory walks in `batch`, `stack`, and `livestack` match `.fits`, `.fit`, and `.fts` in any case.
+- Directory walks in `batch`, `stack`, and `livestack` match `.fits`, `.fit`, and `.fts` in any case, also packed (`.fits.fz`). When a folder holds a frame both plain and packed, the plain file is read.
 - `--benchmark` prints per-stage timing as JSON on stderr.
+
+Every command that reads pictures also takes `--hdu` and `--no-trim`, see
+[Containers and overscan](#containers-and-overscan).
 
 Exit codes: `0` done, `2` bad arguments, paths or a picture that is refused, `1`
 reading or writing failed. `batch` goes on after a frame that fails, names it with
@@ -103,6 +106,7 @@ bfits livestack serve --accumulate-bin 1 --warp auto --threads 8
 
 ```json
 {"cmd":"add","path":"/path/to/light_001.fits"}
+{"cmd":"add","path":"/path/to/light_002.fits.fz","hdu":"SCI","noTrim":true}
 {"cmd":"picture","out":"/tmp/overview.png","bin":2}
 {"cmd":"crop","out":"/tmp/detail.png","x":2800,"y":1800,"width":512,"height":512}
 {"cmd":"save","out":"/tmp/live.fit"}
@@ -110,6 +114,9 @@ bfits livestack serve --accumulate-bin 1 --warp auto --threads 8
 {"cmd":"reset"}
 {"cmd":"quit"}
 ```
+
+`hdu` and `noTrim` are optional and hold for that light only. Without them,
+`--hdu` and `--no-trim` of `serve` apply. What was read is told in `notes`.
 
 `run` replays a fixed list of lights in order and writes the final overview,
 crops, FITS stack, and JSON report:
@@ -183,7 +190,8 @@ bfits spcc --list-sensors
 - `--narrowband <NM/WIDTH,NM/WIDTH>` describes a dual-band filter by its lines and widths in nm, or takes a preset: `hoo` (`656.3/3,500.7/3`), `l-extreme` (`656.3/7,500.7/7`), `l-ultimate` (`656.3/3,500.7/3`), `alp-t` (`656.3/5,500.7/5`), `sv220` (`656.3/7,500.7/7`), or `nbz` (`656.3/12,500.7/12`). If the header looks dual-band and no filter is given, `spcc` warns and goes on.
 - `--wb-ref <NAME>` picks what comes out white: `Average Spiral Galaxy` (default), `G2V`, or any name from `--list-wb-refs`.
 - `--bg-neutralize` (default) also gives the sky one level in all colours; `--no-bg-neutralize` leaves it alone. Green is never changed by default, nothing is cut at 0 or 1, and aperture photometry scales automatically for oversampled stars (`FWHM > 6 px`).
-- Star spectra come from the GAVO data centre in Heidelberg through `curl` on `PATH` (with `/usr/bin/curl` fallback). If GAVO fails or times out within `--network-timeout` (default `120` s total), `spcc` falls back automatically to Siril's published Gaia XP catalogue on Zenodo (record `17988559`, Knagg-Baugh, Richard, Melis, Cass; CC BY-NC 3.0 IGO) and names the source in the output. Requests hold sky tile numbers and brightness limits only, under `bfits/0.8`, and tiles are cached in `--gaia-cache <DIR>` (or `BFITS_GAIA_CACHE`, default `bfits/gaia-xp` in your cache folder) so later runs need no network. `--offline` never asks.
+- `--min-stars <N>` (8 to 1000, default `20`) sets how many usable stars are needed. A picture smaller than 0.25 square degrees may go down to 8. Below 20, their colours must agree closely, and a warning says so.
+- Star spectra come from the GAVO data centre in Heidelberg through `curl` on `PATH` (with `/usr/bin/curl` fallback). If GAVO fails or times out within `--network-timeout` (default `120` s total), `spcc` falls back automatically to Siril's published Gaia XP catalogue on Zenodo (record `17988559`, Knagg-Baugh, Richard, Melis, Cass; CC BY-NC 3.0 IGO) and names the source in the output. Narrow fields with few bright stars also get fainter spectra, G 15 to 17.65, from GAVO only: the Zenodo record stops at G 15. Without them `spcc` goes on with the brighter stars and warns. Requests hold sky tile numbers and brightness limits only, under `bfits/1.0`, and tiles are cached in `--gaia-cache <DIR>` (or `BFITS_GAIA_CACHE`, default `bfits/gaia-xp` in your cache folder) so later runs need no network. `--offline` never asks.
 - Exit codes: `0` written, `3` too few stars or no position found, `2` bad arguments, names, paths or picture, `1` reading, writing or the network failed.
 
 ## Performance
@@ -207,22 +215,34 @@ float RGB stacks:
 
 ## Input, output, and safety
 
-- **Frame & stack inputs:** uncompressed 16-bit unsigned integer FITS (`BITPIX=16`, `BZERO=32768`) with `RGGB`, `BGGR`, `GRBG`, or `GBRG` Bayer pattern (or mono without `BAYERPAT`, plus `COLORTYP` and lowercase `BAYERPAT` aliases), up to 2³² − 1 pixels. Signed data (no `BZERO`) is read too when every pixel is 0 or above. Common header aliases (`EXPOSURE`, `PIXSIZE1`, `ISO`, `DARKFLAT`, `Flat Dark`, `MASTER DARK`/`FLAT`/`BIAS`) and pre-built 32-bit float master calibration frames are supported.
+### Containers and overscan
+
+Every command reads plain FITS files, multi-extension files (MEF), and packed
+`.fits.fz` files, without writing an unpacked copy:
+
+- **MEF:** the first part is read if it holds a picture, else the extension named `SCI`, else the first picture. `--hdu <SPEC>` picks another by number (`0` is the first part) or `EXTNAME`. Cards of the first part count for an extension with `INHERIT = T`. A note names the picture that was read when there are several.
+- **`.fits.fz`:** tile-compressed pictures with `RICE_1`, `GZIP_1`, `GZIP_2`, or `NOCOMPRESS`, 16-bit or 32-bit float, including `SUBTRACTIVE_DITHER_1` and `_2`. `stack` reads packed frames in strips, so memory stays within `--max-mem`.
+- **Overscan:** only the part named by `TRIMSEC`, or else `DATASEC`, is read. `CRPIX` and the Bayer pattern move with it, and a note gives the columns and rows. `--no-trim` reads the whole picture. Lights, darks and flats must have the same size after trimming.
+
+### Pictures
+
+- **Frame inputs:** 16-bit unsigned integer FITS (`BITPIX=16`, `BZERO=32768`) with `RGGB`, `BGGR`, `GRBG`, or `GBRG` Bayer pattern (or mono without `BAYERPAT`, plus `COLORTYP` and lowercase `BAYERPAT` aliases), up to 2³² − 1 pixels. 32-bit float lights (`BITPIX=-32`, one plane) are read from 0 to 1 or in camera counts: levels are reported in the frame's own unit, and `NaN` or infinite pixels are left out. The lights of one stack need one pixel format. Signed data (no `BZERO`) is read too when every pixel is 0 or above. Common header aliases (`EXPOSURE`, `PIXSIZE1`, `ISO`, `DARKFLAT`, `Flat Dark`, `MASTER DARK`/`FLAT`/`BIAS`) and pre-built 32-bit float master calibration frames are supported.
 - **Refused pixels:** `analyze`, `preview`, `batch`, `stack` and `livestack` work on levels from 0 to 65535. A frame with signed pixels below zero, a `BLANK` card or any other `BZERO` is refused with exit code `2`, never clipped. Among good lights, `stack` and `livestack` leave such a frame out and give the reason in the report (`negative-pixels`, `blank-pixels`); a refused dark or flat stops the run.
 - **Row order:** a file without `ROWORDER` is read as `BOTTOM-UP`, the FITS 4.0 convention, by every command. `ROWORDER='TOP-DOWN'` puts the first stored row at the top. The Bayer pattern always starts at the first stored row. Darks and flats need the same row order as the lights.
 - **Stack output & `background` I/O:** 32-bit float FITS (`BITPIX=-32`, `NAXIS=3` RGB or `NAXIS=2` mono for monochrome stacks and `background`), `ROWORDER='TOP-DOWN'`, finite values only (no `NaN` or `Inf`). Site/observer metadata cards are not copied into `background`, `solve` or `spcc` outputs.
-- **`solve` input:** 16-bit integer (signed or unsigned, any `BZERO`/`BSCALE`, `BLANK`) or 32-bit float FITS, 1 or 3 planes.
+- **`solve` input:** `NAXIS=2` or `3`, 16-bit integer (signed or unsigned, any `BZERO`/`BSCALE`, `BLANK`) or 32-bit float FITS, 1 or 3 planes.
 - **`spcc` input:** 32-bit float FITS with 3 planes and a TAN, TAN-SIP, or TPV position.
 - **Path safety:** every command canonicalizes paths and refuses to overwrite input frames, sidecars beside inputs, or colliding outputs. Output files are written atomically via temporary sibling files and renamed on completion.
 - **Determinism:** `analyze`, `stack`, `livestack`, `background`, `solve`, and `spcc` produce byte-identical outputs across `--threads` counts (`1`, `4`, `8`).
 
 ## Workspace
 
-The repository is a four-package Blood workspace (`workspace.blood`) with no
+The repository is a five-package Blood workspace (`workspace.blood`) with no
 dependencies beyond Blood's standard library and `image` package. Only the first
 `spcc` run of a field needs another program, `curl`:
 
 - `src/` — root `bfits` package (`analyze`, `preview`, `batch`, `stack`, `livestack`, CLI dispatch, FITS I/O, calibration, registration, warping, Winsorized clipping, and tests).
+- `packages/bfits-fits/` — `bfits_fits` FITS container library (multi-extension files, tile decompression, row reads, overscan trimming), used by all other packages.
 - `packages/bfits-bg/` — standalone `bfits_bg` library and CLI package wired into `bfits background` (`bfits_bg.run_background`), usable independently inside any Blood workspace.
 - `packages/bfits-solve/` — standalone `bfits_solve` plate solver, wired into `bfits solve` (`bfits_solve.run_solve`).
 - `packages/bfits-spcc/` — standalone `bfits_spcc` colour calibration, wired into `bfits spcc` (`bfits_spcc.run_spcc`).

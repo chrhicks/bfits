@@ -50,6 +50,8 @@ pub struct Session {
     priv added: Set<str>
     priv excluded: Set<str>
     priv file: std.bytes.Bytes
+    priv unpacked: Vec<u8>
+    priv notes: Vec<str>
 }
 
 @derive(Copy, Eq)
@@ -94,6 +96,7 @@ pub struct Added {
     pub dark_group: Option<u64>
     pub hot_pixels: Option<u64>
     pub costs: Costs
+    pub notes: Vec<str> = []
 }
 
 priv fn Added.new(path: str) -> Added {
@@ -134,6 +137,8 @@ pub fn Session.new(move settings: Settings, known: bfits.paths.Protected) -> Ses
         added: Set.new(),
         excluded: Set.new(),
         file: std.bytes.Bytes.new(),
+        unpacked: [],
+        notes: [],
     }
 }
 
@@ -146,12 +151,18 @@ pub fn Session.reset(mut session: Session) needs { std.tasks.Tasks } {
     session.calibrated.clear()
     session.added.clear()
     session.excluded.clear()
+    session.notes.clear()
     session.view.forget()
 }
 
 pub struct Failure { pub reason: str, pub is_refused: bool = false }
 
 pub fn Session.add(mut session: Session, path: str) -> Added needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let ask = session.settings.calibration.reading.ask.clone()
+    session.add_picture(path, ask)?
+}
+
+pub fn Session.add_picture(mut session: Session, path: str, ask: bfits_fits.Ask) -> Added needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let start = std.perf.now_ns()
     let added = Added.new(path)
     let guarded = try {
@@ -159,7 +170,7 @@ pub fn Session.add(mut session: Session, path: str) -> Added needs { std.sys.Fs,
         true
     } catch { bfits.paths.Refusal { .. } => false }
     try {
-        if guarded { session.take(path, mut added)? } else { added.because(.Excluded, bfits.sets.Exclusion.Unreadable.text()) }
+        if guarded { session.take(path, ask, mut added)? } else { added.because(.Excluded, bfits.sets.Exclusion.Unreadable.text()) }
     } catch {
         bfits.paths.Refusal { reason } => fail Failure { reason }
         bfits.sets.Broken { reason, is_refused } => fail Failure { reason, is_refused }
@@ -171,7 +182,7 @@ pub fn Session.add(mut session: Session, path: str) -> Added needs { std.sys.Fs,
     added
 }
 
-priv fn Session.take(mut session: Session, path: str, mut added: Added) needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken } {
+priv fn Session.take(mut session: Session, path: str, ask: bfits_fits.Ask, mut added: Added) needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken } {
     let start = std.perf.now_ns()
     let real = try { std.sys.Fs.resolve(path)? } catch {
         std.sys.IoError { .. } => {
@@ -195,7 +206,8 @@ priv fn Session.take(mut session: Session, path: str, mut added: Added) needs { 
         }
     }
     added.costs.read = std.perf.now_ns() - start
-    let seen = bfits.sets.look_at(path, session.file.view_of())
+    let seen = bfits.sets.look_at(path, session.file.view_of(), bfits.source.Reading { ask: ask.clone(), threads: session.settings.threads })
+    session.unpacked = std.mem.take(mut seen.unpacked)
     if seen.kind is .Some(kind) {
         if kind != .Light && kind != .Unstated {
             added.because(.Skipped, "not-a-light")
@@ -208,6 +220,7 @@ priv fn Session.take(mut session: Session, path: str, mut added: Added) needs { 
         if seen.fault != .Unreadable { let _ = session.excluded.insert(real) }
         return
     }
+    added.notes = shot.notes.clone()
     if session.mismatch(shot) is .Some(why) { added.because(.Excluded, why.text()) } else { session.measure(shot, mut added)? }
     match added.status {
         .Accepted => {
@@ -215,6 +228,7 @@ priv fn Session.take(mut session: Session, path: str, mut added: Added) needs { 
             session.exposures.push(shot.labels.exposure)
             if added.dark_group.is_some() { session.calibrated.push(bfits.sets.Light.of(shot, added.dark_group)) }
             session.added.insert(real)
+            bfits.source.add_notes(mut session.notes, shot.notes)
             session.view.forget()
         }
         .Excluded => { let _ = session.excluded.insert(real) }
@@ -245,11 +259,11 @@ priv fn Session.measure(mut session: Session, shot: bfits.sets.Shot, mut added: 
     }
     let dark: Option<u64> = if added.dark_group is .Some(group) { .Some(session.calibration.master_of(group, shot.header, session.settings.rules)?) } else { .None }
     added.costs.calibrate = std.perf.now_ns() - start
-    let file = session.file.view_of()
+    let file = if shot.packing.is_some() { session.unpacked.view_of() } else { session.file.view_of() }
     let before_sky = std.perf.now_ns()
     let tiles = session.calibration.ready(file, shot.header, dark, session.settings.hot, threads, mut added)
     let before_stars = std.perf.now_ns()
-    let catalogue = bfits.floats.find(file[shot.header.data_at..shot.header.data_at + shot.header.data_len], shot.header, session.settings.stars, threads)
+    let catalogue = bfits.floats.find(shot.header.pixels(file), shot.header, session.settings.stars, threads)
     let before_align = std.perf.now_ns()
     let stars = bfits.normal.without_vignetting(bfits.pose.brightest(catalogue), session.calibration.masters)
     let measured = bfits.transforms.Measured { stars: catalogue.stars.len(), hfd: catalogue.hfd, elongation: catalogue.elongation, votes: 0, pairs: 0, failure: .None, found: .None }
@@ -382,6 +396,10 @@ pub fn Session.notes(session: Session) -> Vec<str> {
     let library = session.calibration.library
     let notes = bfits.sets.dark_notes(session.calibrated, library.darks, session.settings.calibration.temperature_tolerance)
     for note in library.notes { notes.push(note.clone()) }
+    bfits.source.add_notes(mut notes, session.notes)
+    for light in session.calibrated {
+        if light.dark is .Some(group) { bfits.sets.note_pictures(library.darks[group].shots, mut notes) }
+    }
     notes
 }
 

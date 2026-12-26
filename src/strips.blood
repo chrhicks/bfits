@@ -9,6 +9,7 @@ pub struct Frame {
     pub dark: Option<u64>
     pub map: bfits.align.Homography
     pub blend: bfits.normal.Blend
+    pub packing: Option<bfits.source.Packing> = .None
 }
 
 pub struct Plan {
@@ -55,15 +56,17 @@ struct Bench {
     colours: bfits.debayer.Colours
     stacks: Vec<Vec<f32>>
     clipper: bfits.winsor.Clipper
+    lanes: Vec<bfits.source.Lane>
 }
 
 pub fn run(plan: Plan, masters: bfits.cal.Masters) -> Stack needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.sets.Broken } {
     let colours = bfits.cal.colours(plan.header.sensor)
     let frames = plan.frames.len()
     let weights: Vec<Vec<f32>> = [[frame.blend.weight[colour].to_f32() for frame in plan.frames] for colour in 0..colours]
+    let packed = [bfits.source.reopened(frame.path, frame.packing, true, plan.threads)? for frame in plan.frames]
     let count = bfits.plane.part_count(plan.header.height)
     let parts = std.tasks.for_n_bounded(count, plan.threads) { index =>
-        try { one_strip(plan, masters, weights, index)? } catch { std.os.Errno { code } => Part.Failed("system error $code") }
+        try { one_strip(plan, packed, masters, weights, index)? } catch { std.os.Errno { code } => Part.Failed("system error $code") }
     }
     let stack = Stack {
         planes: [bfits.plane.Plane { width: plan.header.width, height: plan.header.height, parts: [] } for _ in 0..colours],
@@ -98,7 +101,7 @@ priv fn Stack.take(mut stack: Stack, move strip: Strip) {
     stack.work.combine += strip.work.combine
 }
 
-priv fn one_strip(plan: Plan, masters: bfits.cal.Masters, weights: Vec<Vec<f32>>, index: u64) -> Part needs { std.sys.Fs } fails { std.os.Errno } {
+priv fn one_strip(plan: Plan, packed: Vec<Option<bfits.source.Packed>>, masters: bfits.cal.Masters, weights: Vec<Vec<f32>>, index: u64) -> Part needs { std.sys.Fs } fails { std.os.Errno } {
     let maps = Vec.new_linear<std.ReadMap>()
     defer bfits.cal.close_all(move maps)?
     for frame in plan.frames {
@@ -108,7 +111,7 @@ priv fn one_strip(plan: Plan, masters: bfits.cal.Masters, weights: Vec<Vec<f32>>
     }
     for i in 0..plan.frames.len() {
         let header = plan.frames[i].header
-        if maps[i].view_of().len() < header.data_at + header.data_len { return Part.Failed("${plan.frames[i].path} was cut short while it was being stacked") }
+        if packed[i].is_none() && maps[i].view_of().len() < header.data_at + header.data_len { return Part.Failed("${plan.frames[i].path} was cut short while it was being stacked") }
     }
     let width = plan.header.width
     let rows = bfits.plane.part_rows(plan.header.height, index)
@@ -126,6 +129,7 @@ priv fn one_strip(plan: Plan, masters: bfits.cal.Masters, weights: Vec<Vec<f32>>
         colours: bfits.debayer.Colours.new(),
         stacks: [Vec.filled<f32>(TILE_WIDTH * plan.tile_rows * frames, bfits.winsor.ABSENT) for _ in weights],
         clipper: bfits.winsor.Clipper.new(frames, plan.limits),
+        lanes: [bfits.source.Lane.new() for _ in plan.frames],
     }
     let first = index * bfits.plane.PART_ROWS
     let top = first
@@ -134,7 +138,11 @@ priv fn one_strip(plan: Plan, masters: bfits.cal.Masters, weights: Vec<Vec<f32>>
         while left < width {
             let tile = bfits.warp.Tile { left, top, right: std.num.min(left + TILE_WIDTH, width), bottom: std.num.min(top + plan.tile_rows, first + rows) }
             for stack in mut bench.stacks { clear(mut stack) }
-            for i in 0..frames { strip.drawn[i] += bench.draw(plan.frames[i], maps[i].view_of(), masters, tile, bfits.warp.Slot { frame: i, frames }, mut strip.work) }
+            for i in 0..frames {
+                strip.drawn[i] += try { bench.draw(plan.frames[i], maps[i].view_of(), packed[i], masters, tile, bfits.warp.Slot { frame: i, frames }, mut strip.work)? } catch {
+                    bfits_fits.Fault { reason } => return Part.Failed("cannot read ${plan.frames[i].path}: $reason")
+                }
+            }
             let since = std.perf.now_ns()
             strip.combine(mut bench, weights, tile, first)
             strip.work.combine += std.perf.now_ns() - since
@@ -145,10 +153,10 @@ priv fn one_strip(plan: Plan, masters: bfits.cal.Masters, weights: Vec<Vec<f32>>
     Part.Done(move strip)
 }
 
-priv fn Bench.draw(mut bench: Bench, frame: Frame, file: [u8], masters: bfits.cal.Masters, tile: bfits.warp.Tile, slot: bfits.warp.Slot, mut work: Work) -> u64 {
+priv fn Bench.draw(mut bench: Bench, frame: Frame, file: [u8], packed: Option<bfits.source.Packed>, masters: bfits.cal.Masters, tile: bfits.warp.Tile, slot: bfits.warp.Slot, mut work: Work) -> u64 fails { bfits_fits.Fault } {
     let .Some(area) = bfits.warp.source_area(frame.map, tile, frame.header.width, frame.header.height) else { return 0 }
     let start = std.perf.now_ns()
-    bench.patch.load(file, frame.header, masters, frame.dark, area)
+    if packed is .Some(source) { bench.patch.load_packed(file, source, mut bench.lanes[slot.frame], frame.header, masters, frame.dark, area)? } else { bench.patch.load(file, frame.header, masters, frame.dark, area) }
     let calibrated = std.perf.now_ns()
     bench.colours.fill(bench.patch, frame.header.sensor)
     let coloured = std.perf.now_ns()

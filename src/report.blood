@@ -31,7 +31,7 @@ priv fn field_number(mut w: std.json.Writer, name: str, value: Option<f64>, deci
     }
 }
 
-pub fn json(stats: Stats, list_stars: bool) -> str fails { std.json.Bad } {
+pub fn json(stats: Stats, list_stars: bool, notes: Vec<str> = []) -> str fails { std.json.Bad } {
     let w = std.json.Writer.new()
     w.begin_object()
     match stats.catalogue {
@@ -59,6 +59,12 @@ pub fn json(stats: Stats, list_stars: bool) -> str fails { std.json.Bad } {
             w.field_u64("sky", stats.sky)
             w.field_raw("noise", number(stats.noise, 1))?
         }
+    }
+    if !notes.is_empty() {
+        w.key("notes")
+        w.begin_array()
+        for note in notes { w.str(note) }
+        w.end_array()
     }
     if list_stars {
         match stats.catalogue {

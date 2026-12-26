@@ -40,6 +40,17 @@ test "a directory keeps its relative paths, in order" {
     }
 }
 
+test "packed frames are found in any case, but not beside their plain copy" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        for name in ["in/a.fits", "in/a.fits.fz", "in/b.fits.fz", "in/c.FIT.FZ", "in/d.txt.fz", "in/e/a.fits.fz"] { write("$root/$name")? }
+        assert planned(["$root/in"], "$root/out") == " a.fits b.fits.fz c.FIT.FZ e/a.fits.fz"
+        assert planned(["$root/in/a.fits.fz"], "$root/out") == " a.fits.fz"
+    }
+}
+
 test "no result may land among the inputs" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?

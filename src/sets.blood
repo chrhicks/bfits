@@ -36,6 +36,8 @@ pub struct Shot {
     pub name: str
     pub header: bfits.fits.Header
     pub labels: bfits.labels.Labels
+    pub packing: Option<bfits.source.Packing> = .None
+    pub notes: Vec<str> = []
 }
 
 pub struct Light {
@@ -82,6 +84,7 @@ pub struct Request {
     pub temperature_tolerance: f64
     pub ignore_filter: bool
     pub uncooled_tolerance: f64
+    pub reading: bfits.source.Reading = bfits.source.Reading {}
 }
 
 @derive(Copy)
@@ -112,10 +115,11 @@ priv fn Role.option(role: Role) -> str {
     }
 }
 
-pub fn arrange(request: Request) -> Night needs { std.sys.Fs } fails { bfits.paths.Refusal, Broken } {
-    let lights = open_lights(request.lights, .Lights)?
+pub fn arrange(request: Request) -> Night needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, Broken } {
+    let reading = request.reading
+    let lights = open_lights(request.lights, .Lights, reading)?
     let reference: Option<u64> = .None
-    if request.reference is .Some(source) { reference = .Some(place_reference(mut lights, source)?) }
+    if request.reference is .Some(source) { reference = .Some(place_reference(mut lights, source, reading)?) }
     one_value(lights, "OBJECT")?
     if !request.ignore_filter { one_value(lights, "FILTER")? }
     let standard = common_shot(lights, reference)?
@@ -125,11 +129,14 @@ pub fn arrange(request: Request) -> Night needs { std.sys.Fs } fails { bfits.pat
         if differs[i] { lights[i].excluded = .Some(.DifferentSetup) }
     }
     let notes: Vec<str> = []
+    for light in lights {
+        if light.shot is .Some(shot) { bfits.source.add_notes(mut notes, shot.notes) }
+    }
     leave_out_other_formats(mut lights, standard, mut notes)
     let darks: Vec<DarkGroup> = []
     let tolerance = request.temperature_tolerance
     if request.wants.darks {
-        darks = dark_groups(open_all(request.darks, .Darks, setup)?, tolerance)
+        darks = dark_groups(open_all(request.darks, .Darks, setup, request.reading)?, tolerance)
         assign_darks(mut lights, darks, request.tolerance())
         require_darks(lights, reference)?
         for note in move dark_notes(lights, darks, tolerance) { notes.push(note) }
@@ -139,13 +146,20 @@ pub fn arrange(request: Request) -> Night needs { std.sys.Fs } fails { bfits.pat
     let offsets: Vec<Shot> = []
     let offset: Offset = .None
     if request.wants.flats {
-        flats = chosen_flats(open_all(request.flats, .Flats, setup)?, setup.offset, filter, request.ignore_filter, mut notes)?
+        flats = chosen_flats(open_all(request.flats, .Flats, setup, request.reading)?, setup.offset, filter, request.ignore_filter, mut notes)?
         let below = flat_offset(request, setup, darks, flats, mut notes)?
         offsets = below.shots.clone()
         offset = below.offset
     }
     let used = keep_used_groups(mut lights, move darks, offset)
+    for group in used.groups { note_pictures(group.shots, mut notes) }
+    note_pictures(flats, mut notes)
+    note_pictures(offsets, mut notes)
     Night { lights, reference, header: standard.header, darks: used.groups, flats, offsets, offset: used.offset, notes }
+}
+
+pub fn note_pictures(shots: Vec<Shot>, mut notes: Vec<str>) {
+    for shot in shots { bfits.source.add_notes(mut notes, shot.notes) }
 }
 
 struct FlatOffset {
@@ -153,23 +167,23 @@ struct FlatOffset {
     offset: Offset
 }
 
-priv fn flat_offset(request: Request, setup: Setup, darks: Vec<DarkGroup>, flats: Vec<Shot>, mut notes: Vec<str>) -> FlatOffset needs { std.sys.Fs } fails { bfits.paths.Refusal, Broken } {
+priv fn flat_offset(request: Request, setup: Setup, darks: Vec<DarkGroup>, flats: Vec<Shot>, mut notes: Vec<str>) -> FlatOffset needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, Broken } {
     let below = below_flats(request, setup, darks, flats, mut notes)?
     let subtracted = if below.offset is .DarkGroup(index) { darks[index].shots.clone() } else { below.shots.clone() }
     if !subtracted.is_empty() && clash(flats[0].labels.offset, subtracted[0].labels.offset) == .Differs { notes.push(OTHER_OFFSET.clone()) }
     below
 }
 
-priv fn below_flats(request: Request, setup: Setup, darks: Vec<DarkGroup>, flats: Vec<Shot>, mut notes: Vec<str>) -> FlatOffset needs { std.sys.Fs } fails { bfits.paths.Refusal, Broken } {
+priv fn below_flats(request: Request, setup: Setup, darks: Vec<DarkGroup>, flats: Vec<Shot>, mut notes: Vec<str>) -> FlatOffset needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, Broken } {
     let wanted = if flats[0].labels.offset.is_some() { flats[0].labels.offset } else { setup.offset }
     if !request.wants.darks && (request.wants.dark_flats || request.wants.bias) {
         notes.push("no darks given; subtracting the master ${if request.wants.bias { "bias" } else { "dark-flat" }} from the lights too")
     }
     if request.wants.dark_flats {
-        return FlatOffset { shots: matching_dark_flats(open_all(request.dark_flats, .DarkFlats, setup)?, flats, wanted, request.temperature_tolerance, mut notes)?, offset: .DarkFlats }
+        return FlatOffset { shots: matching_dark_flats(open_all(request.dark_flats, .DarkFlats, setup, request.reading)?, flats, wanted, request.temperature_tolerance, mut notes)?, offset: .DarkFlats }
     }
     if request.wants.bias {
-        let shots = open_all(request.bias, .Bias, setup)?
+        let shots = open_all(request.bias, .Bias, setup, request.reading)?
         if shots.is_empty() { fail nothing(.Bias, "has the same size, gain, offset and binning as the lights") }
         return FlatOffset { shots: of_one_offset("bias frames", shots, wanted, mut notes), offset: .Bias }
     }
@@ -184,13 +198,15 @@ pub struct Library {
     pub notes: Vec<str>
 }
 
-pub fn library(request: Request, light: Shot) -> Library needs { std.sys.Fs } fails { bfits.paths.Refusal, Broken } {
+pub fn library(request: Request, light: Shot) -> Library needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, Broken } {
     let setup = Setup.of(light)
     let notes: Vec<str> = []
-    let darks: Vec<DarkGroup> = if request.wants.darks { dark_groups(open_all(request.darks, .Darks, setup)?, request.temperature_tolerance) } else { [] }
+    let darks: Vec<DarkGroup> = if request.wants.darks { dark_groups(open_all(request.darks, .Darks, setup, request.reading)?, request.temperature_tolerance) } else { [] }
     if !request.wants.flats { return Library { darks, flats: [], offsets: [], offset: .None, notes } }
-    let flats = chosen_flats(open_all(request.flats, .Flats, setup)?, setup.offset, light.labels.filter, request.ignore_filter, mut notes)?
+    let flats = chosen_flats(open_all(request.flats, .Flats, setup, request.reading)?, setup.offset, light.labels.filter, request.ignore_filter, mut notes)?
     let below = flat_offset(request, setup, darks, flats, mut notes)?
+    note_pictures(flats, mut notes)
+    note_pictures(below.shots, mut notes)
     Library { darks, flats, offsets: below.shots, offset: below.offset, notes }
 }
 
@@ -228,30 +244,34 @@ pub struct Look {
     pub problem: str
     pub fault: Exclusion = Exclusion.Unreadable
     pub is_refused: bool = false
+    pub unpacked: Vec<u8> = []
 }
 
-priv fn look(source: bfits.paths.Source, role: Role) -> Look needs { std.sys.Fs } {
-    try { look_inside(source, role)? } catch {
+priv fn look(source: bfits.paths.Source, role: Role, reading: bfits.source.Reading) -> Look needs { std.sys.Fs, std.tasks.Tasks } {
+    try { look_inside(source, role, reading)? } catch {
         std.sys.IoError { kind, .. } => Look { shot: .None, kind: .None, problem: "cannot read: $kind" }
         std.os.Errno { code } => Look { shot: .None, kind: .None, problem: "system error $code" }
     }
 }
 
-priv fn look_inside(source: bfits.paths.Source, role: Role) -> Look needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+priv fn look_inside(source: bfits.paths.Source, role: Role, reading: bfits.source.Reading) -> Look needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(source.path))?
     defer std.ReadMap.close(move map)?
-    look_as(role, source.path, map.view_of())
+    look_as(role, source.path, map.view_of(), reading, false)
 }
 
-pub fn look_at(path: str, file: [u8]) -> Look { look_as(.Lights, path, file) }
+pub fn look_at(path: str, file: [u8], reading: bfits.source.Reading) -> Look needs { std.tasks.Tasks } { look_as(.Lights, path, file, reading, true) }
 
-priv fn look_as(role: Role, path: str, file: [u8]) -> Look {
+priv fn look_as(role: Role, path: str, file: [u8], reading: bfits.source.Reading, keeps_pixels: bool) -> Look needs { std.tasks.Tasks } {
     let kind: Option<bfits.labels.Kind> = .None
     try {
-        kind = .Some(bfits.labels.kind(file[..bfits.fits.data_start(file)?])?)
-        let header = if role == .Lights || role == .Reference { bfits.fits.parse(file)? } else { bfits.fits.parse_calibration(file)? }
-        let labels = bfits.labels.read(file[..header.data_at])?
-        Look { shot: .Some(Shot { path: path.clone(), name: bfits.paths.file_name(path), header, labels }), kind, problem: "" }
+        let picture = bfits.source.picture(file, reading.ask)?
+        kind = .Some(bfits.labels.kind(picture.head)?)
+        let purpose = if role == .Lights || role == .Reference { bfits.source.Purpose.Light } else { bfits.source.Purpose.Calibration }
+        let body = bfits.source.body(file, picture, purpose, keeps_pixels, reading.threads)?
+        let labels = bfits.labels.read(picture.head)?
+        let shot = Shot { path: path.clone(), name: bfits.paths.file_name(path), header: body.header, labels, packing: bfits.source.packing(picture, reading.ask), notes: picture.notes.clone() }
+        Look { shot: .Some(shot), kind, problem: "", unpacked: body.unpacked }
     } catch { refusal => Look { shot: .None, kind, problem: refusal.message(), fault: fault_of(refusal), is_refused: true } }
 }
 
@@ -272,10 +292,10 @@ priv fn check_role(source: bfits.paths.Source, seen: Look, role: Role) -> bool f
     false
 }
 
-priv fn open_lights(sources: Vec<bfits.paths.Source>, role: Role) -> Vec<Light> needs { std.sys.Fs } fails { bfits.paths.Refusal } {
+priv fn open_lights(sources: Vec<bfits.paths.Source>, role: Role, reading: bfits.source.Reading) -> Vec<Light> needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal } {
     let lights: Vec<Light> = []
     for source in sources {
-        let seen = look(source, role)
+        let seen = look(source, role, reading)
         if check_role(source, seen, role)? {
             let excluded: Option<Exclusion> = if seen.shot.is_none() { .Some(seen.fault) } else { .None }
             lights.push(Light { name: bfits.paths.file_name(source.path), shot: seen.shot.clone(), real: source.real.clone(), stacked: true, dark: .None, excluded, problem: seen.problem.clone(), is_refused: seen.is_refused })
@@ -285,8 +305,8 @@ priv fn open_lights(sources: Vec<bfits.paths.Source>, role: Role) -> Vec<Light> 
     lights
 }
 
-priv fn place_reference(mut lights: Vec<Light>, source: bfits.paths.Source) -> u64 needs { std.sys.Fs } fails { bfits.paths.Refusal } {
-    let seen = look(source, .Reference)
+priv fn place_reference(mut lights: Vec<Light>, source: bfits.paths.Source, reading: bfits.source.Reading) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal } {
+    let seen = look(source, .Reference, reading)
     check_role(source, seen, .Reference)?
     if seen.shot.is_none() { fail bfits.paths.Refusal { reason: "--ref ${source.path}: ${seen.problem}" } }
     for i in 0..lights.len() {
@@ -296,10 +316,10 @@ priv fn place_reference(mut lights: Vec<Light>, source: bfits.paths.Source) -> u
     lights.len() - 1
 }
 
-priv fn open_all(sources: Vec<bfits.paths.Source>, role: Role, setup: Setup) -> Vec<Shot> needs { std.sys.Fs } fails { bfits.paths.Refusal, Broken } {
+priv fn open_all(sources: Vec<bfits.paths.Source>, role: Role, setup: Setup, reading: bfits.source.Reading) -> Vec<Shot> needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, Broken } {
     let shots: Vec<Shot> = []
     for source in sources {
-        let seen = look(source, role)
+        let seen = look(source, role, reading)
         if check_role(source, seen, role)? {
             let .Some(shot) = seen.shot else { fail Broken { reason: "${role.option()}: ${source.path}: ${seen.problem}", is_refused: seen.is_refused } }
             if setup.is_served_by(Setup.of(shot)) { shots.push(shot.clone()) }

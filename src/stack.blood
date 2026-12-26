@@ -67,6 +67,7 @@ priv fn choices(args: bfits.Stack) -> Choices fails { cli.Usage } {
             stars: bfits.options.limits(args.snr, SHAPE_SNR, MOST_SHAPED, args.saturation, args.hot_fraction)?,
             rules,
             temperature_tolerance: bfits.options.not_negative("--dark-temp-tolerance", args.dark_temp_tolerance)?,
+            ask: ask(args),
         },
         limits: bfits.winsor.Limits { low: bfits.options.above_zero("--sigma-low", args.sigma_low)?, high: bfits.options.above_zero("--sigma-high", args.sigma_high)? },
         scaling: match args.scale {
@@ -84,6 +85,8 @@ priv fn choices(args: bfits.Stack) -> Choices fails { cli.Usage } {
     }
 }
 
+priv fn ask(args: bfits.Stack) -> bfits_fits.Ask { bfits_fits.Ask { hdu: args.hdu.clone(), is_whole: args.no_trim } }
+
 priv fn request(args: bfits.Stack) -> bfits.sets.Request needs { std.sys.Fs } fails { bfits.paths.Refusal } {
     let lights = args.lights.clone()
     if args.list is .Some(list) {
@@ -95,6 +98,7 @@ priv fn request(args: bfits.Stack) -> bfits.sets.Request needs { std.sys.Fs } fa
         if found.len() != 1 || !found[0].named { fail bfits.paths.Refusal { reason: "--ref must be one file" } }
         reference = .Some(found[0].clone())
     }
+    let ask = ask(args)
     let request = bfits.sets.Request {
         lights: bfits.paths.sources(lights)?,
         reference,
@@ -106,6 +110,7 @@ priv fn request(args: bfits.Stack) -> bfits.sets.Request needs { std.sys.Fs } fa
         temperature_tolerance: args.dark_temp_tolerance,
         ignore_filter: args.ignore_filter,
         uncooled_tolerance: args.uncooled_temp_tolerance,
+        reading: bfits.source.Reading { ask, threads: args.threads },
     }
     let given = lights
     let frames: Vec<bfits.paths.Source> = []
@@ -139,7 +144,31 @@ priv fn need(night: bfits.sets.Night) -> bfits.budget.Need {
         largest_set: std.num.max(largest, 1u64),
         flat: !night.flats.is_empty(),
         flat_offset: !night.darks.is_empty(),
+        packed: packed(night),
     }
+}
+
+priv fn packed(night: bfits.sets.Night) -> bfits.budget.Packed {
+    let sums = bfits.budget.Packed {}
+    for light in night.lights {
+        if light.excluded.is_some() { continue }
+        if light.shot is .Some(shot) && shot.packing is .Some(packing) {
+            sums.light = std.num.max(sums.light, shot.header.data_len)
+            sums.light_readers += packing.reader_bytes
+            sums.restarts += packing.restart_bytes
+        }
+    }
+    sums.set_readers = std.num.max(readers(night.flats), readers(night.offsets))
+    for group in night.darks { sums.set_readers = std.num.max(sums.set_readers, readers(group.shots)) }
+    sums
+}
+
+priv fn readers(shots: Vec<bfits.sets.Shot>) -> u64 {
+    let sum: u64 = 0
+    for shot in shots {
+        if shot.packing is .Some(packing) { sum += packing.reader_bytes }
+    }
+    sum
 }
 
 priv fn produce(args: bfits.Stack, choices: Choices, mut watch: bfits.timing.Watch) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken, bfits.register.NoReference, std.sys.IoError } {
@@ -165,7 +194,7 @@ priv fn produce(args: bfits.Stack, choices: Choices, mut watch: bfits.timing.Wat
 }
 
 priv fn stacked(args: bfits.Stack, choices: Choices, night: bfits.sets.Night, plan: bfits.budget.Plan, mut watch: bfits.timing.Watch) -> Stacked needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken, bfits.register.NoReference, std.sys.IoError } {
-    let settings = choices.settings
+    let settings = choices.settings.clone()
     settings.rules.threads = plan.workers
     let masters = bfits.cal.build(night, settings.rules)?
     watch.lap("calibrate")
@@ -205,7 +234,7 @@ priv fn stacked(args: bfits.Stack, choices: Choices, night: bfits.sets.Night, pl
     for k in 0..used.len() {
         let light = night.lights[used[k]]
         if light.shot is .Some(shot) {
-            chosen.push(bfits.strips.Frame { path: shot.path.clone(), name: light.name.clone(), header: shot.header, dark: light.dark, map: maps[k], blend: blends[k] })
+            chosen.push(bfits.strips.Frame { path: shot.path.clone(), name: light.name.clone(), header: shot.header, dark: light.dark, map: maps[k], blend: blends[k], packing: shot.packing.clone() })
         }
     }
     let stack = bfits.strips.run(bfits.strips.Plan { frames: chosen, header: night.header, limits: choices.limits, tile_rows: plan.tile_rows, threads: plan.workers }, masters)?

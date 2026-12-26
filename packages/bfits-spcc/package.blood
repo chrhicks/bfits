@@ -1,10 +1,11 @@
 Package {
     name: "bfits_spcc"
-    version: "0.8.0"
+    version: "1.0.0"
     entry: "bfits_spcc.main"
     src: "src"
     deps: [
         Dep { name: "image", source: .Blood }
+        Dep { name: "bfits_fits", source: .Path { path: "../bfits-fits" } }
         Dep { name: "bfits_bg", source: .Path { path: "../bfits-bg" } }
         Dep { name: "bfits_solve", source: .Path { path: "../bfits-solve" } }
     ]

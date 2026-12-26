@@ -119,6 +119,12 @@ pub fn describe(mut w: std.json.Writer, added: bfits.live_session.Added) {
     }
     count_or_null(mut w, "darkGroup", added.dark_group)
     count_or_null(mut w, "hotPixels", added.hot_pixels)
+    if !added.notes.is_empty() {
+        w.key("notes")
+        w.begin_array()
+        for note in added.notes { w.str(note) }
+        w.end_array()
+    }
 }
 
 priv fn few(mut w: std.json.Writer, name: str, values: [f64], decimals: u64) {

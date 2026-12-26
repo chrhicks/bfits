@@ -14,8 +14,8 @@ priv fn sloping(width: u64, height: u64, cards: Vec<str>) -> Vec<u8> {
     bfits.scene.file(bfits.scene.standard(width, height, cards), [slope((i % width).to_f64(), (i / width).to_f64()).to_u16() for i in 0..width * height], true)
 }
 
-priv fn frame(file: [u8], map: bfits.align.Homography, kernel: bfits.warp.Kernel) -> bfits.live_accum.Frame fails { bfits.fits.Refusal } {
-    let seen = bfits.sets.look_at("light.fits", file)
+priv fn frame(file: [u8], map: bfits.align.Homography, kernel: bfits.warp.Kernel) -> bfits.live_accum.Frame needs { std.tasks.Tasks } fails { bfits.fits.Refusal } {
+    let seen = bfits.sets.look_at("light.fits", file, bfits.source.Reading {})
     let .Some(shot) = seen.shot else { fail bfits.fits.Refusal.NotFits }
     bfits.live_accum.Frame { header: shot.header, dark: .None, map: map.clone(), kernel, gain: 1.0, sky: [0.0; 3], weight: 2.0 }
 }

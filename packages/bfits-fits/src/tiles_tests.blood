@@ -58,7 +58,7 @@ test "the dither numbers end on the seed the FITS standard gives" {
     assert walk.seed == slow.seed && walk.next == slow.next
 }
 
-priv fn reads_agree(file: [u8], ask: Ask, uses_restarts: bool) -> bool needs { std.tasks.Tasks } fails { Fault } {
+pub fn reads_agree(file: [u8], ask: Ask, uses_restarts: bool) -> bool needs { std.tasks.Tasks } fails { Fault } {
     let picture = open_picture(file, ask)?
     let pixels = picture.unpacked(file, 2)?
     let restarts = if uses_restarts { picture.restarts(file, 2)? } else { Option<Restarts>.None }

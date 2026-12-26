@@ -1,6 +1,6 @@
 Package {
     name: "bfits_solve"
-    version: "0.8.0"
+    version: "1.0.0"
     entry: "bfits_solve.main"
     src: "src"
     deps: [Dep { name: "bfits_fits", source: .Path { path: "../bfits-fits" } }]

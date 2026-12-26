@@ -166,7 +166,7 @@ test "serve and run write the same bytes, whatever the threads" {
         }
         assert std.sys.Fs.list(root)?.len() == 20
         let saved = bfits.night_sky.read("$root/r1.fits")?
-        assert saved.value("PROGRAM").starts_with("'bfits 0.8.0")
+        assert saved.value("PROGRAM").starts_with("'bfits 1.0.0")
         assert saved.value("STACKCNT") == "5"
         assert saved.value("XBINNING").starts_with("4")
         assert bfits.night_sky.number(saved.value("LIVETIME")) == 300.0
@@ -560,5 +560,30 @@ test "the warp follows the accumulator's bin unless it is chosen" {
             assert same("$root/w.fits", "$root/w${pair[1]}.fits")?
             assert !same("$root/wcubic.fits", "$root/wbilinear.fits")?
         }
+    }
+}
+
+test "an add can name the picture and ask for the whole of it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = bfits.stack_tests.night(dir, 3)?
+        let root = night.root.clone()
+        for i in 0u64..3 {
+            let plain = bfits_fits.plain_from(std.sys.Fs.read(night.lights[i])?)?
+            std.sys.Fs.write("$root/wide$i.fits", bfits.container_tests.framed(plain).file())?
+            std.sys.Fs.write("$root/many$i.fits", bfits_fits.joined([bfits_fits.empty_primary([]), plain.extension("SCI"), plain.extension("OTHER")]))?
+        }
+        let said = talk([], [
+            add("$root/wide0.fits"), "{\"cmd\":\"add\",\"path\":\"$root/many1.fits\",\"hdu\":\"other\"}", "{\"cmd\":\"add\",\"path\":\"$root/wide2.fits\",\"noTrim\":true}",
+            "{\"cmd\":\"add\",\"path\":\"$root/many2.fits\",\"hdu\":2}", "{\"cmd\":\"add\",\"path\":\"$root/many2.fits\",\"noTrim\":\"yes\"}", "{\"cmd\":\"status\",\"hdu\":\"1\"}", "{\"cmd\":\"status\"}",
+        ])?
+        assert said.code == 0
+        assert value(said.lines[0], "notes").contains("only the part named by TRIMSEC is read: columns 42 to 681, rows 7 to 518")
+        assert value(said.lines[1], "status") == "\"accepted\"" && value(said.lines[1], "notes").contains("HDU 2 (OTHER) is read")
+        assert value(said.lines[2], "status") == "\"excluded\"" && value(said.lines[2], "reason") == "\"different-setup\""
+        for i in [3u64, 4] { assert value(said.lines[i], "error") == "\"bad-field\"" }
+        assert value(said.lines[5], "error") == "\"unknown-field\""
+        assert value(said.lines[6], "frames") == "2" && value(said.lines[6], "leftOut") == "1"
     }
 }

@@ -92,14 +92,15 @@ priv fn gathered(move parts: Vec<Part>, width: u64, height: u64) -> bfits.plane.
 
 priv fn combine(shots: Vec<bfits.sets.Shot>, offset: Option<view bfits.plane.Plane>, scales: Vec<[f32; 4]>, rules: Rules) -> bfits.plane.Plane needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.sets.Broken } {
     let header = shots[0].header
+    let packed = [bfits.source.reopened(shot.path, shot.packing, false, rules.threads)? for shot in shots]
     let count = bfits.plane.part_count(header.height)
     let parts = std.tasks.for_n_bounded(count, rules.threads) { index =>
-        try { combine_part(shots, offset, scales, rules.limits, index)? } catch { std.os.Errno { code } => Part.Failed("system error $code") }
+        try { combine_part(shots, packed, offset, scales, rules.limits, index)? } catch { std.os.Errno { code } => Part.Failed("system error $code") }
     }
     gathered(move parts, header.width, header.height)?
 }
 
-priv fn combine_part(shots: Vec<bfits.sets.Shot>, offset: Option<view bfits.plane.Plane>, scales: Vec<[f32; 4]>, limits: bfits.winsor.Limits, index: u64) -> Part needs { std.sys.Fs } fails { std.os.Errno } {
+priv fn combine_part(shots: Vec<bfits.sets.Shot>, packed: Vec<Option<bfits.source.Packed>>, offset: Option<view bfits.plane.Plane>, scales: Vec<[f32; 4]>, limits: bfits.winsor.Limits, index: u64) -> Part needs { std.sys.Fs } fails { std.os.Errno } {
     let maps = Vec.new_linear<std.ReadMap>()
     defer close_all(move maps)?
     for shot in shots {
@@ -110,6 +111,7 @@ priv fn combine_part(shots: Vec<bfits.sets.Shot>, offset: Option<view bfits.plan
     let width = shots[0].header.width
     let rows = bfits.plane.part_rows(shots[0].header.height, index)
     let raw = Vec.filled<u16>(width, 0)
+    let lanes = [bfits.source.Lane.new() for _ in shots]
     let lines = Vec.filled<f32>(shots.len() * width, 0.0)
     let samples = Vec.filled<f32>(shots.len() * bfits.winsor.LANES, 0.0)
     let weights = Vec.filled<f32>(shots.len(), 1.0)
@@ -120,7 +122,13 @@ priv fn combine_part(shots: Vec<bfits.sets.Shot>, offset: Option<view bfits.plan
         let y = index * bfits.plane.PART_ROWS + row
         for i in 0..shots.len() {
             let line = lines.slice_mut(i * width, (i + 1) * width)
-            decode(row_bytes(maps[i].view_of(), shots[i].header, 0, width, y), shots[i].header, mut raw, mut line)
+            if packed[i] is .Some(source) {
+                try { decode(lanes[i].row(maps[i].view_of(), source, 0, width, y)?, shots[i].header, mut raw, mut line) } catch {
+                    bfits_fits.Fault { reason } => return Part.Failed("cannot read ${shots[i].path}: $reason")
+                }
+            } else {
+                decode(row_bytes(maps[i].view_of(), shots[i].header, 0, width, y), shots[i].header, mut raw, mut line)
+            }
             if offset is .Some(plane) { take_away(plane.row(y), mut line) }
             rescale(scales[i], y, mut line)
         }
@@ -442,24 +450,43 @@ const MENDED: u8 = 2
 pub fn Patch.new() -> Patch { Patch { area: Area { left: 0, top: 0, right: 0, bottom: 0 }, values: [], gaps: [], raw: [] } }
 
 pub fn Patch.load(mut patch: Patch, file: [u8], header: bfits.fits.Header, masters: Masters, dark: Option<u64>, area: Area) {
+    patch.begin(header, area)
+    for y in area.top..area.bottom { patch.take(row_bytes(file, header, area.left, area.right, y), header, masters, dark, y) }
+    patch.finish(header, masters, dark)
+}
+
+pub fn Patch.load_packed(mut patch: Patch, file: [u8], packed: bfits.source.Packed, mut lane: bfits.source.Lane, header: bfits.fits.Header, masters: Masters, dark: Option<u64>, area: Area) fails { bfits_fits.Fault } {
+    patch.begin(header, area)
+    for y in area.top..area.bottom { patch.take(lane.row(file, packed, area.left, area.right, y)?, header, masters, dark, y) }
+    patch.finish(header, masters, dark)
+}
+
+priv fn Patch.begin(mut patch: Patch, header: bfits.fits.Header, area: Area) {
     let width = area.width()
     patch.area = area
     if patch.values.len() < width * area.height() { patch.values = Vec.filled<f32>(width * area.height(), 0.0) }
     if patch.raw.len() < width { patch.raw = Vec.filled<u16>(width, 0) }
     patch.gaps.clear()
     if header.has_missing { patch.gaps = Vec.filled<u8>(width * area.height(), KNOWN) }
-    for y in area.top..area.bottom {
-        let from = (y - area.top) * width
-        let line = patch.values.slice_mut(from, from + width)
-        decode(row_bytes(file, header, area.left, area.right, y), header, mut patch.raw[..width], mut line)
-        if header.has_missing { set_aside(mut line, mut patch.gaps[from..from + width]) }
-        if dark is .Some(index) {
-            take_away(masters.darks[index].row(y)[area.left..area.right], mut line)
-        } else if masters.offset is .Some(offset) {
-            take_away(offset.row(y)[area.left..area.right], mut line)
-        }
-        if masters.relief is .Some(relief) { multiply(relief.row(y)[area.left..area.right], mut line) }
+}
+
+@inline
+priv fn Patch.take(mut patch: Patch, bytes: [u8], header: bfits.fits.Header, masters: Masters, dark: Option<u64>, y: u64) {
+    let area = patch.area
+    let width = area.width()
+    let from = (y - area.top) * width
+    let line = patch.values.slice_mut(from, from + width)
+    decode(bytes, header, mut patch.raw[..width], mut line)
+    if header.has_missing { set_aside(mut line, mut patch.gaps[from..from + width]) }
+    if dark is .Some(index) {
+        take_away(masters.darks[index].row(y)[area.left..area.right], mut line)
+    } else if masters.offset is .Some(offset) {
+        take_away(offset.row(y)[area.left..area.right], mut line)
     }
+    if masters.relief is .Some(relief) { multiply(relief.row(y)[area.left..area.right], mut line) }
+}
+
+priv fn Patch.finish(mut patch: Patch, header: bfits.fits.Header, masters: Masters, dark: Option<u64>) {
     let step: u64 = if header.sensor == .Mono { 1 } else { 2 }
     if header.has_missing {
         if masters.flagged.is_empty() { patch.bridge(bfits.plane.nothing_hidden(), step) } else { patch.bridge(masters.flagged[dark ?? 0], step) }

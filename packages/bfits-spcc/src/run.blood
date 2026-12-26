@@ -83,8 +83,9 @@ priv fn calibrate(options: Spcc, base: Config) -> u8 needs { std.sys.Fs, std.sys
     let map = std.sys.Fs.mmap_ro_os(job.input)?
     defer std.ReadMap.close(move map)?
     let file = map.view_of()
-    let header = bfits_bg.read_header(file)?
-    let frame = colour_frame(header, file.len())?
+    let picture = bfits_fits.open_picture(file, bfits_fits.Ask { hdu: options.hdu.clone(), is_whole: options.no_trim }) catch { bfits_fits.Fault { reason } => fail Refusal { reason } }
+    let header = bfits_bg.Header { data_at: picture.pixels_at(), ..bfits_bg.read_header(picture.head)? }
+    let frame = colour_frame(header, picture.pixels_len(file))?
     let curves = curve_folder(options)?
     let optics = optics_from(options, job.sensor, read_curves(curves)?, config)?
     let cache = cache_folder(options)?
@@ -95,10 +96,14 @@ priv fn calibrate(options: Spcc, base: Config) -> u8 needs { std.sys.Fs, std.sys
     let places = guard_paths(job, options, folders, tile_folders(cache, config))?
     let warnings: Vec<Warning> = optics.warnings.clone()
     if filter_card_warning(options, header.cards) is .Some(warning) { warnings.push(warning) }
-    if file.len() - (frame.data_at + frame.data_bytes()) >= bfits_bg.BLOCK_BYTES { say("only the first image of the file is read") }
+    let picture_end = if picture.is_in_place() { frame.data_at + frame.data_bytes() } else { picture.data_end }
+    if picture.index == 0 && file.len() - picture_end >= bfits_bg.BLOCK_BYTES { say("only the first image of the file is read") }
     let workers = bfits_bg.Workers { requested: options.threads, effective: std.num.min(options.threads, std.num.max(std.tasks.Tasks.width(), 1)) }
+    for note in picture.notes { say(note) }
+    let unpacked: Vec<u8> = if picture.is_in_place() { [] } else { picture.unpacked(file, workers.effective) catch { bfits_fits.Fault { reason } => fail Refusal { reason } } }
+    let pixels = if picture.is_in_place() { file } else { unpacked.view_of() }
     let opened = std.sys.Clock.now()
-    let cards = if catalogue is .Some(folder) { solved_cards(file, folder, workers.effective)? } else { header.cards.clone() }
+    let cards = if catalogue is .Some(folder) { solved_cards(picture, pixels, folder, workers.effective)? } else { header.cards.clone() }
     let sky_map = read_position(cards, frame, config)?
     let need = star_need(options, sky_map.square_degrees(), config)?
     let metadata = bfits_bg.kept_metadata(cards)
@@ -108,9 +113,9 @@ priv fn calibrate(options: Spcc, base: Config) -> u8 needs { std.sys.Fs, std.sys
     let haul = gather_stars(sky_map, source, config)?
     if haul.fallback_reason is .Some(reason) { warnings.push(Warning { code: .StarSourceFallback, text: "the star spectra came from ${haul.provider.host(config)}, because $reason" }) }
     let gathered = std.sys.Clock.now()
-    let coverage = bfits_bg.find_coverage(file, frame, bfits_bg.Config {}, workers.effective)
-    let scene = Scene { frame, coverage, full_scale: largest_value(file, frame, config, workers.effective) }
-    let selection = select_stars(file, scene, sky_map, haul.list.stars, optics.responses, config, workers.effective)
+    let coverage = bfits_bg.find_coverage(pixels, frame, bfits_bg.Config {}, workers.effective)
+    let scene = Scene { frame, coverage, full_scale: largest_value(pixels, frame, config, workers.effective) }
+    let selection = select_stars(pixels, scene, sky_map, haul.list.stars, optics.responses, config, workers.effective)
     let faint_fault: Option<str> = .None
     let faint_ns: u64 = 0
     let is_in_place = selection.shows_its_stars()
@@ -119,11 +124,11 @@ priv fn calibrate(options: Spcc, base: Config) -> u8 needs { std.sys.Fs, std.sys
         faint_fault = gather_fainter(sky_map, source, mut haul, selection.used.len() < need.least, config)?
         faint_ns += std.sys.Clock.now() - asked
         if faint_fault.is_some() { break }
-        let deeper = select_stars(file, scene, sky_map, haul.list.stars, optics.responses, config, workers.effective)
+        let deeper = select_stars(pixels, scene, sky_map, haul.list.stars, optics.responses, config, workers.effective)
         if deeper.used.len() > selection.used.len() { selection = deeper }
     }
     if is_in_place && selection.used.len() < need.least && need.least_snr < config.min_snr {
-        let dimmer = select_stars(file, scene, sky_map, haul.list.stars, optics.responses, Config { min_snr: need.least_snr, ..config.clone() }, workers.effective)
+        let dimmer = select_stars(pixels, scene, sky_map, haul.list.stars, optics.responses, Config { min_snr: need.least_snr, ..config.clone() }, workers.effective)
         if dimmer.used.len() > selection.used.len() { selection = dimmer }
     }
     if !haul.is_cache_writable { warnings.push(Warning { code: .CacheNotWritable, text: "the star cache can't be written, so the next run has to download the spectra again" }) }
@@ -138,7 +143,7 @@ priv fn calibrate(options: Spcc, base: Config) -> u8 needs { std.sys.Fs, std.sys
     let gains: [f64; 3] = [red.gain, 1.0, blue.gain]
     let measured = std.sys.Clock.now()
     let is_neutralized = !options.no_bg_neutralize
-    let sky = if is_neutralized { sky_levels(file, frame, scene.coverage, gains, config, workers.effective) } else { Option<SkyLevels>.None }
+    let sky = if is_neutralized { sky_levels(pixels, frame, scene.coverage, gains, config, workers.effective) } else { Option<SkyLevels>.None }
     if is_neutralized && sky.is_none() { fail NoAnswer { reason: "no part of the picture is large and covered enough to measure the sky. --no-bg-neutralize leaves the sky alone" } }
     let pedestal = pedestal_level(cards)
     let recipe = match sky {
@@ -146,7 +151,7 @@ priv fn calibrate(options: Spcc, base: Config) -> u8 needs { std.sys.Fs, std.sys
         .None => Recipe { gains, levels: [pedestal, pedestal, pedestal], target: pedestal },
     }
     let levelled = std.sys.Clock.now()
-    let written = write_result(places.result.path, result_header(metadata, frame, gains, selection.used.len()).view_of(), file, frame, scene.coverage, recipe, places.preview.is_some(), config, workers.effective)?
+    let written = write_result(places.result.path, result_header(metadata, frame, gains, selection.used.len()).view_of(), pixels, frame, scene.coverage, recipe, places.preview.is_some(), config, workers.effective)?
     for warning in warnings { say("warning: ${warning.text}") }
     let is_complete = true
     if places.preview is .Some(place) { is_complete = extra_written(place.label, try write_preview(place.path, written.reduced, frame, config)) && is_complete }

@@ -1,0 +1,206 @@
+namespace bfits.container_tests
+
+const WIDTH: u64 = bfits.night_sky.WIDTH
+const HEIGHT: u64 = bfits.night_sky.HEIGHT
+const BORDER: bfits_fits.Border = bfits_fits.Border { left: 41, top: 6, right: 24, bottom: 11 }
+const FOLDERS: [str; 4] = ["lights", "darks", "flats", "dark-flats"]
+const SHAPES: [Shape; 5] = [.Extension, .Riced, .Zipped, .Framed, .FramedRiced]
+
+@derive(Copy, Eq)
+enum Shape { Extension, Riced, Zipped, Framed, FramedRiced }
+
+struct Said { code: u8, out: str, err: str }
+
+priv fn say(words: Vec<str>) -> Said needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = bfits.run(words)
+        Said { code, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+priv fn is_of_pixels(card: str) -> bool { ["SIMPLE", "BITPIX", "NAXIS", "BZERO"].any { name => card.starts_with(name) } }
+
+priv fn in_extension(plain: bfits_fits.Plain) -> Vec<u8> {
+    let shared: Vec<str> = [card.clone() for card in plain.cards if !is_of_pixels(card)]
+    let own: Vec<str> = [card.clone() for card in plain.cards if is_of_pixels(card)]
+    own.push("INHERIT = T")
+    let noise = bfits_fits.plain_of(["SIMPLE  = T", "BITPIX  = 16", "NAXIS   = 2", "NAXIS1  = 6", "NAXIS2  = 4"], Vec.filled<u8>(48, 1))
+    bfits_fits.joined([bfits_fits.empty_primary(shared), noise.extension("ERR"), bfits_fits.plain_of(own, plain.data).extension("SCI")])
+}
+
+pub fn framed(plain: bfits_fits.Plain) -> bfits_fits.Plain {
+    let wide = plain.framed(BORDER, "TRIMSEC ", [])
+    let cards: Vec<str> = [if card.starts_with("BAYERPAT") { "BAYERPAT= 'GRBG'" } else { card.clone() } for card in wide.cards]
+    bfits_fits.plain_of(cards, wide.data)
+}
+
+priv fn Shape.ending(shape: Shape) -> str { if shape == .Riced || shape == .Zipped || shape == .FramedRiced { ".fz" } else { "" } }
+
+priv fn Shape.file(shape: Shape, plain: bfits_fits.Plain) -> Vec<u8> {
+    match shape {
+        .Extension => in_extension(plain),
+        .Riced => plain.packed("SCI", .Rice),
+        .Zipped => plain.packed("SCI", .Gzip),
+        .Framed => framed(plain).file(),
+        .FramedRiced => framed(plain).packed("SCI", .Rice),
+    }
+}
+
+priv fn Shape.rewrite(shape: Shape, from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError, bfits_fits.Fault, std.Malformed } {
+    std.sys.Fs.make_dir_all(to)?
+    for entry in std.sys.Fs.list(from)? { std.sys.Fs.write("$to/${entry.name}${shape.ending()}", shape.file(bfits_fits.plain_from(std.sys.Fs.read("$from/${entry.name}")?)?))? }
+}
+
+priv fn command(verb: Vec<str>, folder: str, more: Vec<str>) -> Vec<str> {
+    let words = verb.clone()
+    for word in ["$folder/lights", "--darks", "$folder/darks", "--flats", "$folder/flats", "--dark-flats", "$folder/dark-flats"] { words.push(word.clone()) }
+    for word in more { words.push(word.clone()) }
+    words
+}
+
+test "extensions, packed files and overscan give the stack of the plain night, live too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = bfits.stack_tests.night(dir, 4)?
+        let root = night.root.clone()
+        let stack: Vec<str> = ["stack"]
+        let live: Vec<str> = ["livestack", "run"]
+        assert bfits.run(command(stack, root, ["--out", "$root/a.fit", "--preview", "$root/a.png"])) == 0
+        assert bfits.run(command(live, root, ["--out-fits", "$root/b.fit"])) == 0
+        for shape in SHAPES {
+            let other = "$root/other"
+            for folder in FOLDERS { shape.rewrite("$root/$folder", "$other/$folder")? }
+            for more in [["--threads", "4", "--files", "8"], ["--threads", "1", "--files", "1"]] {
+                let words = more.to_vec()
+                for word in ["--out", "$root/c.fit", "--preview", "$root/c.png", "--json", "$root/c.json"] { words.push(word.clone()) }
+                assert bfits.run(command(stack, other, words)) == 0
+                assert std.sys.Fs.read("$root/c.fit")? == std.sys.Fs.read("$root/a.fit")?
+                assert std.sys.Fs.read("$root/c.png")? == std.sys.Fs.read("$root/a.png")?
+            }
+            assert bfits.run(command(live, other, ["--out-fits", "$root/d.fit", "--json", "$root/d.json"])) == 0
+            assert std.sys.Fs.read("$root/d.fit")? == std.sys.Fs.read("$root/b.fit")?
+            for name in ["c", "d"] {
+                let report = std.sys.Fs.read_text("$root/$name.json")?
+                assert report.contains("TRIMSEC is read: columns 42 to 681, rows 7 to 518") == (shape == .Framed || shape == .FramedRiced)
+                assert report.contains("HDU 2 (SCI) is read") == (shape == .Extension)
+            }
+            std.sys.Fs.remove_tree(other)?
+        }
+    }
+}
+
+priv fn as_floats(plain: bfits_fits.Plain) -> bfits_fits.Plain {
+    let cards: Vec<str> = [if card.starts_with("BITPIX") { "BITPIX  = -32" } else { card.clone() } for card in plain.cards if !card.starts_with("BZERO")]
+    let data = std.bytes.Bytes.new()
+    for i in 0..plain.data.len() / 2 { data.push_u32_be((std.bytes.load_u16_be(plain.data, i * 2) ^ 0x8000).to_f32().to_bits()) }
+    bfits_fits.plain_of(cards, data.view_of())
+}
+
+test "packed 32-bit float lights are measured and stacked like the plain ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = bfits.stack_tests.night(dir, 3)?.root.clone()
+        for folder in ["plain", "riced", "zipped", "framed"] { std.sys.Fs.make_dir_all("$root/$folder")? }
+        for entry in std.sys.Fs.list("$root/lights")? {
+            let name = entry.name.clone()
+            let floats = as_floats(bfits_fits.plain_from(std.sys.Fs.read("$root/lights/$name")?)?)
+            std.sys.Fs.write("$root/plain/$name", floats.file())?
+            std.sys.Fs.write("$root/riced/$name.fz", floats.packed("SCI", .Rice))?
+            std.sys.Fs.write("$root/zipped/$name.fz", floats.packed("SCI", .Gzip))?
+            std.sys.Fs.write("$root/framed/$name.fz", framed(floats).packed("SCI", .Rice))?
+        }
+        let first = std.sys.Fs.list("$root/lights")?[0].name.clone()
+        let expected = say(["analyze", "$root/plain/$first", "--preview", "$root/plain.png", "--list-stars"])?
+        assert expected.code == 0 && expected.out.contains("\"starList\"")
+        assert bfits.run(["stack", "$root/plain", "--out", "$root/plain.fit"]) == 0
+        assert bfits.run(["livestack", "run", "$root/plain", "--out-fits", "$root/plain-live.fit"]) == 0
+        for folder in ["riced", "zipped", "framed"] {
+            let found = say(["analyze", "$root/$folder/$first.fz", "--preview", "$root/found.png", "--list-stars"])?
+            assert found.code == 0 && (found.out == expected.out) == (folder != "framed")
+            assert std.sys.Fs.read("$root/found.png")? == std.sys.Fs.read("$root/plain.png")?
+            assert bfits.run(["stack", "$root/$folder", "--out", "$root/found.fit"]) == 0
+            assert std.sys.Fs.read("$root/found.fit")? == std.sys.Fs.read("$root/plain.fit")?
+            assert bfits.run(["livestack", "run", "$root/$folder", "--out-fits", "$root/found-live.fit"]) == 0
+            assert std.sys.Fs.read("$root/found-live.fit")? == std.sys.Fs.read("$root/plain-live.fit")?
+        }
+    }
+}
+
+test "one frame is measured and drawn alike in every container, and --hdu and --no-trim change what is read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = bfits.stack_tests.night(dir, 1)?
+        let root = night.root.clone()
+        let plain = bfits_fits.plain_from(std.sys.Fs.read(night.lights[0])?)?
+        let expected = say(["analyze", night.lights[0].clone(), "--preview", "$root/plain.png"])?
+        assert expected.code == 0 && !expected.out.contains("notes")
+        let shared = expected.out.trim()[0..expected.out.trim().len() - 1].clone()
+        for shape in SHAPES {
+            let path = "$root/one.fits${shape.ending()}"
+            std.sys.Fs.write(path, shape.file(plain))?
+            let found = say(["analyze", path.clone(), "--preview", "$root/one.png"])?
+            assert found.code == 0 && found.out.starts_with(shared)
+            assert found.out.contains("\"notes\"") == (shape != .Riced && shape != .Zipped)
+            assert std.sys.Fs.read("$root/one.png")? == std.sys.Fs.read("$root/plain.png")?
+            assert say(["preview", path.clone(), "--out", "$root/two.png"])?.code == 0
+            assert std.sys.Fs.read("$root/two.png")? == std.sys.Fs.read("$root/plain.png")?
+            assert say(["preview", path.clone(), "--no-trim", "--out", "$root/whole.png"])?.code == 0
+            assert (std.sys.Fs.read("$root/whole.png")? == std.sys.Fs.read("$root/plain.png")?) == (shape != .Framed && shape != .FramedRiced)
+        }
+        std.sys.Fs.write("$root/many.fits", in_extension(plain))?
+        for asked in ["sci", "2"] { assert say(["analyze", "$root/many.fits", "--hdu", asked.clone()])?.out.trim().starts_with(shared) }
+        for asked in ["7", "CAT", "0"] {
+            for verb in ["analyze", "preview"] {
+                let refused = say([verb.clone(), "$root/many.fits", "--hdu", asked.clone(), if verb == "preview" { "--out" } else { "--preview" }, "$root/none.png"])?
+                assert refused.code == 2 && refused.err.contains(if asked == "0" { "holds no picture" } else { "no such HDU. Pictures are in HDU 1 (ERR), HDU 2 (SCI)" })
+                assert !std.sys.Fs.exists("$root/none.png")?
+            }
+        }
+        assert say(["batch", "$root/many.fits", "--out", "$root/out"])?.err.contains("note many.fits: the picture in HDU 2 (SCI) is read")
+    }
+}
+
+test "a cut or spoiled packed light is left out by name, and one alone is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = bfits.stack_tests.night(dir, 2)?
+        let root = night.root.clone()
+        let packed = bfits_fits.plain_from(std.sys.Fs.read(night.lights[0])?)?.packed("SCI", .Rice)
+        std.sys.Fs.write("$root/lights/cut.fits.fz", packed[0..packed.len() / 2].to_vec())?
+        let ways: Vec<Vec<str>> = [["stack", "$root/lights", "--json", "$root/a.json", "--out", "$root/a.fit"], ["livestack", "run", "$root/lights", "--json", "$root/a.json"]]
+        for way in ways {
+            assert bfits.run(way) == 0
+            let report = std.sys.Fs.read_text("$root/a.json")?
+            assert report.contains("cut.fits.fz") && report.contains("\"unreadable\"")
+        }
+        let spoiled = packed.clone()
+        let middle = packed.len() / 2 - packed.len() / 2 % 80
+        for i in 0u64..4000 { spoiled[middle + i] = 0 }
+        std.sys.Fs.write("$root/lights/cut.fits.fz", spoiled)?
+        assert bfits.run(["stack", "$root/lights", "--out", "$root/b.fit", "--json", "$root/b.json"]) == 0
+        assert std.sys.Fs.read("$root/b.fit")? == std.sys.Fs.read("$root/a.fit")? && std.sys.Fs.read_text("$root/b.json")?.contains("\"unreadable\"")
+        std.sys.Fs.write("$root/lights/cut.fits.fz", packed[0..packed.len() / 2].to_vec())?
+        let alone = say(["analyze", "$root/lights/cut.fits.fz"])?
+        assert alone.code == 2 && alone.err.contains("the file ends before its last pixel")
+    }
+}
+
+test "transforms measured on trimmed lights are not used for whole ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = bfits.stack_tests.night(dir, 3)?.root.clone()
+        Shape.Framed.rewrite("$root/lights", "$root/wide")?
+        assert bfits.run(["stack", "$root/wide", "--out", "$root/a.fit", "--save-transforms", "$root/t.json"]) == 0
+        assert bfits.run(["stack", "$root/wide", "--out", "$root/b.fit", "--load-transforms", "$root/t.json", "--json", "$root/b.json"]) == 0
+        assert std.sys.Fs.read("$root/a.fit")? == std.sys.Fs.read("$root/b.fit")? && !std.sys.Fs.read_text("$root/b.json")?.contains("not used")
+        assert bfits.run(["stack", "$root/wide", "--no-trim", "--out", "$root/c.fit", "--load-transforms", "$root/t.json", "--json", "$root/c.json"]) == 0
+        assert std.sys.Fs.read_text("$root/c.json")?.contains("not used")
+        let whole = bfits.night_sky.read("$root/c.fit")?
+        assert whole.value("NAXIS1") == "${WIDTH + BORDER.left + BORDER.right}" && whole.value("NAXIS2") == "${HEIGHT + BORDER.top + BORDER.bottom}"
+    }
+}

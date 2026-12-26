@@ -42,9 +42,9 @@ priv fn request_of(asked: Asked) -> bfits.sets.Request needs { std.sys.Fs } fail
     }
 }
 
-priv fn night(asked: Asked) -> bfits.sets.Night needs { std.sys.Fs } fails { bfits.paths.Refusal, bfits.sets.Broken } { bfits.sets.arrange(request_of(asked)?)? }
+priv fn night(asked: Asked) -> bfits.sets.Night needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken } { bfits.sets.arrange(request_of(asked)?)? }
 
-priv fn refusal(asked: Asked) -> str needs { std.sys.Fs } {
+priv fn refusal(asked: Asked) -> str needs { std.sys.Fs, std.tasks.Tasks } {
     try {
         night(asked)?
         "accepted"
@@ -55,7 +55,7 @@ priv fn refusal(asked: Asked) -> str needs { std.sys.Fs } {
 }
 
 test "each light gets the darks nearest its temperature and the rest are left out" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         for i in 0..3 { write(dir, "darks/cold$i.fits", frame("Dark Frame", 60.0, -10.0))? }
@@ -87,7 +87,7 @@ test "each light gets the darks nearest its temperature and the rest are left ou
 }
 
 test "dark-flats follow the flats' exposure and temperature, not their filter" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let light = frame("Light Frame", 60.0, -10.0)
@@ -135,7 +135,7 @@ test "dark-flats follow the flats' exposure and temperature, not their filter" {
 }
 
 test "lights of two targets or two filters are refused" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let one = frame("Light Frame", 60.0, -10.0)
@@ -162,7 +162,7 @@ priv fn carded(kind: str, exposure: f64, cards: Vec<str>) -> Labelled {
 }
 
 test "lights without a filter take labelled flats only when filters are ignored" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
@@ -191,7 +191,7 @@ test "lights without a filter take labelled flats only when filters are ignored"
 }
 
 test "ignoring filters allows mixed lights but still one target and one flat exposure" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let a = write(dir, "a.fits", carded("Light Frame", 60.0, ["OBJECT  = 'One'"]))?
@@ -214,7 +214,7 @@ test "ignoring filters allows mixed lights but still one target and one flat exp
 }
 
 test "lights from another setup and unreadable lights are set aside" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let plain = frame("Light Frame", 60.0, -10.0)
@@ -241,7 +241,7 @@ test "lights from another setup and unreadable lights are set aside" {
 }
 
 test "frames keep the order of the arguments and count once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let one = frame("Light Frame", 60.0, -10.0)
@@ -283,7 +283,7 @@ priv fn bare(dir: std.r#test.TempDir, name: str, kind: str, more: Vec<str>) -> s
     path
 }
 
-priv fn paired(dir: std.r#test.TempDir, light: Vec<str>, dark: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn paired(dir: std.r#test.TempDir, light: Vec<str>, dark: Vec<str>) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let asked = only([bare(dir, "light.fits", "Light", light)?])
     asked.darks = [bare(dir, "dark.fits", "Dark", dark)?]
     try { std.text.join(night(asked)?.notes, "; ") } catch {
@@ -293,7 +293,7 @@ priv fn paired(dir: std.r#test.TempDir, light: Vec<str>, dark: Vec<str>) -> str 
 }
 
 test "EXPOSURE and ISO are read when EXPTIME and GAIN are missing" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         assert paired(dir, ["EXPOSURE= 60"], ["EXPTIME = 60"])? == ""
@@ -306,7 +306,7 @@ test "EXPOSURE and ISO are read when EXPTIME and GAIN are missing" {
 }
 
 test "a missing OFFSET or temperature does not keep darks from their lights, a differing one does" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let unchecked = "CCD-TEMP is missing from the lights or from their darks; their temperatures were not compared"
@@ -321,7 +321,7 @@ test "a missing OFFSET or temperature does not keep darks from their lights, a d
 }
 
 test "only cameras without a cooler take darks from further away" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         assert paired(dir, ["EXPTIME = 60", "CCD-TEMP= 22"], ["EXPTIME = 60", "CCD-TEMP= 14"])? == "the camera seems to have no cooler; darks up to 8 C away were used for 1 of the lights"
@@ -334,22 +334,22 @@ test "only cameras without a cooler take darks from further away" {
     }
 }
 
-priv fn dark_names(asked: Asked) -> Vec<str> needs { std.sys.Fs } fails { bfits.paths.Refusal, bfits.sets.Broken } {
+priv fn dark_names(asked: Asked) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken } {
     let plan = night(asked)?
     let .Some(group) = plan.lights[0].dark else { return [] }
     [shot.name.clone() for shot in plan.darks[group].shots]
 }
 
-priv fn live_dark_names(asked: Asked) -> Vec<str> needs { std.sys.Fs } fails { bfits.paths.Refusal, bfits.sets.Broken, std.sys.IoError } {
+priv fn live_dark_names(asked: Asked) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken, std.sys.IoError } {
     let request = request_of(asked)?
-    let .Some(shot) = bfits.sets.look_at(asked.lights[0], std.sys.Fs.read(asked.lights[0])?).shot else { return [] }
+    let .Some(shot) = bfits.sets.look_at(asked.lights[0], std.sys.Fs.read(asked.lights[0])?, request.reading).shot else { return [] }
     let darks = bfits.sets.library(request, shot)?.darks
     let .Some(group) = bfits.sets.matching_dark(darks, shot, request.tolerance()) else { return [] }
     [one.name.clone() for one in darks[group].shots]
 }
 
 test "a dark with a measured temperature wins over one without, which stays the fallback" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
@@ -371,7 +371,7 @@ test "a dark with a measured temperature wins over one without, which stays the 
 }
 
 test "dark-flats with a measured temperature are not mixed with ones without" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
@@ -387,7 +387,7 @@ test "dark-flats with a measured temperature are not mixed with ones without" {
 }
 
 test "darks of two offsets are never averaged for a light without OFFSET" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
@@ -411,7 +411,7 @@ test "darks of two offsets are never averaged for a light without OFFSET" {
 }
 
 test "flats, dark-flats and bias keep to one offset, the flats' own when there is one" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()

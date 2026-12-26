@@ -1,6 +1,8 @@
 namespace bfits_fits
 
 pub const RESTART_PIXELS: u64 = 256
+const RESTART_BYTES: u64 = 8
+const DECODED_BYTES: u64 = 4
 
 pub struct Restarts {
     per_tile: u64
@@ -17,6 +19,18 @@ pub struct RowReader {
 pub fn RowReader.new() -> RowReader { RowReader { band: [], cell: [], scratch: Scratch { values: [], bytes: [] }, held: .None } }
 
 priv fn Tiles.can_restart(tiles: Tiles) -> bool { tiles.method is .Rice && tiles.tile[1] == 1 && tiles.tile[2] == 1 }
+
+pub fn Picture.restart_bytes(picture: Picture) -> u64 {
+    let .Some(tiles) = picture.tiles else { return 0 }
+    if tiles.can_restart() { (tiles.tile[0] - 1) / RESTART_PIXELS * tiles.count() * RESTART_BYTES } else { 0 }
+}
+
+pub fn Picture.reader_bytes(picture: Picture) -> u64 {
+    let .Some(tiles) = picture.tiles else { return 0 }
+    if tiles.can_restart() { return tiles.tile[0] * DECODED_BYTES }
+    let cell = tiles.tile[0] * tiles.tile[1] * tiles.tile[2]
+    tiles.sides[0] * tiles.tile[1] * tiles.sample_bytes + cell * (tiles.sample_bytes + 2 * DECODED_BYTES)
+}
 
 pub fn Picture.restarts(picture: Picture, file: [u8], workers: u64) -> Option<Restarts> needs { std.tasks.Tasks } fails { Fault } {
     let .Some(tiles) = picture.tiles else { return .None }

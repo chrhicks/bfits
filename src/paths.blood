@@ -16,11 +16,16 @@ pub struct Wanted {
 }
 
 const FITS_ENDINGS: [str; 3] = [".fits", ".fit", ".fts"]
+const PACKED_ENDING: str = ".fz"
 
 pub fn is_fits(path: str) -> bool {
     let folded = bfits.fits.upper(path)
     FITS_ENDINGS.any { ending => folded.ends_with(bfits.fits.upper(ending)) }
 }
+
+pub fn is_frame(path: str) -> bool { is_fits(unpacked_name(path)) }
+
+priv fn unpacked_name(path: str) -> str { if bfits.fits.upper(path).ends_with(bfits.fits.upper(PACKED_ENDING)) { path[0..path.len() - PACKED_ENDING.len()].clone() } else { path.clone() } }
 
 struct Guard {
     trees: Vec<str>
@@ -37,7 +42,7 @@ pub fn plan_batch(inputs: Vec<str>, out: str, wanted: Wanted) -> Vec<Item> needs
     let guard = Guard { trees: [], files: Set.new(), outputs: Set.new() }
     let found: Vec<Found> = []
     for input in inputs { gather(input, mut guard, mut found)? }
-    if found.is_empty() { fail Refusal { reason: "no .fits, .fit or .fts files in the given paths" } }
+    if found.is_empty() { fail Refusal { reason: "no .fits, .fit or .fts files in the given paths, packed as .fz or not" } }
     if guard.holds(canonical(out)?) { fail Refusal { reason: "--out $out is inside an input directory" } }
     let items: Vec<Item> = []
     for frame in move found {
@@ -104,8 +109,12 @@ priv fn files_under(folder: str) -> Vec<Found> needs { std.sys.Fs } fails { Refu
     }
     if !walk.skipped.is_empty() { fail Refusal { reason: "cannot list ${walk.skipped[0]}" } }
     let inside: Vec<Found> = []
+    let files = Set.new<str>()
+    for entry in walk.entries { if !entry.is_dir { files.insert(entry.path.clone()) } }
     for entry in walk.entries {
-        if !entry.is_dir && is_fits(entry.path) {
+        let plain = unpacked_name(entry.path)
+        let has_plain_twin = plain != entry.path && files.contains(plain)
+        if !entry.is_dir && is_frame(entry.path) && !has_plain_twin {
             inside.push(Found { input: entry.path.clone(), name: std.path.relative(folder, entry.path) })
         }
     }
@@ -202,14 +211,14 @@ priv fn is_foreign(path: str) -> bool needs { std.sys.Fs } fails { Refusal } {
     } catch {
         std.sys.IoError { kind, .. } => fail Refusal { reason: "cannot read $path: $kind" }
     }
-    let program = try { bfits.fits.text(start.view_of(), "PROGRAM")? } catch { bfits.fits.Refusal.Invalid { .. } | bfits.fits.Refusal.Missing { .. } | bfits.fits.Refusal.NotFits | bfits.fits.Refusal.Truncated | bfits.fits.Refusal.Unsupported { .. } | bfits.fits.Refusal.NegativePixels | bfits.fits.Refusal.BlankPixels | bfits.fits.Refusal.NothingFinite | bfits.fits.Refusal.TooBright => .None }
+    let program = try { bfits.fits.text(start.view_of(), "PROGRAM")? } catch { bfits.fits.Refusal.Invalid { .. } | bfits.fits.Refusal.Missing { .. } | bfits.fits.Refusal.NotFits | bfits.fits.Refusal.Truncated | bfits.fits.Refusal.Unsupported { .. } | bfits.fits.Refusal.NegativePixels | bfits.fits.Refusal.BlankPixels | bfits.fits.Refusal.NothingFinite | bfits.fits.Refusal.TooBright | bfits.fits.Refusal.Container { .. } => .None }
     !(program ?? "").starts_with("bfits ")
 }
 
 priv fn is_preview_of_a_frame(path: str) -> bool needs { std.sys.Fs } fails { Refusal } {
     if !path.ends_with(".png") { return false }
     let frame: view str = path[0..path.len() - 4]
-    if !is_fits(frame) { return false }
+    if !is_frame(frame.to_owned()) { return false }
     try { std.sys.Fs.exists(frame.to_owned())? } catch {
         std.sys.IoError { kind, .. } => fail Refusal { reason: "cannot read $frame: $kind" }
     }

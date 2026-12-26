@@ -11,6 +11,7 @@ pub fn analyze(args: bfits.Analyze) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         stars: if args.no_stars { .None } else { .Some(limits) },
         preview: if args.preview.is_some() { .Some(tone) } else { .None },
         threads: bfits.options.at_least_one("--threads", args.threads)?,
+        ask: bfits_fits.Ask { hdu: args.hdu.clone(), is_whole: args.no_trim },
     }
     let outputs: Vec<str> = []
     if args.preview is .Some(path) { outputs.push(path.clone()) }
@@ -26,6 +27,7 @@ pub fn preview(args: bfits.Preview) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         stars: .None,
         preview: .Some(bfits.options.tone(args.bin, args.black_sigmas, args.target)?),
         threads: bfits.options.at_least_one("--threads", args.threads)?,
+        ask: bfits_fits.Ask { hdu: args.hdu.clone(), is_whole: args.no_trim },
     }
     protect(args.file, [args.out.clone()])?
     single(args.file, job, Targets { stats: .None, preview: .Some(args.out.clone()), print: false, list_stars: false }, args.benchmark)
@@ -37,7 +39,8 @@ priv fn protect(input: str, outputs: Vec<str>) needs { std.sys.Fs } fails { cli.
 
 priv fn single(file: str, job: bfits.frame.Job, targets: Targets, benchmark: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     match attempt(file, job, targets, benchmark) {
-        .Done { timing } => {
+        .Done { timing, notes } => {
+            for note in notes { std.sys.Stdio.eprintln("bfits: $file: $note") }
             if timing is .Some(line) { std.sys.Stdio.eprintln(line) }
             0
         }
@@ -56,7 +59,7 @@ struct Targets {
 }
 
 enum Outcome {
-    Done { timing: Option<str> }
+    Done { timing: Option<str>, notes: Vec<str> }
     Failed { reason: str, is_refused: bool }
 }
 
@@ -67,12 +70,12 @@ priv fn attempt(file: str, job: bfits.frame.Job, targets: Targets, benchmark: bo
             if product.png is .Some(png) { store(path, png)? }
         }
         if product.stats is .Some(stats) {
-            let line = "${bfits.report.json(stats, targets.list_stars)?}\n"
+            let line = "${bfits.report.json(stats, targets.list_stars, product.notes)?}\n"
             if targets.stats is .Some(path) { store(path, line)? }
             if targets.print { std.sys.Stdio.write_out(line)? }
         }
         product.watch.lap("write")
-        Outcome.Done(if benchmark { .Some(product.watch.json(file)?) } else { .None })
+        Outcome.Done { timing: if benchmark { .Some(product.watch.json(file)?) } else { .None }, notes: product.notes }
     } catch {
         std.sys.IoError { kind, path } => Outcome.Failed { reason: "cannot write $path: $kind", is_refused: false },
         std.json.Bad { .. } => Outcome.Failed { reason: "cannot encode the result", is_refused: false },
@@ -105,6 +108,7 @@ pub fn batch(args: bfits.Batch) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tas
         stars: if args.no_stars || args.no_stats { .None } else { .Some(limits) },
         preview: if args.no_preview { .None } else { .Some(tone) },
         threads: bfits.options.at_least_one("--threads", args.threads)?,
+        ask: bfits_fits.Ask { hdu: args.hdu.clone(), is_whole: args.no_trim },
     }
     let wanted = bfits.paths.Wanted { stats: !args.no_stats, previews: !args.no_preview }
     let items = try { bfits.paths.plan_batch(args.paths, args.out, wanted)? } catch {
@@ -137,7 +141,10 @@ priv fn one_of_many(item: bfits.paths.Item, index: u64, job: bfits.frame.Job, li
         .Failed { is_refused, .. } => if is_refused { REFUSED } else { FAILED },
     }
     let line = match move outcome {
-        .Done { timing } => match move timing { .Some(times) => times, .None => "ok ${item.name}" },
+        .Done { timing, notes } => {
+            let last = match move timing { .Some(times) => times, .None => "ok ${item.name}" }
+            "${std.text.join(["note ${item.name}: $note\n" for note in notes], "")}$last"
+        }
         .Failed { reason, .. } => "failed ${item.name}: $reason",
     }
     progress.with { mut p => p.finish(index, line.clone()) }

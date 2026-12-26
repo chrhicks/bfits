@@ -2,9 +2,9 @@ namespace bfits_spcc
 
 /// Give a colour stack true colours, from the Gaia spectra of its own stars.
 @derive(cli.Command)
-@cli.Command(name: "bfits-spcc", version: "0.8.0")
+@cli.Command(name: "bfits-spcc", version: "1.0.0")
 pub struct Spcc {
-    @cli.Command(positional: true, help: "Colour stack: 32-bit float FITS with 3 planes and a sky position")
+    @cli.Command(positional: true, help: "Colour stack: 32-bit float FITS or .fits.fz with 3 planes and a sky position")
     input: Option<std.path.OsPath>,
     @cli.Command(help: "Sensor name in the curve folder, such as \"Sony IMX571\"", value_name: "NAME")
     sensor: Option<str>,
@@ -50,6 +50,10 @@ pub struct Spcc {
     solve: bool,
     @cli.Command(help: "With --solve: folder with the 1476 star catalogue files d05_*.1476. BFITS_CATALOG is used if absent", value_name: "DIR", section: "Position options")
     catalog: Option<std.path.OsPath>,
+    @cli.Command(help: "Read this picture of a file with several: its number, 0 for the first part, or its EXTNAME. If absent, the first part if it holds a picture, else SCI, else the first picture", value_name: "SPEC", section: "Picture options")
+    hdu: Option<str>,
+    @cli.Command(help: "Read the whole picture. If absent, only the part named by TRIMSEC or DATASEC in the header is read", section: "Picture options")
+    no_trim: bool,
     @cli.Command(help: "Print the sensor names in the curve folder, each with [OSC] or [MONO]", section: "Lists")
     list_sensors: bool,
     @cli.Command(help: "Print the filter names in the curve folder", section: "Lists")

@@ -60,6 +60,7 @@ pub struct Settings {
     pub stars: bfits.stars.Limits
     pub rules: bfits.cal.Rules
     pub temperature_tolerance: f64
+    pub ask: bfits_fits.Ask = bfits_fits.Ask {}
 }
 
 pub struct Identities {
@@ -101,8 +102,13 @@ size ${night.header.width} ${night.header.height} ${night.header.bottom_up}
 stars ${limits.snr} ${limits.saturation} ${limits.hot_fraction}
 calibration ${rules.limits.low} ${rules.limits.high} ${rules.hot_sigma} ${settings.temperature_tolerance}
 flats ${set_id(night.flats, threads)?}
-offset $offset"
+offset $offset${asked(settings.ask)}"
     Identities { settings: digest(text), lights, darks }
+}
+
+priv fn asked(ask: bfits_fits.Ask) -> str {
+    if ask.hdu.is_none() && !ask.is_whole { return "" }
+    "\npicture ${ask.is_whole} ${ask.hdu ?? ""}"
 }
 
 priv fn light_id(light: bfits.sets.Light) -> Option<str> needs { std.sys.Fs } {

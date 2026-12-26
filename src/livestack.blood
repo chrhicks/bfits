@@ -23,6 +23,8 @@ struct Options {
     black_sigmas: f64
     target: f64
     threads: u64
+    hdu: Option<str>
+    no_trim: bool
 }
 
 struct Piece { area: bfits.live_render.Box, path: str }
@@ -35,12 +37,12 @@ struct Results {
 }
 
 pub fn serve(args: bfits.LiveServe) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { cli.Usage } {
-    let options = Options { accumulate_bin: args.accumulate_bin, warp: args.warp.clone(), darks: args.darks.clone(), flats: args.flats.clone(), dark_flats: args.dark_flats.clone(), bias: args.bias.clone(), ignore_filter: args.ignore_filter, dark_temp_tolerance: args.dark_temp_tolerance, uncooled_temp_tolerance: args.uncooled_temp_tolerance, hot_sigma: args.hot_sigma, cal_sigma_low: args.cal_sigma_low, cal_sigma_high: args.cal_sigma_high, lone_sigma: args.lone_sigma, lone_beside: args.lone_beside, lone_beside_sigma: args.lone_beside_sigma, max_rms: args.max_rms, snr: args.snr, saturation: args.saturation, hot_fraction: args.hot_fraction, black_sigmas: args.black_sigmas, target: args.target, threads: args.threads }
+    let options = Options { accumulate_bin: args.accumulate_bin, warp: args.warp.clone(), darks: args.darks.clone(), flats: args.flats.clone(), dark_flats: args.dark_flats.clone(), bias: args.bias.clone(), ignore_filter: args.ignore_filter, dark_temp_tolerance: args.dark_temp_tolerance, uncooled_temp_tolerance: args.uncooled_temp_tolerance, hot_sigma: args.hot_sigma, cal_sigma_low: args.cal_sigma_low, cal_sigma_high: args.cal_sigma_high, lone_sigma: args.lone_sigma, lone_beside: args.lone_beside, lone_beside_sigma: args.lone_beside_sigma, max_rms: args.max_rms, snr: args.snr, saturation: args.saturation, hot_fraction: args.hot_fraction, black_sigmas: args.black_sigmas, target: args.target, threads: args.threads, hdu: args.hdu.clone(), no_trim: args.no_trim }
     bfits.live_serve.run(session(options)?)
 }
 
 pub fn run(args: bfits.LiveRun) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { cli.Usage } {
-    let options = Options { accumulate_bin: args.accumulate_bin, warp: args.warp.clone(), darks: args.darks.clone(), flats: args.flats.clone(), dark_flats: args.dark_flats.clone(), bias: args.bias.clone(), ignore_filter: args.ignore_filter, dark_temp_tolerance: args.dark_temp_tolerance, uncooled_temp_tolerance: args.uncooled_temp_tolerance, hot_sigma: args.hot_sigma, cal_sigma_low: args.cal_sigma_low, cal_sigma_high: args.cal_sigma_high, lone_sigma: args.lone_sigma, lone_beside: args.lone_beside, lone_beside_sigma: args.lone_beside_sigma, max_rms: args.max_rms, snr: args.snr, saturation: args.saturation, hot_fraction: args.hot_fraction, black_sigmas: args.black_sigmas, target: args.target, threads: args.threads }
+    let options = Options { accumulate_bin: args.accumulate_bin, warp: args.warp.clone(), darks: args.darks.clone(), flats: args.flats.clone(), dark_flats: args.dark_flats.clone(), bias: args.bias.clone(), ignore_filter: args.ignore_filter, dark_temp_tolerance: args.dark_temp_tolerance, uncooled_temp_tolerance: args.uncooled_temp_tolerance, hot_sigma: args.hot_sigma, cal_sigma_low: args.cal_sigma_low, cal_sigma_high: args.cal_sigma_high, lone_sigma: args.lone_sigma, lone_beside: args.lone_beside, lone_beside_sigma: args.lone_beside_sigma, max_rms: args.max_rms, snr: args.snr, saturation: args.saturation, hot_fraction: args.hot_fraction, black_sigmas: args.black_sigmas, target: args.target, threads: args.threads, hdu: args.hdu.clone(), no_trim: args.no_trim }
     let start = std.perf.now_ns()
     if args.lights.is_empty() { fail cli.refuse("no lights given") }
     if args.bin < 1 || args.bin > 8 { fail cli.refuse("--bin must be 1 to 8") }
@@ -121,6 +123,7 @@ priv fn calibration(options: Options) -> bfits.sets.Request needs { std.sys.Fs }
         temperature_tolerance: bfits.options.not_negative("--dark-temp-tolerance", options.dark_temp_tolerance)?,
         ignore_filter: options.ignore_filter,
         uncooled_tolerance: bfits.options.not_negative("--uncooled-temp-tolerance", options.uncooled_temp_tolerance)?,
+        reading: bfits.source.Reading { ask: bfits_fits.Ask { hdu: options.hdu.clone(), is_whole: options.no_trim }, threads: options.threads },
     }
 }
 
