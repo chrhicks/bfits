@@ -1,0 +1,171 @@
+namespace bfits_fits
+
+const EVERY_PLACE: u64 = 37
+
+priv fn Coded.file(coded: Coded) -> Vec<u8> fails { std.Malformed } {
+    let cards: Vec<str> = ["XTENSION= 'BINTABLE'", "BITPIX  = 8", "NAXIS   = 2", "GCOUNT  = 1"]
+    for card in coded.cards { cards.push(card.clone()) }
+    joined([empty_primary([]), made_part(cards, std.enc.hex_decode_vec(coded.data)?)])
+}
+
+priv fn made_value(x: i64, y: i64) -> i64 { 1000 + 3 * x - 7 * y + (x * x * 5 + y * 11) % 13 }
+
+priv fn whole_at(pixels: [u8], at: u64, bytes: u64) -> i64 {
+    match bytes {
+        1 => pixels[at].to_i64(),
+        2 => std.bytes.load_u16_be(pixels, at * 2).to_i16().to_i64(),
+        _ => std.bytes.load_u32_be(pixels, at * 4).to_i32().to_i64(),
+    }
+}
+
+priv fn shows_formula(file: [u8], value: (i64) -> i64) -> bool needs { std.tasks.Tasks } fails { Fault } {
+    let picture = open_picture(file, Ask {})?
+    let pixels = picture.unpacked(file, 3)?
+    for y in 0..picture.height {
+        for x in 0..picture.width {
+            if whole_at(pixels, y * picture.width + x, picture.sample_bytes) != value(made_value(x.to_i64(), y.to_i64())) { return false }
+        }
+    }
+    pixels == picture.unpacked(file, 1)?
+}
+
+test "each way of packing gives the pixels another program packed" {
+    provide { std.tasks.PoolTasks } {
+        for sample in [rice_1_sample(), gzip_1_sample(), gzip_2_sample(), nocompress_sample(), wide_sample()] { assert shows_formula(sample.file()?) { v => v }? }
+        assert shows_formula(bytes_sample().file()?) { v => v % 251 }?
+        assert shows_formula(long_ints_sample().file()?) { v => v * 70000 }?
+    }
+}
+
+test "scaled float tiles match another program to the last bit, across the end of the dither numbers" {
+    provide { std.tasks.PoolTasks } {
+        for sample in [dither_1_sample(), dither_2_sample(), lossless_sample()] {
+            let file = sample.file()?
+            let pixels = open_picture(file, Ask {})?.unpacked(file, 2)?
+            assert pixels == std.enc.hex_decode_vec(sample.pixels)?
+            assert std.f32.from_bits(std.bytes.load_u32_be(pixels, (2 * 20 + 5) * 4)).is_nan()
+        }
+        let exact = dither_2_sample().file()?
+        assert std.bytes.load_u32_be(open_picture(exact, Ask {})?.unpacked(exact, 1)?, (20 + 3) * 4) == 0
+    }
+}
+
+test "the dither numbers end on the seed the FITS standard gives" {
+    assert DITHER[9999] == (1043618065.0f64 / LEHMER_MODULUS.to_f64()).to_f32()
+    let walk = tile_walk(9999, 9999).skip(25000)
+    let slow = tile_walk(9999, 9999)
+    for _ in 0..25000 { slow = slow.skip(1) }
+    assert walk.seed == slow.seed && walk.next == slow.next
+}
+
+priv fn reads_agree(file: [u8], ask: Ask, uses_restarts: bool) -> bool needs { std.tasks.Tasks } fails { Fault } {
+    let picture = open_picture(file, ask)?
+    let pixels = picture.unpacked(file, 2)?
+    let restarts = if uses_restarts { picture.restarts(file, 2)? } else { Option<Restarts>.None }
+    let reader = RowReader.new()
+    for plane in 0..picture.planes {
+        for back in 0..picture.height {
+            let row = picture.height - 1 - back
+            let line = (plane * picture.height + row) * picture.row_bytes()
+            let first: u64 = 0
+            while first < picture.width {
+                let count = std.num.min(picture.width - first, first % 90 + 1)
+                let part = Vec.filled<u8>(count * picture.sample_bytes, 0)
+                reader.read(file, picture, restarts, plane, row, first, mut part)?
+                if part != pixels[line + first * picture.sample_bytes..line + (first + count) * picture.sample_bytes] { return false }
+                first += EVERY_PLACE
+            }
+        }
+    }
+    true
+}
+
+test "any part of any row reads the same with and without restart points" {
+    provide { std.tasks.PoolTasks } {
+        let samples = [rice_1_sample(), gzip_2_sample(), nocompress_sample(), wide_sample(), bytes_sample(), dither_1_sample(), dither_2_sample()]
+        for sample in samples {
+            for uses_restarts in [false, true] { assert reads_agree(sample.file()?, Ask {}, uses_restarts)? }
+        }
+        let wide = wide_sample().file()?
+        let .Some(restarts) = open_picture(wide, Ask {})?.restarts(wide, 1)? else { fail Fault { reason: "no restart points" } }
+        assert restarts.per_tile == 2 && restarts.points.len() == 4
+        let tall = rice_1_sample().file()?
+        assert open_picture(tall, Ask {})?.restarts(tall, 1)?.is_none()
+    }
+}
+
+test "a trimmed read is the same part of the whole picture, packed or not" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = []
+        for i in 0..180 { data.push(i.to_u8()) }
+        let plain = plain_of(["SIMPLE  = T", "BITPIX  = 16", "NAXIS   = 3", "NAXIS1  = 6", "NAXIS2  = 5", "NAXIS3  = 3"], data)
+        let framed = plain.framed(Border { left: 3, top: 2, right: 4, bottom: 1 }, "DATASEC ", [])
+        for file in [framed.file(), joined([empty_primary([]), framed.extension("SCI")]), joined([empty_primary([]), framed.tiled("SCI")])] {
+            let picture = open_picture(file, Ask {})?
+            assert picture.width == 6 && picture.height == 5 && picture.planes == 3
+            for workers in [1u64, 2, 16] { assert picture.unpacked(file, workers)? == plain.data }
+            assert reads_agree(file, Ask {}, true)? && reads_agree(file, Ask { is_whole: true }, true)?
+            assert open_picture(file, Ask { is_whole: true })?.width == 13
+        }
+        let packed = wide_sample()
+        packed.cards.push("TRIMSEC = '[301:650,2:2]'")
+        assert reads_agree(packed.file()?, Ask {}, true)?
+    }
+}
+
+priv fn refusal_of(file: [u8]) -> str needs { std.tasks.Tasks } {
+    let outcome = try { open_picture(file, Ask {})?.unpacked(file, 2)? }
+    match outcome {
+        .Ok(_) => "",
+        .Err(fault) => fault.reason.clone(),
+    }
+}
+
+test "a cut file or a broken tile is refused, never read past" {
+    provide { std.tasks.PoolTasks } {
+        for sample in [rice_1_sample(), gzip_1_sample(), gzip_2_sample(), nocompress_sample(), dither_1_sample()] {
+            let file = sample.file()?
+            let data_at = units(file)?[1].data_at
+            let data_end = units(file)?[1].data_end()
+            for cut in [data_at, data_at + 5, data_end - 1] { assert refusal_of(file[0..cut]) == "the file ends before its last pixel" }
+            assert refusal_of(file[0..data_end]) == ""
+            let far = file.clone()
+            for i in 0..4 { far[data_at + 4 + i] = 127 }
+            assert refusal_of(far).contains("tile 1 is damaged")
+            let long = file.clone()
+            for i in 0..4 { long[data_at + i] = 127 }
+            assert refusal_of(long).contains("tile 1 is damaged")
+            let short = file.clone()
+            for i in 0..4 { short[data_at + i] = if i == 3 { 1 } else { 0 } }
+            assert refusal_of(short).contains("tile 1 is damaged")
+        }
+        let zipped = gzip_1_sample().file()?
+        let first_tile = units(zipped)?[1].data_at + 72
+        for i in 0..8 { zipped[first_tile + i] = 0 }
+        assert refusal_of(zipped).contains("tile 1 is damaged")
+    }
+}
+
+priv fn changed(coded: Coded, from: str, to: str) -> Coded {
+    let cards: Vec<str> = []
+    for card in coded.cards { cards.push(if card.starts_with(from) { to.clone() } else { card.clone() }) }
+    Coded { cards, ..coded.clone() }
+}
+
+test "settings the reader does not know are refused by name" {
+    provide { std.tasks.PoolTasks } {
+        for way in [
+            ("ZCMPTYPE", "ZCMPTYPE= 'PLIO_1'", "ZCMPTYPE is not RICE_1"),
+            ("ZBITPIX", "ZBITPIX = -64", "ZBITPIX is not 8, 16, 32 or -32"),
+            ("ZVAL1", "ZVAL1   = 0", "BLOCKSIZE is not 16 or 32"),
+            ("ZVAL2", "ZVAL2   = 3", "BYTEPIX is not 1, 2 or 4"),
+            ("ZQUANTIZ", "ZQUANTIZ= 'OTHER'", "ZQUANTIZ is not NO_DITHER"),
+            ("ZTILE1", "ZTILE1  = 0", "a tile has no pixels"),
+            ("ZTILE1", "ZTILE1  = 3", "fewer rows than the picture has tiles"),
+            ("TFORM1", "TFORM1  = '1J'", "does not point into the heap"),
+            ("TFORM1", "TFORM1  = '?'", "TFORM1 is not a column format"),
+            ("TFORM1", "TFORM1  = '99PB'", "columns are wider than NAXIS1"),
+            ("TTYPE3", "TTYPE3  = 'OTHER'", "float pixels have no ZSCALE"),
+        ] { assert refusal_of(changed(dither_1_sample(), way.0, way.1).file()?).contains(way.2) }
+    }
+}

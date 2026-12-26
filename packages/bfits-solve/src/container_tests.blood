@@ -1,0 +1,57 @@
+namespace bfits_solve
+
+test "a picture solves the same from an extension, a packed file and inside its overscan" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_made_sky("$base/sky")?
+        let canvas = made_field("$base/sky", SHOT)?
+        for storage in [Storage.Unsigned, Storage.Colour] {
+            let input = stored(canvas, storage, ExtraCards { texts: [("OBJECT", "M 42")] })
+            let plain = bfits_fits.plain_from(input)?
+            let framed = plain.framed(bfits_fits.Border { left: 48, top: 0, right: 30, bottom: 8 }, "TRIMSEC ", [])
+            std.sys.Fs.write("$base/plain.fits", input)?
+            std.sys.Fs.write("$base/image.fits", bfits_fits.joined([bfits_fits.empty_primary([]), plain.extension("SCI")]))?
+            std.sys.Fs.write("$base/packed.fits", bfits_fits.joined([bfits_fits.empty_primary([]), plain.tiled("SCI")]))?
+            std.sys.Fs.write("$base/framed.fits", framed.file())?
+            std.sys.Fs.write("$base/framed-packed.fits", bfits_fits.joined([bfits_fits.empty_primary([]), framed.tiled("SCI")]))?
+            let first = answer_to(["$base/plain.fits", "--catalog", "$base/sky", "--out", "$base/expected.fits", "--overwrite"])?
+            assert first.code == EXIT_SOLVED && miss_arcseconds(first.report()?, SHOT)? < 3.0
+            let expected = std.sys.Fs.read("$base/expected.fits")?
+            for name in ["image", "packed", "framed", "framed-packed"] {
+                let answer = answer_to(["$base/$name.fits", "--catalog", "$base/sky", "--out", "$base/out.fits", "--overwrite"])?
+                assert answer.code == EXIT_SOLVED
+                assert std.sys.Fs.read("$base/out.fits")? == expected
+                assert answer.out.contains("only the part named by TRIMSEC is read: columns 49 to 948, rows 1 to 600") == name.starts_with("framed")
+            }
+            let whole = answer_to(["$base/framed.fits", "--catalog", "$base/sky", "--no-trim"])?
+            assert whole.out.contains("978") && !whole.out.contains("TRIMSEC")
+        }
+    }
+}
+
+test "a file with several pictures says which one is read, and --hdu picks another" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_made_sky("$base/sky")?
+        let field = bfits_fits.plain_from(stored(made_field("$base/sky", SHOT)?, .Unsigned, ExtraCards {}))?
+        let empty = bfits_fits.plain_from(stored(quiet_canvas(200, 150, 1), .Mono, ExtraCards {}))?
+        std.sys.Fs.write("$base/many.fits", bfits_fits.joined([bfits_fits.empty_primary([]), empty.extension("ERR"), field.extension("SCI")]))?
+        std.sys.Fs.write("$base/first.fits", bfits_fits.joined([field.file(), empty.extension("ERR")]))?
+        let auto = answer_to(["$base/many.fits", "--catalog", "$base/sky", "--out", "$base/auto.fits"])?
+        assert auto.code == EXIT_SOLVED && auto.out.contains("the picture in HDU 2 (SCI) is read. Other pictures are in HDU 1 (ERR)")
+        assert answer_to(["$base/many.fits", "--catalog", "$base/sky", "--hdu", "ERR"])?.code == EXIT_UNSOLVED
+        let refused = answer_to(["$base/first.fits", "--catalog", "$base/sky", "--out", "$base/new.fits"])?
+        assert refused.code == EXIT_REFUSED && refused.err.contains("more data after its first picture")
+        let picked = answer_to(["$base/first.fits", "--catalog", "$base/sky", "--hdu", "0", "--out", "$base/new.fits"])?
+        assert picked.code == EXIT_SOLVED && picked.out.contains("only the first picture of the file is read")
+        assert std.sys.Fs.read("$base/new.fits")? == std.sys.Fs.read("$base/auto.fits")?
+        for asked in ["7", "CAT"] {
+            let absent = answer_to(["$base/many.fits", "--catalog", "$base/sky", "--hdu", asked.clone()])?
+            assert absent.code == EXIT_REFUSED && absent.err.contains("no such HDU. Pictures are in HDU 1 (ERR), HDU 2 (SCI)") && absent.out.is_empty()
+        }
+    }
+}

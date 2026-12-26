@@ -1,0 +1,347 @@
+namespace bfits_fits
+
+const AXES_MOST_READ: u64 = 3
+const DEFAULT_BLOCK: u64 = 32
+const SMALL_BLOCK: u64 = 16
+const DEFAULT_VALUE_BYTES: u64 = 4
+const GZIP_RATIO_MOST: u64 = 1032
+const RESTART_BYTES_MOST: u64 = 536_870_911
+
+@derive(Copy, Eq)
+pub enum Method {
+    Rice
+    Gzip
+    ShuffledGzip
+    Stored
+}
+
+@derive(Copy)
+pub struct Column {
+    at: u64
+    kind: u8
+    item: u8
+}
+
+pub struct Columns {
+    packed: Option<Column>
+    gzipped: Option<Column>
+    plain: Option<Column>
+    scale: Option<Column>
+    zero: Option<Column>
+    blank: Option<Column>
+}
+
+pub struct Tiles {
+    rows_at: u64
+    row_bytes: u64
+    heap_at: u64
+    heap_end: u64
+    method: Method
+    sample_bytes: u64
+    is_float: bool
+    is_quantized: bool
+    sides: [u64; 3]
+    tile: [u64; 3]
+    counts: [u64; 3]
+    block: u64
+    rice: RiceShape
+    columns: Columns
+    fixed: Levels
+    dithering: Dithering
+    dither_offset: u64
+}
+
+priv fn bad(reason: str) -> Fault { Fault { reason: "the compressed picture can't be read: $reason" } }
+
+priv fn method_from(name: str) -> Method fails { Fault } {
+    match name {
+        "RICE_1" | "RICE_ONE" => .Rice,
+        "GZIP_1" => .Gzip,
+        "GZIP_2" => .ShuffledGzip,
+        "NOCOMPRESS" => .Stored,
+        _ => fail bad("its ZCMPTYPE is not RICE_1, GZIP_1, GZIP_2 or NOCOMPRESS"),
+    }
+}
+
+priv fn dithering_from(cards: [u8]) -> Option<Dithering> fails { Fault } {
+    match card_text(cards, "ZQUANTIZ") ?? "NO_DITHER" {
+        "NONE" => .None,
+        "NO_DITHER" => .Some(.Absent),
+        "SUBTRACTIVE_DITHER_1" => .Some(.Plain),
+        "SUBTRACTIVE_DITHER_2" => .Some(.ExactZeros),
+        _ => fail bad("its ZQUANTIZ is not NO_DITHER, SUBTRACTIVE_DITHER_1 or SUBTRACTIVE_DITHER_2"),
+    }
+}
+
+priv fn setting(cards: [u8], name: str) -> Option<u64> {
+    let i: u64 = 1
+    loop {
+        let .Some(found) = card_text(cards, "ZNAME$i") else { return .None }
+        if found == name { return card_whole(cards, "ZVAL$i") }
+        i += 1
+    }
+}
+
+priv fn item_bytes(kind: u8) -> Option<u64> {
+    match kind {
+        'L' | 'B' | 'A' => .Some(1),
+        'I' => .Some(2),
+        'J' | 'E' => .Some(4),
+        'K' | 'D' | 'C' | 'P' => .Some(8),
+        'M' | 'Q' => .Some(16),
+        _ => .None,
+    }
+}
+
+priv fn format_of(text: str) -> Option<(u64, Column)> {
+    let form = std.bytes.of_str(text)
+    let at: u64 = 0
+    while at < form.len() && form[at] >= '0' && form[at] <= '9' { at += 1 }
+    if at == form.len() { return .None }
+    let written: Option<u64> = if at == 0 { .Some(1) } else { try std.num.parse_u64(text[0..at]) }
+    let .Some(count) = written else { return .None }
+    let kind = form[at]
+    let width = if kind == 'X' { Option.Some(count / 8 + (if count % 8 == 0 { 0u64 } else { 1 })) } else if item_bytes(kind) is .Some(bytes) { (try count.checked_mul(bytes)).ok() } else { Option<u64>.None }
+    let .Some(bytes) = width else { return .None }
+    .Some((bytes, Column { at: 0, kind, item: if at + 1 < form.len() { form[at + 1] } else { ' ' } }))
+}
+
+priv fn columns_from(cards: [u8], row_bytes: u64) -> Columns fails { Fault } {
+    let found = Columns { packed: .None, gzipped: .None, plain: .None, scale: .None, zero: .None, blank: .None }
+    let at: u64 = 0
+    for i in 1..=(card_whole(cards, "TFIELDS") ?? 0) {
+        let .Some((bytes, column)) = format_of(card_text(cards, "TFORM$i") ?? "") else { fail bad("TFORM$i is not a column format") }
+        if bytes > row_bytes - at { fail bad("its columns are wider than NAXIS1") }
+        let placed: Option<Column> = if bytes == 0 { .None } else { .Some(Column { at, ..column }) }
+        match card_text(cards, "TTYPE$i") ?? "" {
+            "COMPRESSED_DATA" => found.packed = heap_column(placed)?,
+            "GZIP_COMPRESSED_DATA" => found.gzipped = heap_column(placed)?,
+            "UNCOMPRESSED_DATA" => found.plain = heap_column(placed)?,
+            "ZSCALE" => found.scale = number_column(placed)?,
+            "ZZERO" => found.zero = number_column(placed)?,
+            "ZBLANK" => found.blank = number_column(placed)?,
+            _ => {},
+        }
+        at += bytes
+    }
+    found
+}
+
+priv fn heap_column(column: Option<Column>) -> Option<Column> fails { Fault } {
+    if column is .Some(one) && (!(one.kind == 'P' || one.kind == 'Q') || item_bytes(one.item).is_none()) { fail bad("its data column does not point into the heap") }
+    column
+}
+
+priv fn number_column(column: Option<Column>) -> Option<Column> fails { Fault } {
+    if column is .Some(one) && !(one.kind == 'D' || one.kind == 'E' || one.kind == 'J' || one.kind == 'I') { fail bad("ZSCALE, ZZERO or ZBLANK is not a column of numbers") }
+    column
+}
+
+pub fn tiles_from(file: [u8], unit: Unit) -> Tiles fails { Fault } {
+    let cards = unit.cards(file)
+    let method = method_from(card_text(cards, "ZCMPTYPE") ?? "")?
+    let bits = card_integer(cards, "ZBITPIX") ?? 0
+    if !(bits == 8 || bits == 16 || bits == 32 || bits == -32) { fail bad("its ZBITPIX is not 8, 16, 32 or -32") }
+    let axes = card_whole(cards, "ZNAXIS") ?? 0
+    if axes > AXES_MOST_READ { fail bad("its ZNAXIS is not 2 or 3") }
+    let sides: [u64; 3] = [1; 3]
+    let tile: [u64; 3] = [1; 3]
+    let counts: [u64; 3] = [1; 3]
+    for i in 0..axes {
+        sides[i] = card_whole(cards, "ZNAXIS${i + 1}") ?? 0
+        tile[i] = std.num.min(card_whole(cards, "ZTILE${i + 1}") ?? (if i == 0 { sides[0] } else { 1u64 }), sides[i])
+        if tile[i] == 0 { fail bad("a tile has no pixels") }
+        counts[i] = (sides[i] - 1) / tile[i] + 1
+    }
+    try { let _ = sides[0].checked_mul(sides[1])?.checked_mul(sides[2])?.checked_mul(DEFAULT_VALUE_BYTES)? } catch { std.Overflow { .. } => fail bad("its size is more than a file can hold") }
+    let row_bytes = card_whole(cards, "NAXIS1") ?? 0
+    let rows = card_whole(cards, "NAXIS2") ?? 0
+    let table_bytes = row_bytes.checked_mul(rows) catch { std.Overflow { .. } => fail bad("its table is larger than the file") }
+    if unit.data_at > file.len() || unit.data_bytes > file.len() - unit.data_at || table_bytes > unit.data_bytes { fail Fault { reason: "the file ends before its last pixel" } }
+    let heap_from = card_whole(cards, "THEAP") ?? table_bytes
+    if heap_from < table_bytes || heap_from > unit.data_bytes { fail bad("THEAP is outside its table") }
+    let tiles_needed = counts[0].checked_mul(counts[1]) catch { std.Overflow { .. } => std.u64.MAX }
+    if tiles_needed > rows || counts[2] > rows / tiles_needed { fail bad("its table has fewer rows than the picture has tiles") }
+    let block = setting(cards, "BLOCKSIZE") ?? DEFAULT_BLOCK
+    let .Some(rice) = rice_shape(setting(cards, "BYTEPIX") ?? DEFAULT_VALUE_BYTES) else { fail bad("its BYTEPIX is not 1, 2 or 4") }
+    if block != SMALL_BLOCK && block != DEFAULT_BLOCK { fail bad("its BLOCKSIZE is not 16 or 32") }
+    let columns = columns_from(cards, row_bytes)?
+    let is_float = bits < 0
+    let quantized = if is_float { dithering_from(cards)? } else { Option<Dithering>.None }
+    let has_scale = columns.scale.is_some() || find_card(cards, "ZSCALE").is_some()
+    let is_quantized = quantized.is_some() && has_scale
+    if is_float && method is .Rice && !is_quantized { fail bad("its float pixels have no ZSCALE") }
+    Tiles {
+        rows_at: unit.data_at,
+        row_bytes,
+        heap_at: unit.data_at + heap_from,
+        heap_end: unit.data_end(),
+        method,
+        sample_bytes: (if is_float { 0 - bits } else { bits }).to_u64() / 8,
+        is_float,
+        is_quantized,
+        sides,
+        tile,
+        counts,
+        block,
+        rice,
+        columns,
+        fixed: Levels { scale: card_number(cards, "ZSCALE") ?? 1.0, zero: card_number(cards, "ZZERO") ?? 0.0, blank: card_integer(cards, "ZBLANK") },
+        dithering: quantized ?? .Absent,
+        dither_offset: (std.num.max(card_whole(cards, "ZDITHER0") ?? 1, 1) - 1) % DITHER_NUMBERS,
+    }
+}
+
+@derive(Copy)
+pub struct Place {
+    across: u64
+    down: u64
+    deep: u64
+}
+
+pub fn Tiles.index_of(tiles: Tiles, place: Place) -> u64 { (place.deep * tiles.counts[1] + place.down) * tiles.counts[0] + place.across }
+
+pub fn Tiles.place_of(tiles: Tiles, index: u64) -> Place { Place { across: index % tiles.counts[0], down: index / tiles.counts[0] % tiles.counts[1], deep: index / tiles.counts[0] / tiles.counts[1] } }
+
+pub fn Tiles.count(tiles: Tiles) -> u64 { tiles.counts[0] * tiles.counts[1] * tiles.counts[2] }
+
+pub fn Tiles.extent(tiles: Tiles, axis: u64, at: u64) -> u64 { std.num.min(tiles.tile[axis], tiles.sides[axis] - at * tiles.tile[axis]) }
+
+pub fn Tiles.values_in(tiles: Tiles, place: Place) -> u64 { tiles.extent(0, place.across) * tiles.extent(1, place.down) * tiles.extent(2, place.deep) }
+
+priv fn Tiles.cell(tiles: Tiles, column: Column, index: u64) -> u64 { tiles.rows_at + index * tiles.row_bytes + column.at }
+
+pub fn Tiles.coded(tiles: Tiles, file: [u8], column: Option<Column>, index: u64) -> Option<[u8]> {
+    let .Some(one) = column else { return .Some(file[0..0]) }
+    let at = tiles.cell(one, index)
+    let is_wide = one.kind == 'Q'
+    let items = if is_wide { std.bytes.load_u64_be(file, at) } else { std.bytes.load_u32_be(file, at).to_u64() }
+    let offset = if is_wide { std.bytes.load_u64_be(file, at + 8) } else { std.bytes.load_u32_be(file, at + 4).to_u64() }
+    if items == 0 { return .Some(file[0..0]) }
+    let room = tiles.heap_end - tiles.heap_at
+    if offset > room || items > (room - offset) / (item_bytes(one.item) ?? 1) { return .None }
+    let from = tiles.heap_at + offset
+    .Some(file[from..from + items * (item_bytes(one.item) ?? 1)])
+}
+
+priv fn Tiles.number(tiles: Tiles, file: [u8], column: Column, index: u64) -> f64 {
+    let at = tiles.cell(column, index)
+    match column.kind {
+        'D' => std.f64.from_bits(std.bytes.load_u64_be(file, at)),
+        'E' => std.f32.from_bits(std.bytes.load_u32_be(file, at)).to_f64(),
+        'J' => std.bytes.load_u32_be(file, at).to_i32().to_f64(),
+        _ => std.bytes.load_u16_be(file, at).to_i16().to_f64(),
+    }
+}
+
+pub fn Tiles.levels(tiles: Tiles, file: [u8], index: u64) -> Levels {
+    Levels {
+        scale: if tiles.columns.scale is .Some(column) { tiles.number(file, column, index) } else { tiles.fixed.scale },
+        zero: if tiles.columns.zero is .Some(column) { tiles.number(file, column, index) } else { tiles.fixed.zero },
+        blank: if tiles.columns.blank is .Some(column) && (column.kind == 'J' || column.kind == 'I') { .Some(tiles.number(file, column, index).to_i64()) } else { tiles.fixed.blank },
+    }
+}
+
+priv fn tile_fault(index: u64) -> Fault { bad("tile ${index + 1} is damaged") }
+
+pub fn Tiles.check(tiles: Tiles, file: [u8]) fails { Fault } {
+    for index in 0..tiles.count() {
+        let values = tiles.values_in(tiles.place_of(index))
+        let .Some(packed) = tiles.coded(file, tiles.columns.packed, index) else { fail tile_fault(index) }
+        let .Some(gzipped) = tiles.coded(file, tiles.columns.gzipped, index) else { fail tile_fault(index) }
+        let .Some(plain) = tiles.coded(file, tiles.columns.plain, index) else { fail tile_fault(index) }
+        let is_possible = if packed.len() > 0 {
+            match tiles.method {
+                .Rice => packed.len() >= tiles.rice.least_bytes(values, tiles.block) && packed.len() <= RESTART_BYTES_MOST,
+                .Gzip | .ShuffledGzip => packed.len() >= values / GZIP_RATIO_MOST,
+                .Stored => packed.len() >= values,
+            }
+        } else if gzipped.len() > 0 { gzipped.len() >= values / GZIP_RATIO_MOST } else { plain.len() / tiles.sample_bytes == values }
+        if !is_possible { fail tile_fault(index) }
+    }
+}
+
+pub struct Scratch {
+    values: Vec<i32>
+    bytes: Vec<u8>
+}
+
+priv fn unshuffled(bytes: [u8], width: u64) -> Vec<u8> {
+    let count = bytes.len() / width
+    let out = Vec.filled<u8>(bytes.len(), 0)
+    for k in 0..width {
+        for i in 0..count { out[i * width + k] = bytes[k * count + i] }
+    }
+    out
+}
+
+priv fn read_integers(bytes: [u8], width: u64, mut values: [i32]) {
+    for i in 0..values.len() {
+        values[i] = match width {
+            1 => bytes[i].to_i32(),
+            2 => std.bytes.load_u16_be(bytes, i * 2).to_i16().to_i32(),
+            _ => std.bytes.load_u32_be(bytes, i * 4).to_i32(),
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn write_integers(values: [i32], width: u64, mut out: [u8]) {
+    match width {
+        1 => {
+            for i in 0..values.len() { out[i] = (values[i] & 0xff).to_u8() }
+        },
+        2 => {
+            for i in 0..values.len() { std.bytes.store_u16_be_slice(mut out, i * 2, (values[i] & 0xffff).to_u16()) }
+        },
+        _ => {
+            for i in 0..values.len() { std.bytes.store_u32_be_slice(mut out, i * 4, values[i].to_u32()) }
+        },
+    }
+}
+
+priv fn gunzip(coded: [u8], most: u64, mut out: Vec<u8>) -> bool {
+    out.clear()
+    (try std.compress.gzip.decompress_into(coded, most, mut out)).is_ok()
+}
+
+pub fn Tiles.write_values(tiles: Tiles, file: [u8], index: u64, first: u64, values: [i32], mut out: [u8]) {
+    if tiles.is_quantized { write_levels(values, tiles.levels(file, index), tiles.dithering, tile_walk(index, tiles.dither_offset).skip(first), mut out) } else { write_integers(values, tiles.sample_bytes, mut out) }
+}
+
+pub fn Tiles.decode(tiles: Tiles, file: [u8], index: u64, mut scratch: Scratch, mut out: [u8]) fails { Fault } {
+    let count = out.len() / tiles.sample_bytes
+    let packed = tiles.coded(file, tiles.columns.packed, index) ?? file[0..0]
+    if packed.is_empty() { return tiles.decode_fallback(file, index, mut scratch, mut out)? }
+    if scratch.values.len() != count { scratch.values = Vec.filled(count, 0) }
+    if tiles.method is .Rice {
+        if rice_decode(packed, tiles.rice, tiles.block, rice_start(packed, tiles.rice), mut scratch.values).is_none() { fail tile_fault(index) }
+        tiles.write_values(file, index, 0, scratch.values, mut out)
+        return
+    }
+    if tiles.method is .Stored {
+        scratch.bytes = packed.to_vec()
+    } else if !gunzip(packed, count * DEFAULT_VALUE_BYTES, mut scratch.bytes) { fail tile_fault(index) }
+    let width = scratch.bytes.len() / count
+    if scratch.bytes.len() % count != 0 || !(width == 1 || width == 2 || width == 4) { fail tile_fault(index) }
+    if tiles.method is .ShuffledGzip { scratch.bytes = unshuffled(scratch.bytes, width) }
+    if !tiles.is_quantized && width == tiles.sample_bytes {
+        let _ = std.slice.copy_bytes(mut out, scratch.bytes)
+        return
+    }
+    if tiles.is_float && !tiles.is_quantized { fail tile_fault(index) }
+    read_integers(scratch.bytes, width, mut scratch.values)
+    tiles.write_values(file, index, 0, scratch.values, mut out)
+}
+
+priv fn Tiles.decode_fallback(tiles: Tiles, file: [u8], index: u64, mut scratch: Scratch, mut out: [u8]) fails { Fault } {
+    let gzipped = tiles.coded(file, tiles.columns.gzipped, index) ?? file[0..0]
+    if gzipped.is_empty() {
+        let plain = tiles.coded(file, tiles.columns.plain, index) ?? file[0..0]
+        if plain.len() != out.len() { fail tile_fault(index) }
+        let _ = std.slice.copy_bytes(mut out, plain)
+        return
+    }
+    if !gunzip(gzipped, out.len(), mut scratch.bytes) || scratch.bytes.len() != out.len() { fail tile_fault(index) }
+    let _ = std.slice.copy_bytes(mut out, scratch.bytes)
+}

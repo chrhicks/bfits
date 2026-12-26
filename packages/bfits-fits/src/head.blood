@@ -1,0 +1,105 @@
+namespace bfits_fits
+
+const LAYOUT_CARDS: [str; 4] = ["SIMPLE", "XTENSION", "BITPIX", "NAXIS"]
+const FILE_CARDS: [str; 8] = ["PCOUNT", "GCOUNT", "EXTNAME", "EXTVER", "EXTLEVEL", "INHERIT", "CHECKSUM", "DATASUM"]
+const OWN_CARDS: [str; 9] = ["EXTEND", "BZERO", "BSCALE", "BLANK", "DATAMIN", "DATAMAX", "HISTORY", "COMMENT", ""]
+const TILED_CARDS: [str; 21] = [
+    "TFIELDS", "THEAP", "ZIMAGE", "ZSIMPLE", "ZTENSION", "ZBITPIX", "ZNAXIS", "ZEXTEND", "ZBLOCKED", "ZPCOUNT", "ZGCOUNT",
+    "ZCMPTYPE", "ZMASKCMP", "ZQUANTIZ", "ZDITHER0", "ZSCALE", "ZZERO", "ZBLANK", "ZHECKSUM", "ZDATASUM", "ZTILELEN",
+]
+const TILED_LISTS: [str; 12] = ["ZNAXIS", "ZTILE", "ZNAME", "ZVAL", "TTYPE", "TFORM", "TUNIT", "TNULL", "TSCAL", "TZERO", "TDISP", "TDIM"]
+const TRIMMED_CARDS: [str; 3] = ["DATASEC", "TRIMSEC", "BIASSEC"]
+const MOSAIC_CARDS: [str; 2] = ["BAYERPAT", "COLORTYP"]
+
+priv fn is_listed(names: [str], name: str) -> bool {
+    for one in names {
+        if one == name { return true }
+    }
+    false
+}
+
+priv fn is_numbered(prefixes: [str], name: str) -> bool {
+    for prefix in prefixes {
+        if !name.starts_with(prefix) || name.len() == prefix.len() { continue }
+        let digits: [u8] = name
+        let is_number = true
+        for c in digits[prefix.len()..] {
+            if c < '0' || c > '9' { is_number = false }
+        }
+        if is_number { return true }
+    }
+    false
+}
+
+priv fn is_layout(name: str) -> bool { is_listed(LAYOUT_CARDS, name) || is_numbered(["NAXIS"], name) }
+
+pub fn plain_head(file: [u8], units: [Unit], unit: Unit, section: Option<Section>) -> Vec<u8> {
+    let cards = unit.cards(file)
+    let out = std.bytes.Bytes.new()
+    if unit.index == 0 && section.is_none() {
+        out.push_bytes(cards)
+        finish_cards(mut out)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    push_value_card(mut out, "SIMPLE", "T")
+    push_layout(cards, unit.contents is .Tiles, section, mut out)
+    let is_copied = false
+    let at: u64 = 0
+    while at < cards.len() {
+        let name = card_name(cards, at)
+        if name != "CONTINUE" { is_copied = is_kept(name, unit, section) }
+        if is_copied { push_card(cards, at, name, section, mut out) }
+        at += CARD_BYTES
+    }
+    if section is .Some(part) { push_mosaic_offsets(cards, part, mut out) }
+    if unit.index > 0 && card_flag(cards, "INHERIT") { push_inherited(units[0].cards(file), cards, mut out) }
+    finish_cards(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_layout(cards: [u8], is_tiled: bool, section: Option<Section>, mut out: std.bytes.Bytes) {
+    let mark = if is_tiled { "Z" } else { "" }
+    let names: Vec<str> = ["BITPIX", "NAXIS"]
+    for i in 1..=(card_whole(cards, "${mark}NAXIS") ?? 0) { names.push("NAXIS$i") }
+    for name in names {
+        if section is .Some(part) && name == "NAXIS1" { push_value_card(mut out, name, "${part.width}") } else if section is .Some(part) && name == "NAXIS2" { push_value_card(mut out, name, "${part.height}") } else if find_card(cards, "$mark$name") is .Some(at) {
+            push_renamed_card(mut out, name, cards[at..at + CARD_BYTES])
+        }
+    }
+}
+
+priv fn is_kept(name: str, unit: Unit, section: Option<Section>) -> bool {
+    if is_layout(name) || is_listed(FILE_CARDS, name) { return false }
+    if unit.contents is .Tiles && (is_listed(TILED_CARDS, name) || is_numbered(TILED_LISTS, name)) { return false }
+    if section.is_none() { return true }
+    !is_listed(TRIMMED_CARDS, name) && !(name == "XBAYROFF" || name == "YBAYROFF")
+}
+
+priv fn push_card(cards: [u8], at: u64, name: str, section: Option<Section>, mut out: std.bytes.Bytes) {
+    let card = cards[at..at + CARD_BYTES]
+    if section is .Some(part) && card_number(card, name) is .Some(value) && part.shifted_reference(name, value) is .Some(shifted) { push_value_card(mut out, name, number_text(shifted)) } else { out.push_bytes(card) }
+}
+
+priv fn push_mosaic_offsets(cards: [u8], section: Section, mut out: std.bytes.Bytes) {
+    let has_mosaic = false
+    for name in MOSAIC_CARDS { has_mosaic = has_mosaic || find_card(cards, name).is_some() }
+    for one in [("XBAYROFF", section.x0), ("YBAYROFF", section.y0)] {
+        let found = find_card(cards, one.0)
+        if found is .Some(at) && (one.1 == 0 || card_number(cards, one.0).is_none()) {
+            out.push_bytes(cards[at..at + CARD_BYTES])
+            continue
+        }
+        if has_mosaic && one.1 > 0 { push_value_card(mut out, one.0, number_text((card_number(cards, one.0) ?? 0.0) + one.1.to_f64())) }
+    }
+}
+
+priv fn push_inherited(primary: [u8], own: [u8], mut out: std.bytes.Bytes) {
+    let is_copied = false
+    let at: u64 = 0
+    while at < primary.len() {
+        let name = card_name(primary, at)
+        if name != "CONTINUE" { is_copied = !(is_layout(name) || is_listed(FILE_CARDS, name) || is_listed(OWN_CARDS, name) || is_listed(TRIMMED_CARDS, name)) && find_card(own, name).is_none() }
+        if is_copied { out.push_bytes(primary[at..at + CARD_BYTES]) }
+        at += CARD_BYTES
+    }
+}

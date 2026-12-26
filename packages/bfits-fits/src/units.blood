@@ -1,0 +1,145 @@
+namespace bfits_fits
+
+const AXES_MOST: u64 = 999
+const PICTURE_AXES: u64 = 2
+const PREFERRED_NAME: str = "SCI"
+
+@derive(Copy, Eq)
+pub enum Contents {
+    Pixels
+    Tiles
+    Other
+}
+
+pub struct Unit {
+    index: u64
+    name: Option<str>
+    contents: Contents
+    cards_at: u64
+    cards_end: u64
+    data_at: u64
+    data_bytes: u64
+    has_pixels: bool
+}
+
+pub fn Unit.cards(unit: Unit, file: [u8]) -> [u8] { file[unit.cards_at..unit.cards_end] }
+
+pub fn Unit.data_end(unit: Unit) -> u64 { unit.data_at + unit.data_bytes }
+
+pub fn Unit.is_picture(unit: Unit) -> bool { unit.contents != Contents.Other && unit.has_pixels }
+
+pub fn Unit.label(unit: Unit) -> str {
+    let .Some(name) = unit.name else { return "HDU ${unit.index}" }
+    for c in std.bytes.of_str(name) {
+        if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-') { return "HDU ${unit.index}" }
+    }
+    "HDU ${unit.index} ($name)"
+}
+
+pub fn units(file: [u8]) -> Vec<Unit> fails { Fault } {
+    let found: Vec<Unit> = [unit_at(file, 0, 0)?]
+    loop {
+        let .Some(next) = after(found[found.len() - 1]) else { break }
+        if next >= file.len() || file.len() - next < CARD_BYTES || !card_is(file, next, "XTENSION") { break }
+        let .Ok(unit) = try unit_at(file, next, found.len()) else { break }
+        found.push(unit)
+    }
+    found
+}
+
+priv fn after(unit: Unit) -> Option<u64> { (try unit.data_end().checked_add(padding_after(unit.data_bytes))).ok() }
+
+priv fn unit_at(file: [u8], start: u64, index: u64) -> Unit fails { Fault } {
+    let at = start
+    loop {
+        if file.len() - at < CARD_BYTES { fail Fault { reason: "the FITS header has no END card" } }
+        for c in file[at..at + KEYWORD_BYTES] {
+            if !is_printable(c) { fail Fault { reason: "the FITS header holds bytes that are not text" } }
+        }
+        if at == 0 && !card_is(file, at, "SIMPLE") { fail Fault { reason: "the file is not FITS: SIMPLE is not its first card" } }
+        if card_is(file, at, "END") { break }
+        at += CARD_BYTES
+    }
+    let cards = file[start..at]
+    let head_bytes = at + CARD_BYTES - start
+    let contents = contents_of(cards, index)
+    let data_at = start + head_bytes + padding_after(head_bytes)
+    let data_bytes = data_bytes_of(cards) catch { std.Overflow { .. } => std.u64.MAX }
+    if data_bytes > std.u64.MAX - data_at { data_bytes = std.u64.MAX - data_at }
+    Unit { index, name: card_text(cards, "EXTNAME"), contents, cards_at: start, cards_end: at, data_at, data_bytes, has_pixels: has_pixels(cards, contents) }
+}
+
+priv fn contents_of(cards: [u8], index: u64) -> Contents {
+    if index == 0 { return .Pixels }
+    match card_text(cards, "XTENSION") ?? "" {
+        "IMAGE" => .Pixels,
+        "BINTABLE" => if card_flag(cards, "ZIMAGE") { .Tiles } else { .Other },
+        _ => .Other,
+    }
+}
+
+priv fn data_bytes_of(cards: [u8]) -> u64 fails { std.Overflow } {
+    let axes = card_whole(cards, "NAXIS") ?? 0
+    if axes == 0 || axes > AXES_MOST { return 0 }
+    let values: u64 = 1
+    for i in 1..=axes { values = values.checked_mul(card_whole(cards, "NAXIS$i") ?? 0)? }
+    let bits = card_integer(cards, "BITPIX") ?? 0
+    let value_bytes = (if bits < 0 { 0 - bits } else { bits }).to_u64() / 8
+    values.checked_add(card_whole(cards, "PCOUNT") ?? 0)?.checked_mul(card_whole(cards, "GCOUNT") ?? 1)?.checked_mul(value_bytes)?
+}
+
+priv fn has_pixels(cards: [u8], contents: Contents) -> bool {
+    let prefix = if contents is .Tiles { "ZNAXIS" } else { "NAXIS" }
+    let axes = card_whole(cards, prefix) ?? 0
+    if axes < PICTURE_AXES || axes > AXES_MOST { return false }
+    for i in 1..=axes {
+        if (card_whole(cards, "$prefix$i") ?? 0) == 0 { return false }
+    }
+    true
+}
+
+pub fn choose(units: [Unit], asked: Option<str>) -> u64 fails { Fault } {
+    if asked is .Some(name) { return choose_asked(units, std.text.trim(name))? }
+    if units[0].is_picture() { return 0 }
+    for unit in units {
+        if unit.is_picture() && unit.is_named(PREFERRED_NAME) { return unit.index }
+    }
+    for unit in units {
+        if unit.is_picture() { return unit.index }
+    }
+    0
+}
+
+priv fn Unit.is_named(unit: Unit, wanted: str) -> bool {
+    let .Some(name) = unit.name else { return false }
+    std.bytes.eq_ignore_ascii_case(name, 0, name.len(), wanted)
+}
+
+priv fn choose_asked(units: [Unit], name: str) -> u64 fails { Fault } {
+    let place = (try std.num.parse_u64(name)).ok()
+    let holds_other: Option<u64> = .None
+    for unit in units {
+        if unit.index != (place ?? unit.index) || place.is_none() && !unit.is_named(name) { continue }
+        if unit.is_picture() { return unit.index }
+        if holds_other.is_none() { holds_other = .Some(unit.index) }
+    }
+    let pictures = pictures_text(units, .None)
+    if holds_other is .Some(index) { fail Fault { reason: "--hdu $name: ${units[index].label()} holds no picture. $pictures" } }
+    fail Fault { reason: "--hdu $name: the file has no such HDU. $pictures" }
+}
+
+priv fn pictures_text(units: [Unit], skipped: Option<u64>) -> str {
+    let labels: Vec<str> = []
+    for unit in units {
+        if unit.is_picture() && Option.Some(unit.index) != skipped { labels.push(unit.label()) }
+    }
+    if labels.is_empty() { "The file holds no pictures" } else { "Pictures are in ${std.text.join(labels, ", ")}" }
+}
+
+pub fn choice_note(units: [Unit], chosen: u64) -> Option<str> {
+    if chosen == 0 { return .None }
+    for unit in units {
+        if unit.is_picture() && unit.index != chosen { return .Some("the picture in ${units[chosen].label()} is read. ${pictures_text(units, .Some(chosen)).replace("Pictures", "Other pictures")}, and --hdu picks one") }
+    }
+    .None
+}

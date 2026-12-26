@@ -1,0 +1,125 @@
+namespace bfits_fits
+
+pub const BLOCK_BYTES: u64 = 2880
+pub const CARD_BYTES: u64 = 80
+pub const KEYWORD_BYTES: u64 = 8
+const VALUE_AT: u64 = 10
+const FIXED_VALUE_BYTES: u64 = 20
+
+pub struct Fault { reason: str }
+
+pub fn padding_after(bytes: u64) -> u64 { (BLOCK_BYTES - bytes % BLOCK_BYTES) % BLOCK_BYTES }
+
+pub fn is_printable(c: u8) -> bool { c >= ' ' && c <= '~' }
+
+priv fn trimmed(bytes: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to = bytes.len()
+    while from < to && bytes[from] == ' ' { from += 1 }
+    while to > from && bytes[to - 1] == ' ' { to -= 1 }
+    bytes[from..to]
+}
+
+pub fn card_is(cards: [u8], at: u64, name: str) -> bool {
+    let wanted: [u8] = name
+    if wanted.len() > KEYWORD_BYTES { return false }
+    for i in 0..KEYWORD_BYTES {
+        if cards[at + i] != (if i < wanted.len() { wanted[i] } else { ' ' }) { return false }
+    }
+    true
+}
+
+pub fn card_name(cards: [u8], at: u64) -> str { std.text.from_utf8_slice(trimmed(cards[at..at + KEYWORD_BYTES])) ?? "" }
+
+pub fn find_card(cards: [u8], name: str) -> Option<u64> {
+    let at: u64 = 0
+    while at < cards.len() {
+        if card_is(cards, at, name) { return .Some(at) }
+        at += CARD_BYTES
+    }
+    .None
+}
+
+priv fn value_of(cards: [u8], name: str) -> Option<[u8]> {
+    let .Some(at) = find_card(cards, name) else { return .None }
+    if cards[at + KEYWORD_BYTES] != '=' || cards[at + KEYWORD_BYTES + 1] != ' ' { return .None }
+    .Some(cards[at + VALUE_AT..at + CARD_BYTES])
+}
+
+priv fn token_of(cards: [u8], name: str) -> Option<str> {
+    let .Some(field) = value_of(cards, name) else { return .None }
+    let end = std.bytes.find_byte(field, 0, field.len(), '/')
+    (try std.text.from_utf8_slice(trimmed(field[0..end]))).ok()
+}
+
+pub fn card_text(cards: [u8], name: str) -> Option<str> {
+    let .Some(field) = value_of(cards, name) else { return .None }
+    let at: u64 = 0
+    while at < field.len() && field[at] == ' ' { at += 1 }
+    if at == field.len() || field[at] != '\'' { return .None }
+    at += 1
+    let text = std.bytes.Bytes.new()
+    loop {
+        if at == field.len() || !is_printable(field[at]) { return .None }
+        if field[at] == '\'' {
+            if at + 1 == field.len() || field[at + 1] != '\'' { break }
+            at += 1
+        }
+        text.push_byte(field[at])
+        at += 1
+    }
+    (try std.text.from_utf8_slice(trimmed(text.view_of()))).ok()
+}
+
+pub fn card_flag(cards: [u8], name: str) -> bool { token_of(cards, name) is .Some(token) && token == "T" }
+
+pub fn card_integer(cards: [u8], name: str) -> Option<i64> {
+    let .Some(token) = token_of(cards, name) else { return .None }
+    (try std.num.parse_i64(if token.starts_with("+") { token.replace("+", "") } else { token })).ok()
+}
+
+pub fn card_number(cards: [u8], name: str) -> Option<f64> {
+    let .Some(token) = token_of(cards, name) else { return .None }
+    let plain = token.replace("D", "E").replace("d", "e")
+    let parsed = try std.num.parse_f64(if plain.starts_with("+") { plain.replace("+", "") } else { plain })
+    let .Ok(value) = parsed else { return .None }
+    if value.is_finite() { .Some(value) } else { .None }
+}
+
+pub fn card_whole(cards: [u8], name: str) -> Option<u64> {
+    let .Some(value) = card_integer(cards, name) else { return .None }
+    if value >= 0 { .Some(value.to_u64()) } else { .None }
+}
+
+pub fn number_text(value: f64) -> str {
+    let text = ""
+    std.text.push_f64_shortest_compact(mut text, value)
+    text.replace("e", "E")
+}
+
+priv fn pad_card(mut out: std.bytes.Bytes, start: u64) { out.resize(start + CARD_BYTES, ' ') }
+
+pub fn push_value_card(mut out: std.bytes.Bytes, name: str, value: str) {
+    let start = out.len()
+    out.push_str(name)
+    out.resize(start + KEYWORD_BYTES, ' ')
+    out.push_str("= ")
+    if value.len() < FIXED_VALUE_BYTES { out.resize(start + VALUE_AT + FIXED_VALUE_BYTES - value.len(), ' ') }
+    out.push_str(value)
+    pad_card(mut out, start)
+}
+
+pub fn push_renamed_card(mut out: std.bytes.Bytes, name: str, card: [u8]) {
+    let start = out.len()
+    out.push_str(name)
+    out.resize(start + KEYWORD_BYTES, ' ')
+    out.push_bytes(card[KEYWORD_BYTES..CARD_BYTES])
+}
+
+pub fn finish_cards(mut out: std.bytes.Bytes) {
+    let start = out.len()
+    out.push_str("END")
+    pad_card(mut out, start)
+    let whole_blocks = out.len() + padding_after(out.len())
+    out.resize(whole_blocks, ' ')
+}

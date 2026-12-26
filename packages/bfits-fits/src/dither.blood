@@ -1,0 +1,67 @@
+namespace bfits_fits
+
+pub const DITHER_NUMBERS: u64 = 10000
+const LEHMER_FACTOR: u64 = 16807
+pub const LEHMER_MODULUS: u64 = 2147483647
+const START_SPREAD: f32 = 500.0
+const EXACT_ZERO: i32 = -2147483646
+
+priv fn lehmer_numbers() -> [f32; 10000] {
+    let numbers: [f32; 10000] = [0.0; 10000]
+    let seed: u64 = 1
+    for i in 0..DITHER_NUMBERS {
+        seed = seed * LEHMER_FACTOR % LEHMER_MODULUS
+        numbers[i] = (seed.to_f64() / LEHMER_MODULUS.to_f64()).to_f32()
+    }
+    numbers
+}
+
+pub const DITHER: [f32; 10000] = lehmer_numbers()
+
+@derive(Copy, Eq)
+pub enum Dithering {
+    Absent
+    Plain
+    ExactZeros
+}
+
+@derive(Copy)
+pub struct Walk {
+    seed: u64
+    next: u64
+}
+
+priv fn walk_from(seed: u64) -> Walk { Walk { seed, next: (DITHER[seed] * START_SPREAD).to_u64() } }
+
+pub fn Walk.skip(walk: Walk, count: u64) -> Walk {
+    let here = walk
+    let left = count
+    while left >= DITHER_NUMBERS - here.next {
+        left -= DITHER_NUMBERS - here.next
+        here = walk_from((here.seed + 1) % DITHER_NUMBERS)
+    }
+    Walk { seed: here.seed, next: here.next + left }
+}
+
+pub fn tile_walk(tile: u64, offset: u64) -> Walk { walk_from((tile % DITHER_NUMBERS + offset % DITHER_NUMBERS) % DITHER_NUMBERS) }
+
+@derive(Copy)
+pub struct Levels {
+    scale: f64
+    zero: f64
+    blank: Option<i64>
+}
+
+pub fn write_levels(values: [i32], levels: Levels, dithering: Dithering, walk: Walk, mut out: [u8]) {
+    let here = walk
+    let blank = levels.blank ?? std.i64.MIN
+    for i in 0..values.len() {
+        let value = values[i]
+        let real = if value.to_i64() == blank { std.f32.NAN } else if dithering is .Absent { (value.to_f64() * levels.scale + levels.zero).to_f32() } else if dithering is .ExactZeros && value == EXACT_ZERO { 0.0f32 } else {
+            ((value.to_f64() - DITHER[here.next].to_f64() + 0.5) * levels.scale + levels.zero).to_f32()
+        }
+        std.bytes.store_u32_be_slice(mut out, i * 4, real.to_bits())
+        here.next += 1
+        if here.next == DITHER_NUMBERS { here = walk_from((here.seed + 1) % DITHER_NUMBERS) }
+    }
+}

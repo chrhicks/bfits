@@ -1,0 +1,79 @@
+namespace bfits_fits
+
+const SMALL: [str; 6] = ["SIMPLE  = T", "BITPIX  = 16", "NAXIS   = 2", "NAXIS1  = 4", "NAXIS2  = 3", "CRPIX1  = 2.5"]
+
+pub fn small_plain(first: u8) -> Plain {
+    let data: Vec<u8> = []
+    for i in 0..24 { data.push(first + i.to_u8()) }
+    plain_of(SMALL, data)
+}
+
+priv fn table_part(name: str) -> Vec<u8> { made_part(["XTENSION= 'BINTABLE'", "BITPIX  = 8", "NAXIS   = 2", "NAXIS1  = 4", "NAXIS2  = 2", "PCOUNT  = 0", "GCOUNT  = 1", "TFIELDS = 1", "TFORM1  = '1J'", "EXTNAME = '$name'"], [1, 2, 3, 4, 5, 6, 7, 8]) }
+
+priv fn reason_of(file: [u8], ask: Ask) -> str {
+    let outcome = try open_picture(file, ask)
+    match outcome {
+        .Ok(_) => "",
+        .Err(fault) => fault.reason.clone(),
+    }
+}
+
+test "the scanner lists every part with its place and kind" {
+    let file = joined([empty_primary([]), small_plain(0).extension("SCI"), table_part("CAT"), small_plain(50).tiled("ERR")])
+    let found = units(file)?
+    assert found.len() == 4
+    assert found[0].contents is .Pixels && !found[0].is_picture()
+    assert found[1].contents is .Pixels && found[1].is_picture() && found[1].name == Option.Some("SCI")
+    assert found[2].contents is .Other && !found[2].is_picture()
+    assert found[3].contents is .Tiles && found[3].is_picture()
+    assert found[1].data_at == BLOCK_BYTES * 2 && found[1].data_bytes == 24
+    assert found[2].cards_at == BLOCK_BYTES * 3 && found[2].data_bytes == 8
+    for i in 0..found.len() { assert found[i].index == i }
+}
+
+test "the picture is chosen in a fixed order, and --hdu picks by number or name" {
+    let science = joined([empty_primary([]), small_plain(0).extension("ERR"), small_plain(1).extension("SCI"), small_plain(2).tiled("SCI")])
+    let nameless = joined([empty_primary([]), table_part("CAT"), small_plain(1).extension("one"), small_plain(2).extension("two")])
+    let filled = joined([small_plain(0).file(), small_plain(1).extension("SCI")])
+    for way in [(science.view_of(), 2u64), (nameless.view_of(), 2), (filled.view_of(), 0), (empty_primary([]).view_of(), 0)] { assert choose(units(way.0)?, .None)? == way.1 }
+    for way in [("1", 1u64), ("err", 1), ("SCI", 2), (" sci ", 2), ("3", 3)] { assert choose(units(science)?, .Some(way.0.clone()))? == way.1 }
+    let picture = open_picture(science, Ask {})?
+    assert picture.notes.len() == 1
+    assert picture.notes[0].contains("HDU 2 (SCI) is read") && picture.notes[0].contains("HDU 1 (ERR), HDU 3 (SCI)") && picture.notes[0].contains("--hdu")
+    assert open_picture(joined([empty_primary([]), small_plain(0).extension("SCI")]), Ask {})?.notes.is_empty()
+}
+
+test "a wrong --hdu names the pictures the file holds" {
+    let file = joined([empty_primary([]), small_plain(0).extension("SCI"), table_part("CAT")])
+    for asked in ["CAT", "2", "0"] { assert reason_of(file, Ask { hdu: .Some(asked.clone()) }).contains("holds no picture. Pictures are in HDU 1 (SCI)") }
+    for asked in ["7", "BPM", "-1", ""] { assert reason_of(file, Ask { hdu: .Some(asked.clone()) }).contains("no such HDU. Pictures are in HDU 1 (SCI)") }
+    assert reason_of(empty_primary([]), Ask { hdu: .Some("1") }).contains("The file holds no pictures")
+}
+
+test "names that are not plain words are never shown" {
+    let file = joined([empty_primary([]), small_plain(0).extension("SCI"), small_plain(0).extension("/a b")])
+    let note = open_picture(file, Ask {})?.notes[0].clone()
+    assert note.contains("HDU 2") && !note.contains("/a b")
+}
+
+test "headers that end early or are not FITS are refused, and later rubbish is not a part" {
+    let whole = small_plain(0).file()
+    assert reason_of([], Ask {}) == "the FITS header has no END card"
+    assert reason_of(whole[0..CARD_BYTES * 3], Ask {}) == "the FITS header has no END card"
+    assert reason_of(whole[CARD_BYTES..], Ask {}) == "the file is not FITS: SIMPLE is not its first card"
+    let binary = whole.clone()
+    binary[CARD_BYTES + 2] = 200
+    assert reason_of(binary, Ask {}) == "the FITS header holds bytes that are not text"
+    let rubbish = whole.clone()
+    for _ in 0..BLOCK_BYTES { rubbish.push('#') }
+    assert units(rubbish)?.len() == 1
+    let cut = joined([whole.clone(), small_plain(0).extension("SCI")])
+    assert units(cut[0..whole.len() + 4 * CARD_BYTES])?.len() == 1
+}
+
+test "sizes too large to count do not break the scan" {
+    let huge = made_part(["SIMPLE  = T", "BITPIX  = 16", "NAXIS   = 3", "NAXIS1  = 4294967296", "NAXIS2  = 4294967296", "NAXIS3  = 4294967296"], [])
+    assert units(huge)?.len() == 1
+    let packed = joined([empty_primary([]), made_part(["XTENSION= 'BINTABLE'", "BITPIX  = 8", "NAXIS   = 2", "NAXIS1  = 8", "NAXIS2  = 9223372036854775807", "PCOUNT  = 0", "TFIELDS = 1", "TTYPE1  = 'COMPRESSED_DATA'", "TFORM1  = '1PB(4)'", "ZIMAGE  = T", "ZBITPIX = 16", "ZNAXIS  = 2", "ZNAXIS1 = 4294967296", "ZNAXIS2 = 4294967296", "ZCMPTYPE= 'RICE_1'"], [])])
+    assert reason_of(packed, Ask {}).contains("its size is more than a file can hold")
+}

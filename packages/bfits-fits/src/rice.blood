@@ -1,0 +1,103 @@
+namespace bfits_fits
+
+const WINDOW_BITS: u64 = 64
+const WINDOW_BYTES: u64 = 8
+
+@derive(Copy)
+pub struct RiceShape {
+    value_bits: u64
+    selector_bits: u64
+    raw_selector: u64
+}
+
+pub fn rice_shape(value_bytes: u64) -> Option<RiceShape> {
+    match value_bytes {
+        1 => .Some(RiceShape { value_bits: 8, selector_bits: 3, raw_selector: 6 }),
+        2 => .Some(RiceShape { value_bits: 16, selector_bits: 4, raw_selector: 14 }),
+        4 => .Some(RiceShape { value_bits: 32, selector_bits: 5, raw_selector: 25 }),
+        _ => .None,
+    }
+}
+
+pub fn RiceShape.least_bytes(shape: RiceShape, values: u64, block: u64) -> u64 { (shape.value_bits + (values + block - 1) / block * shape.selector_bits + 7) / 8 }
+
+@derive(Copy, Eq)
+pub struct Restart {
+    bit: u32
+    last: u32
+}
+
+@inline(never)
+priv fn window_near_end(coded: [u8], byte: u64) -> u64 {
+    let window: u64 = 0
+    for i in 0..WINDOW_BYTES { window = window << 8 | (if byte + i < coded.len() { coded[byte + i].to_u64() } else { 0 }) }
+    window
+}
+
+@inline
+@overflow(wrap)
+priv fn window_at(coded: [u8], bit: u64) -> u64 {
+    let byte = bit >> 3
+    let window = if byte + WINDOW_BYTES <= coded.len() { std.bytes.load_u64_be(coded, byte) } else { window_near_end(coded, byte) }
+    window << (bit & 7)
+}
+
+@inline
+@overflow(wrap)
+priv fn top_bits(window: u64, count: u64) -> u64 { window >> 1 >> (WINDOW_BITS - 1 - count) }
+
+@inline
+@overflow(wrap)
+priv fn signed_step(folded: u32) -> u32 { folded >> 1 ^ (0 - (folded & 1)) }
+
+pub fn rice_start(coded: [u8], shape: RiceShape) -> Restart { Restart { bit: shape.value_bits.to_u32(), last: top_bits(window_at(coded, 0), shape.value_bits).to_u32() } }
+
+@overflow(wrap)
+pub fn rice_decode(coded: [u8], shape: RiceShape, block: u64, from: Restart, mut values: [i32]) -> Option<Restart> {
+    let bits = coded.len() * 8
+    let at = from.bit.to_u64()
+    let last = from.last
+    let unused = (32 - shape.value_bits).to_u32()
+    let is_signed = shape.value_bits > 8
+    let next: u64 = 0
+    while next < values.len() {
+        let end = std.num.min(next + block, values.len())
+        let selector = top_bits(window_at(coded, at), shape.selector_bits)
+        at += shape.selector_bits
+        if at > bits || selector > shape.raw_selector + 1 { return .None }
+        for i in next..end {
+            if selector == shape.raw_selector + 1 {
+                last += signed_step(top_bits(window_at(coded, at), shape.value_bits).to_u32())
+                at += shape.value_bits
+            } else if selector > 0 {
+                let kept = selector - 1
+                let window = window_at(coded, at)
+                let zeros = window.leading_zeros()
+                if zeros + selector <= WINDOW_BITS - 7 {
+                    last += signed_step((zeros << kept | top_bits(window << zeros << 1, kept)).to_u32())
+                    at += zeros + selector
+                } else {
+                    let first_one = one_after(coded, at)
+                    if first_one >= bits { return .None }
+                    last += signed_step(((first_one - at) << kept | top_bits(window_at(coded, first_one + 1), kept)).to_u32())
+                    at = first_one + selector
+                }
+            }
+            values[i] = if is_signed { (last << unused).to_i32() >> unused.to_i32() } else { (last & 0xff).to_i32() }
+        }
+        if at > bits { return .None }
+        next = end
+    }
+    .Some(Restart { bit: at.to_u32(), last })
+}
+
+@inline(never)
+priv fn one_after(coded: [u8], bit: u64) -> u64 {
+    let at = bit
+    while at < coded.len() * 8 {
+        let left = coded[at / 8] & 0xffu8 >> (at % 8).to_u8()
+        if left != 0 { return at / 8 * 8 + left.leading_zeros().to_u64() }
+        at += 8 - at % 8
+    }
+    at
+}

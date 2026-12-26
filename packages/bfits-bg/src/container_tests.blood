@@ -1,0 +1,102 @@
+namespace bfits_bg
+
+const BORDER: bfits_fits.Border = bfits_fits.Border { left: 40, top: 6, right: 24, bottom: 10 }
+
+struct Told {
+    code: u8
+    err: str
+}
+
+priv fn told(folder: str, line: str) -> Told needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { cli.Usage, std.Malformed } {
+    let words: Vec<str> = []
+    for word in line.split(" ") { words.push(if word.ends_with(".fits") || word.ends_with(".fz") || word.ends_with(".json") { "$folder/$word" } else { word.clone() }) }
+    let options = cli.parse<Background>(words)?
+    provide { std.sys.Stdio.Capture } {
+        let code = run_background(options)
+        Told { code, err: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+priv fn plain_stack(planes: u64) -> bfits_fits.Plain fails { bfits_fits.Fault, std.Malformed } {
+    let shape = Synthetic {
+        width: 256,
+        height: 192,
+        planes,
+        texts: [("ROWORDER", "TOP-DOWN"), ("OBJECT", "M 42"), ("CTYPE1", "RA---TAN"), ("CTYPE2", "DEC--TAN")],
+        numbers: [("CRVAL1", "120.5"), ("CRVAL2", "33.25"), ("CRPIX1", "50"), ("CRPIX2", "40.5"), ("CDELT1", "-0.0003"), ("CDELT2", "0.0003")],
+    }
+    bfits_fits.plain_from(synthetic_fits(shape) { p, x, y => TEST_SKY + 0.01 * x.to_f64() / 256.0 + TEST_NOISE * steady_noise(p, x, y) })?
+}
+
+test "an extension and a packed picture give the bytes the plain file gives" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-bg")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        for planes in [1u64, 3] {
+            let plain = plain_stack(planes)?
+            let other = plain_stack(planes)?
+            for i in 0..other.data.len() / 8 { other.data[i * 8 + 1] = 0 }
+            std.sys.Fs.write("$base/plain.fits", plain.file())?
+            std.sys.Fs.write("$base/image.fits", bfits_fits.joined([bfits_fits.empty_primary([]), other.extension("ERR"), plain.extension("SCI")]))?
+            std.sys.Fs.write("$base/packed.fits.fz", bfits_fits.joined([bfits_fits.empty_primary([]), plain.tiled("SCI")]))?
+            assert told(base, "plain.fits -o expected.fits --overwrite")?.code == 0
+            let expected = std.sys.Fs.read("$base/expected.fits")?
+            for line in ["image.fits", "image.fits --hdu 2", "image.fits --hdu sci", "packed.fits.fz", "packed.fits.fz --hdu 1 --threads 1"] {
+                let answer = told(base, "$line -o out.fits --overwrite")?
+                assert answer.code == 0
+                assert answer.err.contains("HDU 2 (SCI) is read") == line.starts_with("image")
+                assert std.sys.Fs.read("$base/out.fits")? == expected
+            }
+            assert told(base, "image.fits --hdu ERR -o out.fits --overwrite")?.code == 0
+            assert std.sys.Fs.read("$base/out.fits")? != expected
+        }
+    }
+}
+
+test "overscan is cut off by default, and the position moves with the picture" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-bg")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let plain = plain_stack(3)?
+        std.sys.Fs.write("$base/plain.fits", plain.file())?
+        assert told(base, "plain.fits -o expected.fits")?.code == 0
+        let expected = std.sys.Fs.read("$base/expected.fits")?
+        for section in ["DATASEC ", "TRIMSEC "] {
+            let framed = plain.framed(BORDER, section, [("CRPIX1", BORDER.left), ("CRPIX2", BORDER.top)])
+            std.sys.Fs.write("$base/framed.fits", framed.file())?
+            std.sys.Fs.write("$base/framed.fits.fz", bfits_fits.joined([bfits_fits.empty_primary([]), framed.tiled("SCI")]))?
+            for name in ["framed.fits", "framed.fits.fz"] {
+                let answer = told(base, "$name -o out.fits --overwrite")?
+                assert answer.code == 0 && answer.err.contains("columns 41 to 296, rows 7 to 198")
+                assert std.sys.Fs.read("$base/out.fits")? == expected
+                let whole = told(base, "$name -o whole.fits --no-trim --overwrite")?
+                assert whole.code == 0 && !whole.err.contains("columns 41")
+                let output = std.sys.Fs.read("$base/whole.fits")?
+                let header = read_header(output)?
+                let frame = read_frame(header, output.len())?
+                assert frame.width == 320 && frame.height == 208 && card_number(header.cards, "CRPIX1") == Option.Some(90.0)
+            }
+        }
+        let header = read_header(expected)?
+        assert card_number(header.cards, "CRPIX1") == Option.Some(50.0) && card_number(header.cards, "CRPIX2") == Option.Some(40.5)
+        for gone in ["DATASEC", "TRIMSEC"] { assert find_card(header.cards, gone).is_none() }
+    }
+}
+
+test "a file without a picture to read is refused and nothing is written" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-bg")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let packed = bfits_fits.joined([bfits_fits.empty_primary([]), plain_stack(1)?.tiled("SCI")])
+        std.sys.Fs.write("$base/empty.fits", bfits_fits.empty_primary([]))?
+        std.sys.Fs.write("$base/packed.fits.fz", packed)?
+        std.sys.Fs.write("$base/cut.fits.fz", packed[0..packed.len() - 2 * BLOCK_BYTES].to_vec())?
+        for way in [("empty.fits", "BITPIX is not -32"), ("packed.fits.fz --hdu CAT", "the file has no such HDU. Pictures are in HDU 1 (SCI)"), ("packed.fits.fz --hdu 0", "holds no picture"), ("cut.fits.fz", "the file ends before its last pixel")] {
+            let answer = told(base, "${way.0} -o out.fits")?
+            assert answer.code == 2 && answer.err.contains(way.1) && !std.sys.Fs.exists("$base/out.fits")?
+        }
+    }
+}

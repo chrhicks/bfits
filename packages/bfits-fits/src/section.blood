@@ -1,0 +1,62 @@
+namespace bfits_fits
+
+const SECTION_CARDS: [str; 2] = ["TRIMSEC", "DATASEC"]
+
+@derive(Copy, Eq)
+pub struct Section {
+    x0: u64
+    y0: u64
+    width: u64
+    height: u64
+}
+
+pub struct Trim {
+    section: Option<Section>
+    notes: Vec<str>
+}
+
+pub fn section_from(text: str, width: u64, height: u64) -> Option<Section> {
+    let plain = text.replace(" ", "")
+    if plain.len() < 2 || !plain.starts_with("[") || !plain.ends_with("]") { return .None }
+    let inside = plain[1..plain.len() - 1].clone()
+    let ranges = inside.split(",")
+    if ranges.len() != 2 { return .None }
+    let .Some(across) = range_from(ranges[0], width) else { return .None }
+    let .Some(down) = range_from(ranges[1], height) else { return .None }
+    .Some(Section { x0: across.0, y0: down.0, width: across.1, height: down.1 })
+}
+
+priv fn range_from(text: str, side: u64) -> Option<(u64, u64)> {
+    let ends = text.split(":")
+    if ends.len() != 2 { return .None }
+    let start: Option<u64> = try std.num.parse_u64(ends[0])
+    let stop: Option<u64> = try std.num.parse_u64(ends[1])
+    let .Some(first) = start else { return .None }
+    let .Some(last) = stop else { return .None }
+    if first == 0 || first > last || last > side { return .None }
+    .Some((first - 1, last - first + 1))
+}
+
+pub fn trim_from(cards: [u8], width: u64, height: u64) -> Trim {
+    let notes: Vec<str> = []
+    for name in SECTION_CARDS {
+        let .Some(text) = card_text(cards, name) else { continue }
+        if !text.starts_with("[") { continue }
+        let .Some(section) = section_from(text, width, height) else {
+            notes.push("$name in the header is not a part of the picture and was ignored")
+            continue
+        }
+        if section == (Section { x0: 0, y0: 0, width, height }) { return Trim { section: .None, notes } }
+        notes.push("only the part named by $name is read: ${section.text()}. --no-trim reads the whole picture")
+        return Trim { section: .Some(section), notes }
+    }
+    Trim { section: .None, notes }
+}
+
+pub fn Section.text(section: Section) -> str { "columns ${section.x0 + 1} to ${section.x0 + section.width}, rows ${section.y0 + 1} to ${section.y0 + section.height}" }
+
+pub fn Section.shifted_reference(section: Section, name: str, value: f64) -> Option<f64> {
+    if name.starts_with("CRPIX1") { return .Some(value - section.x0.to_f64()) }
+    if name.starts_with("CRPIX2") { return .Some(value - section.y0.to_f64()) }
+    .None
+}
