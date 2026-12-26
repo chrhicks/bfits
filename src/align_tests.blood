@@ -104,8 +104,41 @@ test "another field, a mirror image and too few stars are turned away" {
     assert failure(attempt(reference, mirrored)) == "no-match"
     assert failure(attempt(reference, [])) == "no-match"
     assert failure(attempt(reference, reference[..5].to_vec())) == "no-match"
-    let few = field(6, 25)
+    let few = field(6, 9)
     assert failure(attempt(few, few)) == "few-pairs"
+}
+
+test "a dozen stars are enough when nearly all of them agree" {
+    for count in [12u64, 15, 22, 29] {
+        let aligned: u64 = 0
+        for seed in 20u64..40 {
+            let reference = field(seed, count)
+            let wanted = turned(0.4, 14.0, -9.0, [0.0; 2])
+            if attempt(reference, seen(reference, wanted, 0.05)) is .Aligned(found) {
+                assert error(found.map, wanted) < 0.5
+                assert found.rms < 0.1
+                assert found.pairs.len() >= 10
+                aligned += 1
+            }
+        }
+        assert aligned >= 18
+    }
+}
+
+test "few stars of another field, or a few shared among many others, are turned away" {
+    for seed in 40u64..80 {
+        for count in [12u64, 20, 29] { assert failure(attempt(field(seed, count), field(seed + 100, count))) != "aligned" }
+        let mixed = field(seed, 15)
+        let reference = [star for star in mixed]
+        for star in field(seed + 200, 60) { reference.push(star) }
+        for star in field(seed + 300, 60) { mixed.push(star) }
+        assert failure(attempt(sorted(reference), sorted(mixed))) != "aligned"
+    }
+}
+
+test "a sparse field with poorly placed stars is turned away" {
+    let reference = field(7, 22)
+    assert failure(attempt(reference, seen(reference, turned(0.0, 3.0, 2.0, [0.0; 2]), 0.8))) != "aligned"
 }
 
 test "a wrong scale or a fold at a corner is not plausible" {

@@ -6,7 +6,10 @@ const SIGMA_PER_MEDIAN: f64 = 0.849329
 const TUKEY: f64 = 4.685
 const BRIGHT: f64 = 100.0
 const FEWEST_BRIGHT: u64 = 30
-const FEWEST_PAIRS: u64 = 30
+const PLENTY_OF_PAIRS: u64 = 30
+const FEWEST_PAIRS: u64 = 10
+const LEAST_MATCHED: f64 = 0.5
+const SPARSE_RMS: f64 = 0.5
 const LEAST_AREA: f64 = 0.96
 const MOST_AREA: f64 = 1.04
 
@@ -241,14 +244,25 @@ pub fn refine(reference: Vec<bfits.pose.Star>, frame: Vec<bfits.pose.Star>, vote
     for step in steps {
         let pairs = map.pairs(reference, frame, rows, step.0)
         if pairs.len() < FEWEST_PAIRS { return Attempt.Failed(.FewPairs) }
-        let .Some(fitted) = map.refit(step.1, pairs) else { return Attempt.Failed(.BadShape) }
+        let model = if step.1 == .Projective && pairs.len() < PLENTY_OF_PAIRS { Model.Affine } else { step.1 }
+        let .Some(fitted) = map.refit(model, pairs) else { return Attempt.Failed(.BadShape) }
         map = fitted.map
         used = [pairs[i] for i in 0..pairs.len() if fitted.weights[i] > 0.0]
         rms = root_mean_square(pairs, fitted)
     }
-    if used.len() < FEWEST_PAIRS { return Attempt.Failed(.FewPairs) }
+    if used.len() < PLENTY_OF_PAIRS && !map.is_sure(used.len(), rms, reference, frame, width, height) { return Attempt.Failed(.FewPairs) }
     if !map.is_plausible() || !rms.is_finite() { return Attempt.Failed(.BadShape) }
     Attempt.Aligned(Alignment { map, pairs: used, rms })
+}
+
+priv fn Homography.is_sure(map: Homography, pairs: u64, rms: f64, reference: Vec<bfits.pose.Star>, frame: Vec<bfits.pose.Star>, width: u64, height: u64) -> bool {
+    let shared: u64 = 0
+    for star in reference {
+        let landed = map.apply(star.x, star.y)
+        if landed.x >= 0.0 && landed.x < width.to_f64() && landed.y >= 0.0 && landed.y < height.to_f64() { shared += 1 }
+    }
+    let possible = std.num.min(shared, frame.len())
+    pairs >= FEWEST_PAIRS && rms <= SPARSE_RMS && pairs.to_f64() >= LEAST_MATCHED * possible.to_f64()
 }
 
 priv fn root_mean_square(pairs: Vec<bfits.pose.Pair>, fitted: Fitted) -> f64 {
