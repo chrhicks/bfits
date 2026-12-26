@@ -1,0 +1,117 @@
+namespace bfits_spcc
+
+priv fn point(ra: f64, dec: f64) -> bfits_solve.SkyPoint { bfits_solve.SkyPoint { ra: ra * bfits_solve.DEGREE, dec: dec * bfits_solve.DEGREE } }
+
+priv fn number(name: str, value: f64) -> bfits_bg.Card { bfits_bg.Card { name: name.clone(), value: .Number(bfits_bg.number_text(value)) } }
+
+priv fn words(name: str, value: str) -> bfits_bg.Card { bfits_bg.Card { name: name.clone(), value: .Text(value.clone()) } }
+
+priv fn plain_frame() -> bfits_bg.Frame { bfits_bg.Frame { width: 3000, height: 2000, planes: 3, axes: 3, data_at: 2880, row_order: .None } }
+
+priv fn cards_at(ra: f64, dec: f64, ending: str) -> Vec<bfits_bg.Card> {
+    [
+        words("CTYPE1", "RA---TAN$ending"), words("CTYPE2", "DEC--TAN$ending"), number("CRPIX1", 1500.5), number("CRPIX2", 1000.5), number("CRVAL1", ra), number("CRVAL2", dec),
+    ]
+}
+
+priv fn with_matrix(move cards: Vec<bfits_bg.Card>) -> Vec<bfits_bg.Card> {
+    for one in [("CD1_1", -0.0005f64), ("CD1_2", 0.0001), ("CD2_1", 0.0001), ("CD2_2", 0.0005)] { cards.push(number(one.0, one.1)) }
+    cards
+}
+
+test "pixels go to the sky and back, near a pole, across 0 degrees and with distortion" {
+    let config = Config {}
+    for place in [(150.0f64, 20.0f64), (0.01, -5.0), (359.99, 40.0), (80.0, 89.7), (200.0, -89.9)] {
+        for is_bent in [false, true] {
+            let cards = with_matrix(cards_at(place.0, place.1, if is_bent { "-SIP" } else { "" }))
+            if is_bent {
+                for order in ["A_ORDER", "B_ORDER"] { cards.push(number(order, 3.0)) }
+                for term in [("A_2_0", 0.000_002f64), ("A_0_3", -0.000_000_002), ("B_1_1", 0.000_001_5), ("B_3_0", 0.000_000_001)] { cards.push(number(term.0, term.1)) }
+            }
+            let map = read_position(cards, plain_frame(), config)?
+            for pixel in [(0.0f64, 0.0f64), (2999.0, 1999.0), (1500.0, 1000.0), (12.5, 1900.25)] {
+                let back = map.pixel_of(map.sky_at(pixel.0, pixel.1), config)
+                assert back is .Some(at) && (at.x - pixel.0).abs() < 0.000_001 && (at.y - pixel.1).abs() < 0.000_001
+            }
+            let middle = map.sky_at(1499.5, 999.5)
+            assert (middle.dec / bfits_solve.DEGREE - place.1).abs() < 0.000_000_1
+            assert map.pixel_of(point(place.0 + 180.0, -place.1), config).is_none()
+        }
+    }
+}
+
+test "a scale with rotation, a PC matrix and swapped axes mean the same as a CD matrix" {
+    let config = Config {}
+    let turn = 30.0 * bfits_solve.DEGREE
+    let step = 0.0005f64
+    let rotated = cards_at(150.0, 20.0, "")
+    for one in [("CDELT1", -step), ("CDELT2", step), ("CROTA2", 30.0)] { rotated.push(number(one.0, one.1)) }
+    let listed = cards_at(150.0, 20.0, "")
+    for one in [("CDELT1", -step), ("CDELT2", step), ("PC1_1", turn.cos()), ("PC1_2", turn.sin()), ("PC2_1", -turn.sin()), ("PC2_2", turn.cos())] { listed.push(number(one.0, one.1)) }
+    let matrix = [-step * turn.cos(), -step * turn.sin(), -step * turn.sin(), step * turn.cos()]
+    let straight = cards_at(150.0, 20.0, "")
+    for one in [("CD1_1", matrix[0]), ("CD1_2", matrix[1]), ("CD2_1", matrix[2]), ("CD2_2", matrix[3])] { straight.push(number(one.0, one.1)) }
+    let swapped: Vec<bfits_bg.Card> = [
+        words("CTYPE1", "DEC--TAN"), words("CTYPE2", "RA---TAN"), number("CRPIX1", 1500.5), number("CRPIX2", 1000.5), number("CRVAL1", 20.0), number("CRVAL2", 150.0),
+        number("CD1_1", matrix[2]), number("CD1_2", matrix[3]), number("CD2_1", matrix[0]), number("CD2_2", matrix[1]),
+    ]
+    let wanted = read_position(straight, plain_frame(), config)?.sky_at(100.0, 1700.0)
+    for cards in [listed, swapped] {
+        let found = read_position(cards, plain_frame(), config)?.sky_at(100.0, 1700.0)
+        assert (found.ra - wanted.ra).abs() < 0.000_000_000_1 && (found.dec - wanted.dec).abs() < 0.000_000_000_1
+    }
+    let old = read_position(rotated, plain_frame(), config)?
+    assert (old.arcseconds_per_pixel() - 1.8).abs() < 0.000_001
+    assert (old.matrix[0] + step * turn.cos()).abs() < 0.000_000_001 && (old.matrix[1] + step * turn.sin()).abs() < 0.000_000_001 && (old.matrix[2] + step * turn.sin()).abs() < 0.000_000_001
+}
+
+test "positions that can't be read are refused" {
+    let config = Config {}
+    let good = with_matrix(cards_at(150.0, 20.0, ""))
+    assert (try read_position(good, plain_frame(), config)) is .Ok(_)
+    for extra in [number("PV2_1", 0.5), words("RADESYS", "FK4"), number("LONPOLE", 90.0), number("EQUINOX", 1950.0), words("CUNIT1", "rad")] {
+        let cards = good.clone()
+        cards.push(extra.clone())
+        assert (try read_position(cards, plain_frame(), config)) is .Err(_)
+    }
+    let zenithal = with_matrix([words("CTYPE1", "RA---ZPN"), words("CTYPE2", "DEC--ZPN"), number("CRVAL1", 1.0), number("CRVAL2", 1.0), number("CRPIX1", 1.0), number("CRPIX2", 1.0)])
+    assert (try read_position(zenithal, plain_frame(), config)) is .Err(_)
+    assert (try read_position(with_matrix(cards_at(150.0, 20.0, "-SIP")), plain_frame(), config)) is .Err(_)
+    assert (try read_position(cards_at(150.0, 20.0, ""), plain_frame(), config)) is .Err(_)
+    assert (try read_position([], plain_frame(), config)) is .Err(Refusal { reason }) && reason.contains("--solve")
+}
+
+test "a star far outside is not bent back into the picture" {
+    let config = Config {}
+    let cards = with_matrix(cards_at(150.0, 20.0, "-SIP"))
+    for order in ["A_ORDER", "B_ORDER"] { cards.push(number(order, 2.0)) }
+    cards.push(number("A_2_0", -0.000_1))
+    let map = read_position(cards, plain_frame(), config)?
+    assert map.pixel_of(point(140.0, 20.0), config).is_none() && map.pixel_of(point(150.0, 20.0), config).is_some()
+}
+
+test "sky tiles have the numbers of the HEALPix paper" {
+    let bases = [(45.0f64, 60.0f64), (135.0, 60.0), (225.0, 60.0), (315.0, 60.0), (0.0, 0.0), (90.0, 0.0), (180.0, 0.0), (270.0, 0.0), (45.0, -60.0), (135.0, -60.0), (225.0, -60.0), (315.0, -60.0)]
+    for i in 0..bases.len() { assert tile_of(point(bases[i].0, bases[i].1), 0) == i }
+    for level in [1u64, 5, 9] {
+        let share = 1u64 << (2 * level)
+        for i in 0..bases.len() { assert tile_of(point(bases[i].0, bases[i].1), level) / share == i }
+        assert tile_of(point(45.0, 89.99), level) == share - 1 && tile_of(point(45.0, -89.99), level) == 8 * share
+        assert tile_of(point(45.0, 0.001), level) / share == 0 && tile_of(point(45.0, -0.001), level) / share == 8
+    }
+    assert first_id_of(538, 5) == 538 << 49 && last_id_of(538, 5) == (539 << 49) - 1 && tile_of_id(last_id_of(538, 5), 5) == 538
+}
+
+test "a deeper tile lies inside its parent everywhere on the sky" {
+    let dice = std.rand.seeded(11)
+    for _ in 0..4000 {
+        let place = point(360.0 * dice.unit(), std.f64.asin(2.0 * dice.unit() - 1.0) / bfits_solve.DEGREE)
+        for level in 1u64..9 { assert tile_of(place, level) / 4 == tile_of(place, level - 1) }
+    }
+}
+
+test "a picture across 0 degrees touches tiles on both sides" {
+    let map = read_position(with_matrix(cards_at(0.0, 5.0, "")), plain_frame(), Config {})?
+    let tiles = tiles_of(map, Config {})
+    assert tiles.contains(tile_of(point(359.5, 5.0), 5)) && tiles.contains(tile_of(point(0.5, 5.0), 5)) && tiles.len() < 12
+}

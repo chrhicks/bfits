@@ -1,0 +1,159 @@
+namespace bfits_spcc
+
+const MILLISECONDS_PER_SECOND: u64 = 1000
+
+pub struct NetworkFault { reason: str }
+
+pub struct Haul {
+    tiles: u64
+    from_cache: u64
+    fetched: u64
+    bytes_fetched: u64
+    magnitude_limit: f64
+    is_cache_writable: bool
+    in_picture: u64
+    list: StarList
+}
+
+pub struct StarSource {
+    cache: str
+    is_offline: bool
+    kept: Vec<KeptFile>
+}
+
+priv fn tell(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$PROGRAM_NAME: $text") }
+
+pub fn gather_stars(map: SkyMap, source: StarSource, config: Config) -> Haul needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { NetworkFault, Refusal } {
+    let tiles = tiles_of(map, config)
+    if !source.is_offline { guard_tiles(source.cache, tiles, source.kept, config)? }
+    let haul = Haul { tiles: tiles.len(), from_cache: 0, fetched: 0, bytes_fetched: 0, magnitude_limit: 0.0, is_cache_writable: true, in_picture: 0, list: StarList { stars: [], dropped: 0 } }
+    for index in 0..config.band_edges_magnitude.len() {
+        let band = band_at(index, config)
+        let known: Vec<TileRows> = []
+        let missing: Vec<u64> = []
+        for tile in tiles {
+            match read_tile(source.cache, tile, band, config) {
+                .Some(rows) => {
+                    haul.from_cache += 1
+                    known.push(TileRows { tile, rows: rows.clone() })
+                },
+                .None => missing.push(tile),
+            }
+        }
+        if !missing.is_empty() {
+            if source.is_offline { fail NetworkFault { reason: "${missing.len()} of ${tiles.len()} sky tiles are not in the star cache, and --offline forbids fetching them" } }
+            tell("getting star spectra from ${config.service_host}: ${missing.len()} sky tiles, magnitude ${bfits_bg.number_text(band.low)} to ${bfits_bg.number_text(band.high)}")
+            fetch_tiles(missing, band, source, mut known, mut haul, config)?
+        }
+        known.sort_by { a, b => a.tile.cmp(b.tile) }
+        for one in known { read_stars(one.rows, mut haul.list) }
+        haul.magnitude_limit = band.high
+        haul.in_picture = count_inside(map, haul.list.stars, config)
+        if haul.in_picture >= config.target_stars { break }
+    }
+    haul.list.stars.sort_by { a, b => a.id.cmp(b.id) }
+    haul
+}
+
+priv fn count_inside(map: SkyMap, stars: [SpectrumStar], config: Config) -> u64 {
+    let count: u64 = 0
+    for star in stars {
+        if map.pixel_of(star.place, config) is .Some(at) && map.is_inside(at.x, at.y, 0.0) { count += 1 }
+    }
+    count
+}
+
+enum Step {
+    Done
+    Split
+    Again { reason: str, wait_seconds: Option<u64> }
+    Stopped { reason: str }
+}
+
+priv fn fetch_tiles(missing: Vec<u64>, band: Band, source: StarSource, mut known: Vec<TileRows>, mut haul: Haul, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { NetworkFault, Refusal } {
+    let groups: Vec<Vec<u64>> = [missing.clone()]
+    let left = missing.len()
+    let in_a_row: u64 = 0
+    while !groups.is_empty() {
+        let last = groups.len() - 1
+        let group = groups[last].clone()
+        groups.truncate(last)
+        let attempt: u64 = 0
+        let timeouts: u64 = 0
+        loop {
+            attempt += 1
+            let reply = ask_service(group, band, config)
+            if reply is .TimedOut {
+                timeouts += 1
+                in_a_row += 1
+            } else { in_a_row = 0 }
+            if in_a_row >= config.timeouts_in_a_row { fail NetworkFault { reason: unfinished("${config.service_host} gave no answer $in_a_row times in a row", left) } }
+            let step = match reply {
+                .Table(file) => take_table(file, group, band, source, mut known, mut haul, config)?,
+                .Busy { reason, wait_seconds } => Step.Again { reason: reason.clone(), wait_seconds },
+                .TimedOut => if timeouts >= config.timeouts_before_split && group.len() > 1 { Step.Split } else { Step.Again { reason: "${config.service_host} took too long to answer", wait_seconds: .None } },
+                .Failed(reason) => Step.Stopped { reason: reason.clone() },
+            }
+            match step {
+                .Done => {
+                    left -= group.len()
+                    break
+                },
+                .Split => {
+                    tell("asking ${config.service_host} for ${group.len()} sky tiles in two parts")
+                    let half = group.len() / 2
+                    groups.push(group.slice(half, group.len()))
+                    groups.push(group.slice(0, half))
+                    break
+                },
+                .Again { reason, wait_seconds } => {
+                    if attempt >= config.tries { fail NetworkFault { reason: unfinished(reason, left) } }
+                    tell("$reason. Trying again, attempt ${attempt + 1} of ${config.tries}")
+                    pause(attempt, wait_seconds, reason, left, config)?
+                },
+                .Stopped { reason } => fail NetworkFault { reason: unfinished(reason, left) },
+            }
+        }
+    }
+}
+
+priv fn unfinished(reason: str, left: u64) -> str { "$reason. $left sky tiles are still missing. Tiles that arrived are kept, so a later run goes on from there" }
+
+priv fn pause(attempt: u64, wait_seconds: Option<u64>, reason: str, left: u64, config: Config) needs { std.sys.Clock } fails { NetworkFault } {
+    let wait_ms = match wait_seconds {
+        .Some(asked) => {
+            if asked > config.retry_after_most_seconds { fail NetworkFault { reason: unfinished("$reason and asks to wait $asked seconds", left) } }
+            asked * MILLISECONDS_PER_SECOND
+        },
+        .None => std.num.min(config.retry_pause_ms << std.num.min(attempt - 1, 16), config.retry_pause_most_ms),
+    }
+    std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+}
+
+priv fn take_table(file: [u8], group: [u64], band: Band, source: StarSource, mut known: Vec<TileRows>, mut haul: Haul, config: Config) -> Step needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
+    let checked = try split_reply(file, group, band, config)
+    match checked {
+        .Ok(split) => {
+            if split.is_cut { return if group.len() > 1 { Step.Split } else { Step.Stopped { reason: "a sky tile holds more stars than one request may return" } } }
+            haul.bytes_fetched += file.len()
+            for one in split.tiles {
+                haul.fetched += 1
+                if haul.is_cache_writable { haul.is_cache_writable = store_tile(source.cache, one.tile, band, one.rows, source.kept, config)? }
+                known.push(one.clone())
+            }
+            .Done
+        },
+        .Err(fault) => .Stopped("the reply of ${config.service_host} can't be used: ${fault.reason}"),
+    }
+}
+
+struct SplitReply {
+    is_cut: bool
+    tiles: Vec<TileRows>
+}
+
+priv fn split_reply(file: [u8], group: [u64], band: Band, config: Config) -> SplitReply fails { TableFault } {
+    let span = star_table(file)?
+    if span.rows >= config.max_rows { return SplitReply { is_cut: true, tiles: [] } }
+    SplitReply { is_cut: false, tiles: rows_by_tile(file[span.rows_at..span.rows_at + span.rows * STAR_BYTES], group, band, config.tile_level)? }
+}

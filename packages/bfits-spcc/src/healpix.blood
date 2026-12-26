@@ -1,0 +1,75 @@
+namespace bfits_spcc
+
+const BASE_COLUMNS: u64 = 4
+const EQUATORIAL_LIMIT: f64 = 2.0 / 3.0
+pub const DEEPEST_ID_BITS: u64 = 59
+
+pub fn tile_of(point: bfits_solve.SkyPoint, level: u64) -> u64 {
+    let side = 1u64 << level
+    let sides = side.to_f64()
+    let height = point.dec.sin()
+    let quarters = bfits_solve.normal_ra(point.ra) / bfits_solve.QUARTER_TURN
+    let face: u64 = 0
+    let across: u64 = 0
+    let up: u64 = 0
+    if height.abs() <= EQUATORIAL_LIMIT {
+        let along = sides * (0.5 + quarters)
+        let rise = sides * height * 0.75
+        let falling = (along - rise).floor().to_u64()
+        let rising = (along + rise).floor().to_u64()
+        let falling_face = falling / side
+        let rising_face = rising / side
+        face = if falling_face == rising_face { falling_face % BASE_COLUMNS + BASE_COLUMNS } else if falling_face < rising_face { falling_face % BASE_COLUMNS } else { rising_face % BASE_COLUMNS + 2 * BASE_COLUMNS }
+        across = rising % side
+        up = side - falling % side - 1
+    } else {
+        let column = std.num.min(quarters.to_u64(), BASE_COLUMNS - 1)
+        let share = quarters - column.to_f64()
+        let radius = sides * point.dec.cos() * (3.0 / (1.0 + height.abs())).sqrt()
+        let rising = std.num.min((share * radius).to_u64(), side - 1)
+        let falling = std.num.min(((1.0 - share) * radius).to_u64(), side - 1)
+        if height > 0.0 {
+            face = column
+            across = side - falling - 1
+            up = side - rising - 1
+        } else {
+            face = column + 2 * BASE_COLUMNS
+            across = rising
+            up = falling
+        }
+    }
+    face * side * side + interleaved(across, up, level)
+}
+
+priv fn interleaved(across: u64, up: u64, level: u64) -> u64 {
+    let mixed: u64 = 0
+    for bit in 0..level {
+        mixed |= (across >> bit & 1) << (2 * bit)
+        mixed |= (up >> bit & 1) << (2 * bit + 1)
+    }
+    mixed
+}
+
+pub fn first_id_of(tile: u64, level: u64) -> u64 { tile << (DEEPEST_ID_BITS - 2 * level) }
+
+pub fn last_id_of(tile: u64, level: u64) -> u64 { first_id_of(tile + 1, level) - 1 }
+
+pub fn tile_of_id(id: u64, level: u64) -> u64 { id >> (DEEPEST_ID_BITS - 2 * level) }
+
+pub fn tiles_of(map: SkyMap, config: Config) -> Vec<u64> {
+    let tiles: Vec<u64> = []
+    let last = (config.cover_points - 1).to_f64()
+    for row in 0..config.cover_points {
+        for column in 0..config.cover_points {
+            let x = map.width.to_f64() * column.to_f64() / last - 0.5
+            let y = map.height.to_f64() * row.to_f64() / last - 0.5
+            tiles.push(tile_of(map.sky_at(x, y), config.tile_level))
+        }
+    }
+    std.slice.sort_u64(mut tiles)
+    let single: Vec<u64> = []
+    for tile in tiles {
+        if single.is_empty() || single[single.len() - 1] != tile { single.push(tile) }
+    }
+    single
+}

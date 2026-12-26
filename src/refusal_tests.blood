@@ -13,7 +13,7 @@ priv fn aimed(object: str, filter: str) -> bfits.night.Taken {
     taken
 }
 
-priv fn code(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+priv fn code(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     let all: Vec<str> = ["stack"]
     for word in words { all.push(word.clone()) }
     bfits.run(all)

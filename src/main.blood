@@ -2,7 +2,7 @@ namespace bfits
 
 /// Measures raw FITS camera frames and draws previews of them.
 @derive(cli.Command)
-@cli.Command(name: "bfits", version: "0.5.0")
+@cli.Command(name: "bfits", version: "0.6.0")
 pub enum App {
     /// Measure one frame, and draw its preview in the same pass if asked.
     Analyze { args: Analyze },
@@ -18,6 +18,8 @@ pub enum App {
     Background { args: bfits_bg.Background },
     /// Find where on the sky a picture points, from its stars alone.
     Solve { args: bfits_solve.Solve },
+    /// Give a colour stack true colours, from the Gaia spectra of its own stars.
+    Spcc { args: bfits_spcc.Spcc },
 }
 
 @derive(cli.Command)
@@ -288,11 +290,11 @@ pub struct LiveRun {
     threads: u64,
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } {
     provide { std.tasks.PoolTasks } { run(std.os.args()) }
 }
 
-pub fn run(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+pub fn run(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
     try {
         match cli.parse<App>(words)? {
             .Analyze(args) => bfits.commands.analyze(args)?,
@@ -305,6 +307,7 @@ pub fn run(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
             },
             .Background(args) => bfits_bg.run_background(args),
             .Solve(args) => bfits_solve.run_solve(args),
+            .Spcc(args) => bfits_spcc.run_spcc(args),
         }
     } catch { usage => cli.report(usage) }
 }

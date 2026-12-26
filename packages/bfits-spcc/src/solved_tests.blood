@@ -1,0 +1,53 @@
+namespace bfits_spcc
+
+priv fn write_catalogue(folder: str, stars: [MadeStar]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir(folder)?
+    for index in 0..bfits_solve.CATALOGUE_TILES {
+        let cell = bfits_solve.catalogue_cell(index)
+        let mine: Vec<bfits_solve.MadeStar> = []
+        for star in stars {
+            let ra = star.ra * bfits_solve.DEGREE
+            let dec = star.dec * bfits_solve.DEGREE
+            if dec < cell.low || dec >= cell.high || ra < cell.left || ra >= cell.left + cell.width { continue }
+            mine.push(bfits_solve.MadeStar { ra24: (ra / bfits_solve.RA_STEP).round().to_u32(), dec24: (dec / bfits_solve.DEC_STEP).round().to_i32(), code: (100.0 - 25.0 * star.light.log10()).round().to_u32() })
+        }
+        std.sys.Fs.write("$folder/${cell.file_name()}", bfits_solve.tile_bytes(move mine))?
+    }
+}
+
+test "a picture without a position is placed by its stars first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let stars = write_scene(base, Shot {})?
+        write_catalogue("$base/sky", stars)?
+        let optics = made_optics("$base/curves", .None)?
+        std.sys.Fs.write("$base/in.fits", made_picture(Shot { has_position: false, texts: [("OBSERVER", "Planted Person")], numbers: [("RA", "149.2"), ("DEC", "20.6")] }, stars, optics.responses, optics.white_signal))?
+        let answer = answer_to(base, ["-o", "$base/out.fits", "--json", "-", "--solve", "--catalog", "$base/sky"])?
+        assert answer.code == 0
+        let report = report_in(answer.out)?
+        let gains = numbers_at(report, "gains")?
+        for plane in 0..COLOURS { assert (gains[plane] / MADE_GAINS[plane] - 1.0).abs() < 0.005 }
+        assert number_at(report.get("stars")?, "used")? > 100.0
+        let after = std.sys.Fs.read("$base/out.fits")?
+        let header = bfits_bg.read_header(after)?
+        assert bfits_bg.card_text(header.cards, "CTYPE1") == Option.Some("RA---TAN-SIP") && !after[0..header.data_at].to_str()?.contains("Planted")
+        assert (try read_position(header.cards, picture_frame(after)?, Config {})) is .Ok(_)
+    }
+}
+
+priv fn picture_frame(file: [u8]) -> bfits_bg.Frame fails { bfits_bg.Refusal } { bfits_bg.read_frame(bfits_bg.read_header(file)?, file.len())? }
+
+test "a picture whose stars fit nowhere ends with 3 and writes nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_curves("$base/curves")?
+        write_catalogue("$base/sky", [])?
+        std.sys.Fs.write("$base/in.fits", made_picture(Shot { has_position: false }, [], made_optics("$base/curves", .None)?.responses, [1.0, 1.0, 1.0]))?
+        let answer = answer_to(base, ["-o", "$base/out.fits", "--solve", "--catalog", "$base/sky"])?
+        assert answer.code == 3 && !answer.err.is_empty() && files_in(base) == ["curves", "in.fits", "sky"]
+    }
+}

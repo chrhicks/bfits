@@ -1,0 +1,158 @@
+namespace bfits_spcc
+
+pub const STAR_BYTES: u64 = 356
+const FLUX_AT: u64 = 28
+const FLUX_UNIT: str = "W.m**-2.nm**-1"
+const COLUMN_NAMES: [str; 6] = ["source_id", "ra", "dec", "phot_g_mean_mag", "flux", "flux_error"]
+const COLUMN_FORMS: [str; 6] = ["K", "D", "D", "E", "41E", "41E"]
+const COLUMN_UNITS: [str; 6] = ["", "deg", "deg", "mag", FLUX_UNIT, FLUX_UNIT]
+
+pub struct TableFault { reason: str }
+
+@derive(Copy)
+pub struct Band {
+    index: u64
+    low: f64
+    high: f64
+}
+
+pub fn band_at(index: u64, config: Config) -> Band {
+    Band { index, low: if index == 0 { config.band_floor_magnitude } else { config.band_edges_magnitude[index - 1] }, high: config.band_edges_magnitude[index] }
+}
+
+pub struct SpectrumStar {
+    id: u64
+    place: bfits_solve.SkyPoint
+    magnitude: f64
+    flux: Vec<f64>
+}
+
+@derive(Copy)
+pub struct TableSpan {
+    head_at: u64
+    rows_at: u64
+    rows: u64
+}
+
+struct ExtensionCards {
+    cards: Vec<bfits_bg.Card>
+    end: u64
+}
+
+priv fn extension_cards(file: [u8], start: u64) -> ExtensionCards fails { TableFault } {
+    let cards: Vec<bfits_bg.Card> = []
+    let at = start
+    loop {
+        if file.len() < at + bfits_bg.CARD_BYTES { fail TableFault { reason: "the table header has no end" } }
+        let raw = file[at..at + bfits_bg.CARD_BYTES]
+        at += bfits_bg.CARD_BYTES
+        let .Ok(name) = try std.bytes.to_str_ascii(raw[0..bfits_bg.KEYWORD_BYTES]) else { fail TableFault { reason: "the table header is not text" } }
+        let keyword = std.text.trim_end(name)
+        if keyword == "END" { break }
+        if raw[bfits_bg.KEYWORD_BYTES] == '=' && raw[bfits_bg.KEYWORD_BYTES + 1] == ' ' { cards.push(bfits_bg.Card { name: keyword, value: bfits_bg.card_value(raw[bfits_bg.KEYWORD_BYTES + 2..]) }) }
+    }
+    let used = at - start
+    ExtensionCards { cards, end: at + bfits_bg.padding_after(used) }
+}
+
+pub fn star_table(file: [u8]) -> TableSpan fails { TableFault } {
+    let first = bfits_bg.read_header(file) catch { bfits_bg.Refusal { .. } => fail TableFault { reason: "it is not FITS" } }
+    if bfits_bg.card_whole(first.cards, "NAXIS") != Option.Some(0) { fail TableFault { reason: "its first part holds data" } }
+    let head_at = first.data_at
+    let table = extension_cards(file, head_at)?
+    let cards = table.cards.view_of()
+    if bfits_bg.card_text(cards, "XTENSION") != Option.Some("BINTABLE") { fail TableFault { reason: "it holds no table" } }
+    for whole in [("BITPIX", 8u64), ("NAXIS", 2), ("NAXIS1", STAR_BYTES), ("PCOUNT", 0), ("GCOUNT", 1), ("TFIELDS", COLUMN_NAMES.len())] {
+        if bfits_bg.card_whole(cards, whole.0) != Option.Some(whole.1) { fail TableFault { reason: "${whole.0} of its table is not ${whole.1}" } }
+    }
+    for i in 0..COLUMN_NAMES.len() {
+        let column = i + 1
+        if bfits_bg.card_text(cards, "TTYPE$column") != Option.Some(COLUMN_NAMES[i].clone()) || bfits_bg.card_text(cards, "TFORM$column") != Option.Some(COLUMN_FORMS[i].clone()) { fail TableFault { reason: "column $column is not ${COLUMN_NAMES[i]}" } }
+        if (bfits_bg.card_text(cards, "TUNIT$column") ?? "") != COLUMN_UNITS[i] { fail TableFault { reason: "column $column has another unit" } }
+    }
+    let .Some(rows) = bfits_bg.card_whole(cards, "NAXIS2") else { fail TableFault { reason: "its table has no row count" } }
+    if table.end > file.len() || rows > (file.len() - table.end) / STAR_BYTES { fail TableFault { reason: "it ends before its last row" } }
+    TableSpan { head_at, rows_at: table.end, rows }
+}
+
+pub fn id_at(rows: [u8], row: u64) -> u64 { bits_at(rows, row * STAR_BYTES) }
+
+priv fn bits_at(bytes: [u8], at: u64) -> u64 {
+    let bits: u64 = 0
+    for i in 0u64..8 { bits = bits << 8 | bytes[at + i].to_u64() }
+    bits
+}
+
+priv fn magnitude_at(rows: [u8], row: u64) -> f64 { bfits_bg.sample_at(rows, row * STAR_BYTES + FLUX_AT - bfits_bg.SAMPLE_BYTES).to_f64() }
+
+pub struct TileRows {
+    tile: u64
+    rows: Vec<u8>
+}
+
+pub fn rows_by_tile(rows: [u8], tiles: [u64], band: Band, level: u64) -> Vec<TileRows> fails { TableFault } {
+    let order: Vec<u64> = Vec.from_fn(rows.len() / STAR_BYTES) { i => i }
+    order.sort_by { a, b => id_at(rows, a).cmp(id_at(rows, b)) }
+    let split: Vec<TileRows> = []
+    for tile in tiles { split.push(TileRows { tile, rows: [] }) }
+    let last: Option<u64> = .None
+    for row in order {
+        let id = id_at(rows, row)
+        if last == Option.Some(id) { fail TableFault { reason: "it holds a star twice" } }
+        last = .Some(id)
+        let magnitude = magnitude_at(rows, row)
+        if !(magnitude >= band.low && magnitude < band.high) { fail TableFault { reason: "it holds a star outside the brightness asked for" } }
+        let tile = tile_of_id(id, level)
+        let .Some(at) = tiles.find_index({ one => one == tile }) else { fail TableFault { reason: "it holds a star outside the sky asked for" } }
+        split[at].rows.append_move(rows[row * STAR_BYTES..(row + 1) * STAR_BYTES].to_vec())
+    }
+    split
+}
+
+pub struct StarList {
+    stars: Vec<SpectrumStar>
+    dropped: u64
+}
+
+pub fn read_stars(rows: [u8], mut list: StarList) {
+    for row in 0..rows.len() / STAR_BYTES {
+        let at = row * STAR_BYTES
+        let ra = std.f64.from_bits(bits_at(rows, at + 8))
+        let dec = std.f64.from_bits(bits_at(rows, at + 16))
+        let flux: Vec<f64> = Vec.with_capacity(SPECTRUM_POINTS)
+        let light = 0.0
+        for i in 0..SPECTRUM_POINTS {
+            let value = bfits_bg.sample_at(rows, at + FLUX_AT + i * bfits_bg.SAMPLE_BYTES).to_f64()
+            flux.push(value)
+            light += value
+        }
+        if !(ra.is_finite() && dec.is_finite() && light.is_finite() && light > 0.0) {
+            list.dropped += 1
+            continue
+        }
+        list.stars.push(SpectrumStar { id: id_at(rows, row), place: bfits_solve.SkyPoint { ra: ra * bfits_solve.DEGREE, dec: dec * bfits_solve.DEGREE }, magnitude: magnitude_at(rows, row), flux })
+    }
+}
+
+pub fn table_bytes(rows: [u8]) -> std.bytes.Bytes {
+    let out = bfits_bg.HeaderWriter.new()
+    out.text("XTENSION", "BINTABLE")
+    out.whole("BITPIX", 8)
+    out.whole("NAXIS", 2)
+    out.whole("NAXIS1", STAR_BYTES)
+    out.whole("NAXIS2", rows.len() / STAR_BYTES)
+    out.whole("PCOUNT", 0)
+    out.whole("GCOUNT", 1)
+    out.whole("TFIELDS", COLUMN_NAMES.len())
+    for i in 0..COLUMN_NAMES.len() {
+        let column = i + 1
+        out.text("TTYPE$column", COLUMN_NAMES[i])
+        out.text("TFORM$column", COLUMN_FORMS[i])
+        if !COLUMN_UNITS[i].is_empty() { out.text("TUNIT$column", COLUMN_UNITS[i]) }
+    }
+    let bytes = bfits_bg.HeaderWriter.finish(move out)
+    bytes.push_bytes(rows)
+    let padded = bytes.len() + bfits_bg.padding_after(bytes.len())
+    bytes.resize(padded, 0)
+    bytes
+}

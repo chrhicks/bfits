@@ -1,0 +1,311 @@
+namespace bfits_spcc
+
+pub const MADE_RA_DEGREES: f64 = 149.1
+pub const MADE_DEC_DEGREES: f64 = 20.7
+pub const MADE_SENSOR: str = "Made Camera"
+pub const MADE_GAINS: [f64; 3] = [1.3, 1.0, 1.6]
+const MADE_PIXEL_DEGREES: f64 = 0.0006
+const MADE_STARS: u64 = 150
+const MADE_EDGE_PIXELS: f64 = 34.0
+const MADE_WIDTHS: [f64; 3] = [1.35, 1.2, 1.25]
+const MADE_REACH_PIXELS: f64 = 9.0
+
+pub struct Shot {
+    width: u64 = 900
+    height: u64 = 700
+    levels: [f64; 3] = [0.004, 0.006, 0.0045]
+    noise: f64 = 0.00001
+    texts: Vec<(str, str)> = []
+    numbers: Vec<(str, str)> = []
+    has_position: bool = true
+    has_curl_in_sky: bool = true
+    stars: u64 = 150
+    hole: Option<u64> = Option.None
+}
+
+pub fn shot_cards(shot: Shot) -> std.bytes.Bytes {
+    let out = bfits_bg.HeaderWriter.new()
+    out.logical("SIMPLE", true)
+    out.number("BITPIX", "-32")
+    out.whole("NAXIS", 3)
+    out.whole("NAXIS1", shot.width)
+    out.whole("NAXIS2", shot.height)
+    out.whole("NAXIS3", 3)
+    for card in shot.texts { out.text(card.0, card.1) }
+    for card in shot.numbers { out.number(card.0, card.1) }
+    if shot.has_position {
+        let ending = if shot.has_curl_in_sky { "-SIP" } else { "" }
+        out.text("CTYPE1", "RA---TAN$ending")
+        out.text("CTYPE2", "DEC--TAN$ending")
+        out.number("CRPIX1", "${bfits_bg.number_text(shot.width.to_f64() / 2.0 + 0.5)}")
+        out.number("CRPIX2", "${bfits_bg.number_text(shot.height.to_f64() / 2.0 + 0.5)}")
+        out.number("CRVAL1", bfits_bg.number_text(MADE_RA_DEGREES))
+        out.number("CRVAL2", bfits_bg.number_text(MADE_DEC_DEGREES))
+        out.number("CD1_1", bfits_bg.number_text(-MADE_PIXEL_DEGREES))
+        out.number("CD1_2", "0.00001")
+        out.number("CD2_1", "0.00001")
+        out.number("CD2_2", bfits_bg.number_text(MADE_PIXEL_DEGREES))
+        if shot.has_curl_in_sky {
+            for order in ["A_ORDER", "B_ORDER"] { out.whole(order, 2) }
+            for term in [("A_2_0", "1.0E-5"), ("A_1_1", "0.0"), ("A_0_2", "-4.0E-6"), ("B_2_0", "3.0E-6"), ("B_1_1", "0.0"), ("B_0_2", "8.0E-6")] { out.number(term.0, term.1) }
+        }
+    }
+    bfits_bg.HeaderWriter.finish(move out)
+}
+
+pub fn shot_map(shot: Shot) -> SkyMap fails { Refusal, bfits_bg.Refusal } {
+    let head = shot_cards(shot)
+    let frame = bfits_bg.Frame { width: shot.width, height: shot.height, planes: 3, axes: 3, data_at: head.len(), row_order: .None }
+    read_position(bfits_bg.read_header(head.view_of())?.cards, frame, Config {})?
+}
+
+pub fn curve_json(kind: str, name: str, model: str, channel: str, points: [(f64, f64)], more: str) -> str {
+    let wavelengths: Vec<str> = []
+    let values: Vec<str> = []
+    for point in points {
+        wavelengths.push(bfits_bg.number_text(point.0))
+        values.push(bfits_bg.number_text(point.1))
+    }
+    let place = if channel.is_empty() { "" } else { "\"channel\": \"$channel\", " }
+    "{\"type\": \"$kind\", \"name\": \"$name\", \"model\": \"$model\", $place$more\"dataQualityMarker\": 3, \"wavelength\": {\"value\": [${std.text.join(wavelengths, ", ")}], \"units\": \"nm\"}, \"values\": {\"value\": [${std.text.join(values, ", ")}], \"range\": 1}}"
+}
+
+pub fn write_curves(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$folder/sensors")?
+    std.sys.Fs.make_dir_all("$folder/white")?
+    let sensor: Vec<str> = [
+        curve_json("OSC_SENSOR", "Made Camera Red", MADE_SENSOR, "RED", [(400.0, 0.05), (560.0, 0.05), (610.0, 0.8), (700.0, 0.5), (790.0, 0.1)], ""),
+        curve_json("OSC_SENSOR", "Made Camera Green", MADE_SENSOR, "GREEN", [(400.0, 0.05), (480.0, 0.2), (530.0, 0.9), (600.0, 0.06), (790.0, 0.02)], ""),
+        curve_json("OSC_SENSOR", "Made Camera Blue", MADE_SENSOR, "BLUE", [(400.0, 0.4), (460.0, 0.8), (520.0, 0.3), (580.0, 0.03), (790.0, 0.01)], ""),
+    ]
+    std.sys.Fs.write("$folder/sensors/made.json", std.bytes.of_str("[${std.text.join(sensor, ", ")}]"))?
+    std.sys.Fs.write("$folder/sensors/mono.json", std.bytes.of_str(curve_json("MONO_SENSOR", "Made Mono", "Made Mono", "", [(400.0, 0.6), (550.0, 0.9), (790.0, 0.3)], "")))?
+    let filters: Vec<str> = [
+        curve_json("MONO_FILTER", "Made R", "", "RED", [(590.0, 0.0), (600.0, 1.0), (690.0, 1.0), (700.0, 0.0)], ""),
+        curve_json("MONO_FILTER", "Made G", "", "GREEN", [(490.0, 0.0), (500.0, 1.0), (570.0, 1.0), (580.0, 0.0)], ""),
+        curve_json("MONO_FILTER", "Made B", "", "BLUE", [(410.0, 0.0), (420.0, 1.0), (500.0, 1.0), (510.0, 0.0)], ""),
+        curve_json("OSC_FILTER", "Made Clear", "", "", [(300.0, 0.5), (900.0, 0.5)], ""),
+        curve_json("OSC_LPF", "Made Block", "", "", [(400.0, 0.9), (680.0, 0.9), (700.0, 0.0)], ""),
+        "{\"type\": \"OSC_FILTER\", \"name\": \"Made Broken\", \"wavelength\": {\"value\": [400], \"units\": \"nm\"}, \"values\": {\"value\": [1, 2], \"range\": 1}}",
+    ]
+    std.sys.Fs.write("$folder/filters.json", std.bytes.of_str("[${std.text.join(filters, ", ")}]"))?
+    let whites: Vec<str> = [
+        curve_json("WB_REF", DEFAULT_WHITE, "", "", [(380.0, 0.7), (500.0, 0.9), (600.0, 1.0), (820.0, 0.9)], ""),
+        curve_json("WB_REF", "Star, type G2(v)", "", "", [(380.0, 0.8), (480.0, 1.1), (600.0, 1.0), (820.0, 0.7)], ""),
+        curve_json("WB_REF", "Made Twin", "", "", [(380.0, 1.0), (820.0, 1.0)], ""),
+        curve_json("WB_REF", "Made Twin", "", "", [(380.0, 1.0), (820.0, 0.5)], ""),
+    ]
+    std.sys.Fs.write("$folder/white/made.json", std.bytes.of_str("[${std.text.join(whites, ", ")}]"))?
+    std.sys.Fs.write("$folder/broken.json", std.bytes.of_str("{ not json"))?
+}
+
+pub fn made_flux(tilt: f64, brightness: f64) -> Vec<f64> {
+    Vec.from_fn(SPECTRUM_POINTS) { i =>
+        let place = (i.to_f64() - 20.0) / 20.0
+        brightness * 0.000_000_000_000_000_1 * (tilt * place + 0.15 * place * place).exp()
+    }
+}
+
+pub fn star_row(id: u64, ra_degrees: f64, dec_degrees: f64, magnitude: f64, flux: [f64]) -> Vec<u8> {
+    let row = std.bytes.Bytes.new()
+    row.push_u64_be(id)
+    row.push_u64_be(ra_degrees.to_bits())
+    row.push_u64_be(dec_degrees.to_bits())
+    row.push_u32_be(magnitude.to_f32().to_bits())
+    for value in flux { row.push_u32_be(value.to_f32().to_bits()) }
+    for value in flux { row.push_u32_be((value * 0.01).to_f32().to_bits()) }
+    row.view_of().to_vec()
+}
+
+pub fn table_reply(rows: [u8]) -> Vec<u8> {
+    let out = bfits_bg.HeaderWriter.new()
+    out.logical("SIMPLE", true)
+    out.whole("BITPIX", 8)
+    out.whole("NAXIS", 0)
+    out.logical("EXTEND", true)
+    let bytes = bfits_bg.HeaderWriter.finish(move out)
+    bytes.push_bytes(table_bytes(rows).view_of())
+    bytes.view_of().to_vec()
+}
+
+pub struct MadeStar {
+    x: f64
+    y: f64
+    id: u64
+    ra: f64
+    dec: f64
+    magnitude: f64
+    flux: Vec<f64>
+    light: f64
+}
+
+pub fn made_stars(shot: Shot) -> Vec<MadeStar> fails { Refusal, bfits_bg.Refusal } {
+    let map = shot_map(shot)?
+    let dice = std.rand.seeded(77)
+    let stars: Vec<MadeStar> = []
+    let across: u64 = 15
+    for i in 0..std.num.min(shot.stars, MADE_STARS) {
+        let column = (i % across).to_f64()
+        let row = (i / across).to_f64()
+        let x = MADE_EDGE_PIXELS + (column + 0.4 + 0.2 * dice.unit()) * (shot.width.to_f64() - 2.0 * MADE_EDGE_PIXELS) / across.to_f64()
+        let y = MADE_EDGE_PIXELS + (row + 0.4 + 0.2 * dice.unit()) * (shot.height.to_f64() - 2.0 * MADE_EDGE_PIXELS) / 10.0
+        let place = map.sky_at(x, y)
+        let light = 0.2 + 1.6 * dice.unit()
+        let tilt = -0.9 + 1.8 * dice.unit()
+        stars.push(MadeStar { x, y, id: first_id_of(tile_of(place, 5), 5) + 1000 * i + 7, ra: place.ra / bfits_solve.DEGREE, dec: place.dec / bfits_solve.DEGREE, magnitude: 11.0 + 0.001 * i.to_f64(), flux: made_flux(tilt, light), light })
+    }
+    stars
+}
+
+pub fn made_rows(stars: [MadeStar]) -> Vec<u8> {
+    let rows: Vec<u8> = []
+    for star in stars { rows.append_move(star_row(star.id, star.ra, star.dec, star.magnitude, star.flux)) }
+    rows
+}
+
+pub fn made_picture(shot: Shot, stars: [MadeStar], responses: [Response], white: [f64; 3]) -> Vec<u8> {
+    let planes: Vec<Vec<f64>> = []
+    let dice = std.rand.seeded(5)
+    for plane in 0..COLOURS { planes.push(Vec.from_fn(shot.width * shot.height) { _ => shot.levels[plane] + shot.noise * (dice.unit() + dice.unit() + dice.unit() - 1.5) * 2.0 }) }
+    for star in stars {
+        for plane in 0..COLOURS {
+            let light = 10_000_000_000_000_000.0f64 * responses[plane].signal(star.flux) / white[plane] / MADE_GAINS[plane]
+            stamp(mut planes[plane], shot, star, light, MADE_WIDTHS[plane])
+        }
+    }
+    let bytes = shot_cards(shot)
+    for plane in 0..COLOURS {
+        for i in 0..shot.width * shot.height {
+            let is_hole = shot.hole is .Some(columns) && i % shot.width < columns
+            bytes.push_u32_be(if is_hole { 0 } else { planes[plane][i].to_f32().to_bits() })
+        }
+    }
+    let padded = bytes.len() + bfits_bg.padding_after(bytes.len())
+    bytes.resize(padded, 0)
+    bytes.view_of().to_vec()
+}
+
+priv fn stamp(mut plane: Vec<f64>, shot: Shot, star: MadeStar, light: f64, sigma: f64) {
+    let left = std.f64.max(star.x - MADE_REACH_PIXELS, 0.0).ceil().to_u64()
+    let top = std.f64.max(star.y - MADE_REACH_PIXELS, 0.0).ceil().to_u64()
+    let peak = light / (std.f64.TAU * sigma * sigma)
+    for y in top..std.num.min(top + 19, shot.height) {
+        for x in left..std.num.min(left + 19, shot.width) {
+            let dx = x.to_f64() - star.x
+            let dy = y.to_f64() - star.y
+            plane[y * shot.width + x] += peak * (-(dx * dx + dy * dy) / (2.0 * sigma * sigma)).exp()
+        }
+    }
+}
+
+pub fn made_optics(curves: str, narrowband: Option<str>) -> Optics needs { std.sys.Fs } fails { Refusal, std.sys.IoError, cli.Usage } {
+    let words: Vec<str> = ["in.fits", "--sensor", MADE_SENSOR, "--out", "out.fits"]
+    if narrowband is .Some(bands) { for word in ["--narrowband", bands.clone()] { words.push(word.clone()) } }
+    optics_from(cli.parse<Spcc>(words)?, MADE_SENSOR, read_curves(curves)?, Config {})?
+}
+
+pub fn write_scene(base: str, shot: Shot) -> Vec<MadeStar> needs { std.sys.Fs } fails { Refusal, bfits_bg.Refusal, std.sys.IoError, cli.Usage } {
+    write_curves("$base/curves")?
+    let optics = made_optics("$base/curves", .None)?
+    let stars = made_stars(shot)?
+    std.sys.Fs.write("$base/in.fits", made_picture(shot, stars, optics.responses, optics.white_signal))?
+    let map = shot_map(shot)?
+    let config = Config {}
+    std.sys.Fs.make_dir_all(tile_folder("$base/cache", config.tile_level))?
+    for tile in tiles_of(map, config) {
+        for index in 0u64..3 {
+            let band = band_at(index, config)
+            let mine: Vec<MadeStar> = []
+            for star in stars {
+                if index == 0 && tile_of_id(star.id, config.tile_level) == tile { mine.push(star.clone()) }
+            }
+            std.sys.Fs.write("${tile_folder("$base/cache", config.tile_level)}/${tile_name(tile, band)}", tile_file(tile, band, made_rows(mine), config).view_of().to_vec())?
+        }
+    }
+    stars
+}
+
+pub struct Answer {
+    code: u8
+    out: str
+    err: str
+}
+
+pub fn answer_with(words: [str], config: Config) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.Malformed, cli.Usage } {
+    let options = cli.parse<Spcc>(words.to_vec())?
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
+        let code = run_with(options, config)
+        Answer { code, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+pub fn made_words(base: str, more: [str]) -> Vec<str> {
+    let words: Vec<str> = ["$base/in.fits", "--sensor", MADE_SENSOR, "--spcc-db", "$base/curves", "--gaia-cache", "$base/cache"]
+    for word in more { words.push(word.clone()) }
+    words
+}
+
+pub fn answer_to(base: str, more: [str]) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.Malformed, cli.Usage } {
+    let words = made_words(base, more)
+    words.push("--offline")
+    answer_with(words, Config {})?
+}
+
+pub fn report_in(text: str) -> std.json.Value fails { std.json.Bad } { std.json.decode_value_bytes(std.bytes.of_str(text), 16)? }
+
+pub fn value_of(value: std.json.Value) -> f64 {
+    match value {
+        .Number(number) => bfits_bg.number_value(number.text) ?? std.f64.NAN,
+        _ => std.f64.NAN,
+    }
+}
+
+pub fn number_at(report: std.json.Value, name: str) -> f64 fails { NotFound } { value_of(report.get(name)?) }
+
+pub fn numbers_at(report: std.json.Value, name: str) -> Vec<f64> fails { NotFound } {
+    let list = report.get(name)?
+    let numbers: Vec<f64> = []
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(item) { numbers.push(value_of(item)) }
+    }
+    numbers
+}
+
+pub fn has_warning(report: std.json.Value, code: str) -> bool fails { NotFound } {
+    let list = report.get("warnings")?
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(item) && item.get("code")?.as_str() == Option.Some(code.clone()) { return true }
+    }
+    false
+}
+
+pub fn fake_service(base: str, script: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines: Vec<str> = [
+        "base='$base'",
+        "printf '%s\\n' \"$$@\" > \"$$base/asked-$$$$\"",
+        "printf x >> \"$$base/calls\"",
+        "call=$$(wc -c < \"$$base/calls\" | tr -d ' ')",
+        "reply() { printf '\\nbfits-status %s\\nbfits-type %s\\nbfits-wait %s\\n' \"$$1\" \"$$2\" \"$$3\" >&2; }",
+        "table() { cat \"$$1\"; reply 200 application/fits ''; }",
+        script.clone(),
+    ]
+    std.sys.Fs.write("$base/curl.sh", std.bytes.of_str("${std.text.join(lines, "\n")}\n"))?
+    Config { curl_program: "/bin/sh", curl_first_words: ["$base/curl.sh"], retry_pause_ms: 10 }
+}
+
+pub fn calls_to(base: str) -> u64 needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read("$base/calls")
+    match read {
+        .Ok(bytes) => bytes.len(),
+        .Err(_) => 0,
+    }
+}
+
+pub fn files_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let listed = try std.sys.Fs.list(folder)
+    let .Ok(entries) = listed else { return names }
+    for entry in entries { names.push(entry.name.clone()) }
+    std.slice.sort(mut names)
+    names
+}

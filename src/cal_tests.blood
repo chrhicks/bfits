@@ -133,7 +133,7 @@ test "a dense hot-pixel map is exact and takes no more memory than an empty one"
         let used: Vec<u64> = []
         for hot in [false, true] {
             let levels = [if hot && p / 2 % 5 < 2 { 5000.0 } else { 500.0 } for p in 0..WIDTH * HEIGHT]
-            let dark = bfits.night.write(dir, "dark$hot.fits", bfits.night.taken("Dark Frame", 60.0), WIDTH, levels)?
+            let dark = bfits.night.write(dir, "dark${if hot { "full" } else { "none" }}.fits", bfits.night.taken("Dark Frame", 60.0), WIDTH, levels)?
             let night = bfits.night.arrange([light.clone()], [dark], [], [])?
             let before = std.perf.heap_bytes()
             let masters = bfits.cal.build(night, rules(1))?

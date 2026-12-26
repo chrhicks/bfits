@@ -1,0 +1,229 @@
+namespace bfits_spcc
+
+pub const REPORT_SCHEMA_VERSION: u64 = 1
+const NANOSECONDS_PER_MILLISECOND: f64 = 1_000_000.0
+const MILLISECOND_DECIMALS: u64 = 3
+const GAIA_SOURCE: str = "gavo-gdr3spec"
+
+@derive(Copy)
+pub struct StageTimes {
+    open_ns: u64
+    position_ns: u64
+    gaia_ns: u64
+    measure_ns: u64
+    sky_ns: u64
+    write_ns: u64
+    total_ns: u64
+}
+
+@derive(Copy)
+pub struct GaiaSummary {
+    tiles: u64
+    from_cache: u64
+    fetched: u64
+    bytes_fetched: u64
+    magnitude_limit: f64
+    stars: u64
+    stars_dropped: u64
+}
+
+pub struct Finding {
+    frame: bfits_bg.Frame
+    optics: Optics
+    is_neutralized: bool
+    is_offline: bool
+    is_solved: bool
+    projection: str
+    arcseconds_per_pixel: f64
+    gaia: GaiaSummary
+    selection: Selection
+    red: GainFit
+    blue: GainFit
+    recipe: Recipe
+    sky: Option<SkyLevels>
+    uncovered: u64
+    tallies: Vec<PlaneTally>
+    warnings: Vec<Warning>
+    config: Config
+    workers: bfits_bg.Workers
+    times: StageTimes
+}
+
+priv fn number_field(mut w: std.json.Writer, name: str, value: f64) fails { std.json.Bad } {
+    if value.is_finite() { w.field_raw(name, bfits_bg.number_text(value))? } else { w.field_null(name) }
+}
+
+priv fn numbers_field(mut w: std.json.Writer, name: str, values: [f64]) fails { std.json.Bad } {
+    w.key(name)
+    w.begin_array()
+    for value in values {
+        if value.is_finite() { w.raw(bfits_bg.number_text(value))? } else { w.null() }
+    }
+    w.end_array()
+}
+
+priv fn three_or_null(mut w: std.json.Writer, name: str, values: Option<[f64; 3]>) fails { std.json.Bad } {
+    match values {
+        .Some(three) => numbers_field(mut w, name, three)?,
+        .None => w.field_null(name),
+    }
+}
+
+pub fn report_text(finding: Finding) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("schemaVersion", REPORT_SCHEMA_VERSION)
+    w.field_str("program", PROGRAM_NAME)
+    w.field_str("version", PROGRAM_VERSION)
+    w.field_u64("width", finding.frame.width)
+    w.field_u64("height", finding.frame.height)
+    settings_fields(mut w, finding)?
+    curve_fields(mut w, finding.optics)?
+    w.key("position")
+    w.begin_object()
+    w.field_str("source", if finding.is_solved { "solve" } else { "header" })
+    w.field_str("projection", finding.projection)
+    number_field(mut w, "arcsecPerPixel", finding.arcseconds_per_pixel)?
+    w.end_object()
+    w.key("gaia")
+    w.begin_object()
+    w.field_str("source", GAIA_SOURCE)
+    w.field_u64("level", finding.config.tile_level)
+    number_field(mut w, "magnitudeLimit", finding.gaia.magnitude_limit)?
+    for one in [("tiles", finding.gaia.tiles), ("tilesFromCache", finding.gaia.from_cache), ("tilesFetched", finding.gaia.fetched), ("bytesFetched", finding.gaia.bytes_fetched), ("stars", finding.gaia.stars), ("starsInPicture", finding.selection.in_picture), ("starsDropped", finding.gaia.stars_dropped)] { w.field_u64(one.0, one.1) }
+    w.end_object()
+    star_fields(mut w, finding.selection)?
+    w.key("fits")
+    w.begin_object()
+    fit_field(mut w, "red", finding.red)?
+    fit_field(mut w, "blue", finding.blue)?
+    w.end_object()
+    numbers_field(mut w, "gains", finding.recipe.gains)?
+    match finding.sky {
+        .Some(sky) => {
+            numbers_field(mut w, "sky", sky.levels)?
+            w.field_u64("skyTiles", sky.tiles)
+            w.field_u64("skyTilesUsed", sky.tiles_used)
+        },
+        .None => {
+            for name in ["sky", "skyTiles", "skyTilesUsed"] { w.field_null(name) }
+        },
+    }
+    numbers_field(mut w, "offsets", [finding.recipe.offset(0), finding.recipe.offset(1), finding.recipe.offset(2)])?
+    pixel_fields(mut w, finding.uncovered, finding.tallies)
+    w.key("warnings")
+    w.begin_array()
+    for warning in finding.warnings {
+        w.begin_object()
+        w.field_str("code", warning.code.name())
+        w.field_str("text", warning.text)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_u64("requestedThreads", finding.workers.requested)
+    w.field_u64("effectiveThreads", finding.workers.effective)
+    w.key("milliseconds")
+    w.begin_object()
+    for stage in [("open", finding.times.open_ns), ("position", finding.times.position_ns), ("gaia", finding.times.gaia_ns), ("measure", finding.times.measure_ns), ("sky", finding.times.sky_ns), ("write", finding.times.write_ns), ("total", finding.times.total_ns)] { w.field_raw(stage.0, std.text.fmt_f64_fixed(stage.1.to_f64() / NANOSECONDS_PER_MILLISECOND, MILLISECOND_DECIMALS))? }
+    w.end_object()
+    match std.perf.peak_rss_bytes() {
+        .Some(bytes) => w.field_u64("peakResidentBytes", bytes),
+        .None => w.field_null("peakResidentBytes"),
+    }
+    w.end_object()
+    let text = std.json.Writer.finish(move w)
+    text.push("\n")
+    text
+}
+
+priv fn settings_fields(mut w: std.json.Writer, finding: Finding) fails { std.json.Bad } {
+    let config = finding.config
+    w.key("settings")
+    w.begin_object()
+    w.field_str("sensor", finding.optics.sensor)
+    w.key("filters")
+    w.begin_array()
+    for name in finding.optics.filters { w.str(name) }
+    w.end_array()
+    w.key("narrowband")
+    w.begin_array()
+    for bell in finding.optics.bells {
+        w.begin_object()
+        number_field(mut w, "centreNm", bell.centre_nm)?
+        number_field(mut w, "widthNm", bell.width_nm)?
+        w.end_object()
+    }
+    w.end_array()
+    w.field_str("whiteReference", finding.optics.white)
+    w.field_bool("backgroundNeutralized", finding.is_neutralized)
+    w.field_bool("offline", finding.is_offline)
+    w.field_u64("targetStars", config.target_stars)
+    w.field_u64("minStars", config.min_stars)
+    w.field_u64("skyTilePixels", config.sky_tile_pixels)
+    for one in [
+        ("saturationShare", config.saturation_share), ("minSnr", config.min_snr), ("maxShiftPixels", config.max_shift_pixels), ("neighbourRadii", config.neighbour_radii),
+        ("profileSigmas", config.profile_sigmas), ("tukey", config.tukey), ("freeSlopeSpan", config.free_slope_span), ("skyShare", config.sky_share),
+    ] { number_field(mut w, one.0, one.1)? }
+    w.end_object()
+}
+
+priv fn curve_fields(mut w: std.json.Writer, optics: Optics) fails { std.json.Bad } {
+    w.key("curves")
+    w.begin_array()
+    for curve in optics.curves {
+        w.begin_object()
+        w.field_str("role", curve.role)
+        w.field_str("name", curve.name)
+        match curve.quality {
+            .Some(mark) => w.field_u64("quality", mark),
+            .None => w.field_null("quality"),
+        }
+        w.end_object()
+    }
+    w.end_array()
+    numbers_field(mut w, "outsideSpectraShare", [optics.responses[0].outside_share, optics.responses[1].outside_share, optics.responses[2].outside_share])?
+}
+
+priv fn star_fields(mut w: std.json.Writer, selection: Selection) fails { std.json.Bad } {
+    let dropped = selection.dropped
+    w.key("stars")
+    w.begin_object()
+    for one in [("offEdge", dropped.off_edge), ("moved", dropped.moved), ("tooBright", dropped.too_bright), ("tooFaint", dropped.too_faint), ("crowded", dropped.crowded), ("oddProfile", dropped.odd_profile), ("noExpectedLight", dropped.no_expected_light), ("used", selection.used.len()), ("sizeCorrectionStars", selection.correction_stars)] { w.field_u64(one.0, one.1) }
+    number_field(mut w, "circlePixels", selection.sizes.circle)?
+    three_or_null(mut w, "halfLightRadius", selection.half_light_radius)?
+    three_or_null(mut w, "sizeCorrection", selection.size_correction)?
+    w.end_object()
+}
+
+priv fn fit_field(mut w: std.json.Writer, name: str, fit: GainFit) fails { std.json.Bad } {
+    w.key(name)
+    w.begin_object()
+    number_field(mut w, "gain", fit.gain)?
+    number_field(mut w, "gainError", fit.gain_error())?
+    number_field(mut w, "slope", fit.slope)?
+    w.field_bool("slopeFixed", fit.is_slope_fixed)
+    number_field(mut w, "scatterMagnitudes", fit.scatter_magnitudes)?
+    w.field_u64("kept", fit.kept)
+    numbers_field(mut w, "span", fit.span)?
+    w.field_bool("whiteInsideSpan", fit.is_white_inside())
+    w.end_object()
+}
+
+priv fn pixel_fields(mut w: std.json.Writer, uncovered: u64, tallies: [PlaneTally]) {
+    let all = PlaneTally {}
+    for tally in tallies { all = all.plus(tally) }
+    w.key("pixels")
+    w.begin_object()
+    w.field_u64("uncovered", uncovered)
+    w.field_u64("nonFiniteReplaced", all.replaced)
+    w.field_u64("overflowed", all.overflowed)
+    w.key("negative")
+    w.begin_array()
+    for tally in tallies { w.u64(tally.negative) }
+    w.end_array()
+    w.key("aboveOne")
+    w.begin_array()
+    for tally in tallies { w.u64(tally.above_one) }
+    w.end_array()
+    w.end_object()
+}

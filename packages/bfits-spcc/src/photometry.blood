@@ -1,0 +1,297 @@
+namespace bfits_spcc
+
+pub const COLOURS: u64 = 3
+const PIXEL_REACH: f64 = 0.71
+
+@derive(Copy)
+pub struct Spot {
+    x: f64
+    y: f64
+}
+
+@derive(Copy)
+pub enum Located {
+    OffEdge
+    Moved
+    Found { spot: Spot }
+}
+
+struct Cutout {
+    left: f64
+    top: f64
+    side: u64
+    planes: Vec<Vec<f64>>
+}
+
+priv fn cutout(file: [u8], frame: bfits_bg.Frame, coverage: bfits_bg.Coverage, spot: Spot, reach: f64) -> Option<Cutout> {
+    let half = reach.ceil()
+    let left = spot.x.round() - half
+    let top = spot.y.round() - half
+    let side = 2 * half.to_u64() + 1
+    if !(left >= 0.0 && top >= 0.0) { return .None }
+    let first_x = left.to_u64()
+    let first_y = top.to_u64()
+    if first_x + side > frame.width || first_y + side > frame.height { return .None }
+    let planes: Vec<Vec<f64>> = []
+    for plane in 0..COLOURS {
+        let values: Vec<f64> = Vec.with_capacity(side * side)
+        for row in 0..side {
+            let at = frame.row_at(plane, first_y + row) + first_x * bfits_bg.SAMPLE_BYTES
+            for column in 0..side { values.push(bfits_bg.sample_at(file, at + column * bfits_bg.SAMPLE_BYTES).to_f64()) }
+        }
+        planes.push(values)
+    }
+    for row in 0..side {
+        let words = coverage.row(first_y + row)
+        let dy = top + row.to_f64() - spot.y
+        for column in 0..side {
+            let dx = left + column.to_f64() - spot.x
+            if dx * dx + dy * dy > (reach + PIXEL_REACH) * (reach + PIXEL_REACH) { continue }
+            if bfits_bg.bit_is_set(words, first_x + column) { return .None }
+            for plane in 0..COLOURS {
+                if !planes[plane][row * side + column].is_finite() { return .None }
+            }
+        }
+    }
+    .Some(Cutout { left, top, side, planes })
+}
+
+@derive(Copy)
+pub struct RingSky {
+    level: f64
+    noise: f64
+    pixels: u64
+}
+
+pub fn clipped_middle(move values: Vec<f64>, sigmas: f64, rounds: u64) -> Option<RingSky> {
+    std.slice.sort_f64(mut values)
+    let low: u64 = 0
+    let high = values.len()
+    if high == 0 { return .None }
+    let sky = middle_of(values, low, high)
+    for _ in 0..rounds {
+        let from = low
+        let to = high
+        while from < to && sky.level - values[from] > sigmas * sky.noise { from += 1 }
+        while to > from && values[to - 1] - sky.level > sigmas * sky.noise { to -= 1 }
+        if (from == low && to == high) || from == to { break }
+        low = from
+        high = to
+        sky = middle_of(values, low, high)
+    }
+    .Some(sky)
+}
+
+priv fn middle_of(sorted: [f64], low: u64, high: u64) -> RingSky {
+    let level = bfits_bg.median_of_sorted(sorted[low..high]) ?? 0.0
+    RingSky { level, noise: bfits_bg.GAUSSIAN_SPREAD_OF_MEDIAN_DEVIATION * deviation_of_sorted(sorted[low..high], level), pixels: high - low }
+}
+
+pub fn deviation_of_sorted(sorted: [f64], level: f64) -> f64 {
+    let count = sorted.len()
+    if count == 0 { return 0.0 }
+    let right: u64 = 0
+    while right < count && sorted[right] < level { right += 1 }
+    let left = right
+    let wanted = count / 2
+    let before: f64 = 0.0
+    let last: f64 = 0.0
+    for _ in 0..wanted + 1 {
+        let below = if left > 0 { level - sorted[left - 1] } else { std.f64.INFINITY }
+        let above = if right < count { sorted[right] - level } else { std.f64.INFINITY }
+        before = last
+        if below < above {
+            last = below
+            left -= 1
+        } else {
+            last = above
+            right += 1
+        }
+    }
+    if count % 2 == 1 { last } else { before * 0.5 + last * 0.5 }
+}
+
+pub fn locate_star(file: [u8], frame: bfits_bg.Frame, coverage: bfits_bg.Coverage, predicted: Spot, config: Config) -> Located {
+    let .Some(cut) = cutout(file, frame, coverage, predicted, config.probe_ring_outer_pixels) else { return .OffEdge }
+    let light: Vec<f64> = Vec.with_capacity(cut.side * cut.side)
+    for i in 0..cut.side * cut.side { light.push(cut.planes[0][i] + cut.planes[1][i] + cut.planes[2][i]) }
+    let around: Vec<f64> = []
+    for row in 0..cut.side {
+        for column in 0..cut.side {
+            let away = std.f64.hypot(cut.left + column.to_f64() - predicted.x, cut.top + row.to_f64() - predicted.y)
+            if away >= config.probe_ring_inner_pixels && away <= config.probe_ring_outer_pixels { around.push(light[row * cut.side + column]) }
+        }
+    }
+    let sky = bfits_bg.median(move around) ?? 0.0
+    let spot = predicted
+    for _ in 0..config.centre_rounds {
+        let sum = 0.0
+        let pull_x = 0.0
+        let pull_y = 0.0
+        for row in 0..cut.side {
+            let dy = cut.top + row.to_f64() - spot.y
+            if dy.abs() > config.centre_reach_pixels { continue }
+            for column in 0..cut.side {
+                let dx = cut.left + column.to_f64() - spot.x
+                let square = dx * dx + dy * dy
+                if square > config.centre_reach_pixels * config.centre_reach_pixels { continue }
+                let weighted = (-square / (2.0 * config.centre_sigma_pixels * config.centre_sigma_pixels)).exp() * (light[row * cut.side + column] - sky)
+                sum += weighted
+                pull_x += weighted * dx
+                pull_y += weighted * dy
+            }
+        }
+        if !(sum > 0.0) { break }
+        spot = Spot { x: spot.x + config.centre_step * pull_x / sum, y: spot.y + config.centre_step * pull_y / sum }
+        if !(std.f64.hypot(spot.x - predicted.x, spot.y - predicted.y) <= config.centre_reach_pixels) { return .Moved }
+        if (pull_x.abs() + pull_y.abs()) / sum < config.centre_settled_pixels { break }
+    }
+    if std.f64.hypot(spot.x - predicted.x, spot.y - predicted.y) <= config.max_shift_pixels { .Found(spot) } else { .Moved }
+}
+
+@derive(Copy)
+pub struct Sizes {
+    circle: f64
+    wide: f64
+    ring_inner: f64
+    ring_outer: f64
+}
+
+@derive(Copy)
+pub struct ColourLight {
+    flux: f64 = 0.0
+    half_flux: f64 = 0.0
+    wide_flux: f64 = 0.0
+    error: f64 = 0.0
+    wide_error: f64 = 0.0
+}
+
+pub struct Measured {
+    colours: Vec<ColourLight>
+    peak: f64
+}
+
+priv fn circle_share(dx: f64, dy: f64, radius: f64, subpixels: u64) -> f64 {
+    let away = std.f64.hypot(dx, dy)
+    if away <= radius - PIXEL_REACH { return 1.0 }
+    if away >= radius + PIXEL_REACH { return 0.0 }
+    let inside: u64 = 0
+    for i in 0..subpixels {
+        let x = dx + (i.to_f64() + 0.5) / subpixels.to_f64() - 0.5
+        for j in 0..subpixels {
+            let y = dy + (j.to_f64() + 0.5) / subpixels.to_f64() - 0.5
+            if x * x + y * y <= radius * radius { inside += 1 }
+        }
+    }
+    inside.to_f64() / (subpixels * subpixels).to_f64()
+}
+
+priv fn ring_skies(cut: Cutout, spot: Spot, sizes: Sizes, config: Config) -> [RingSky; 3] {
+    let rings: Vec<Vec<f64>> = [[], [], []]
+    for row in 0..cut.side {
+        for column in 0..cut.side {
+            let away = std.f64.hypot(cut.left + column.to_f64() - spot.x, cut.top + row.to_f64() - spot.y)
+            if away < sizes.ring_inner || away > sizes.ring_outer { continue }
+            for plane in 0..COLOURS { rings[plane].push(cut.planes[plane][row * cut.side + column]) }
+        }
+    }
+    let skies: [RingSky; 3] = [RingSky { level: 0.0, noise: 0.0, pixels: 1 }, RingSky { level: 0.0, noise: 0.0, pixels: 1 }, RingSky { level: 0.0, noise: 0.0, pixels: 1 }]
+    for plane in 0..COLOURS {
+        if clipped_middle(rings[plane].clone(), config.ring_clip_sigmas, config.ring_clip_rounds) is .Some(sky) { skies[plane] = sky }
+    }
+    skies
+}
+
+pub fn measure_star(file: [u8], frame: bfits_bg.Frame, coverage: bfits_bg.Coverage, spot: Spot, sizes: Sizes, config: Config) -> Option<Measured> {
+    let .Some(cut) = cutout(file, frame, coverage, spot, sizes.ring_outer) else { return .None }
+    let skies = ring_skies(cut, spot, sizes, config)
+    let measured = Measured { colours: Vec.filled(COLOURS, ColourLight {}), peak: std.f64.NEG_INFINITY }
+    let area = 0.0
+    let wide_area = 0.0
+    for row in 0..cut.side {
+        let dy = cut.top + row.to_f64() - spot.y
+        for column in 0..cut.side {
+            let dx = cut.left + column.to_f64() - spot.x
+            let wide = circle_share(dx, dy, sizes.wide, config.subpixels)
+            if wide == 0.0 { continue }
+            let inside = circle_share(dx, dy, sizes.circle, config.subpixels)
+            let half = circle_share(dx, dy, sizes.circle / 2.0, config.subpixels)
+            let is_core = dx * dx + dy * dy <= sizes.circle * sizes.circle
+            area += inside
+            wide_area += wide
+            for plane in 0..COLOURS {
+                let value = cut.planes[plane][row * cut.side + column]
+                let light = value - skies[plane].level
+                measured.colours[plane].wide_flux += wide * light
+                measured.colours[plane].flux += inside * light
+                measured.colours[plane].half_flux += half * light
+                if is_core { measured.peak = std.f64.max(measured.peak, value) }
+            }
+        }
+    }
+    for plane in 0..COLOURS {
+        let sky = skies[plane]
+        measured.colours[plane].error = sky.noise * (area + config.median_error_factor * area * area / sky.pixels.to_f64()).sqrt()
+        measured.colours[plane].wide_error = sky.noise * (wide_area + config.median_error_factor * wide_area * wide_area / sky.pixels.to_f64()).sqrt()
+    }
+    .Some(measured)
+}
+
+@derive(Copy)
+pub struct Profile {
+    radii: [f64; 3]
+    peak: f64
+    is_bright: bool
+}
+
+pub fn star_profile(file: [u8], frame: bfits_bg.Frame, coverage: bfits_bg.Coverage, spot: Spot, sizes: Sizes, config: Config) -> Option<Profile> {
+    let .Some(cut) = cutout(file, frame, coverage, spot, sizes.ring_outer) else { return .None }
+    let skies = ring_skies(cut, spot, sizes, config)
+    let bins = (sizes.wide / config.probe_bin_pixels).ceil().to_u64()
+    let light: Vec<Vec<f64>> = [Vec.filled(bins, 0.0), Vec.filled(bins, 0.0), Vec.filled(bins, 0.0)]
+    let parts = config.subpixels.to_f64()
+    let area = 0.0
+    let peak = std.f64.NEG_INFINITY
+    for row in 0..cut.side {
+        let dy = cut.top + row.to_f64() - spot.y
+        for column in 0..cut.side {
+            let dx = cut.left + column.to_f64() - spot.x
+            let away = std.f64.hypot(dx, dy)
+            if away >= sizes.wide + PIXEL_REACH { continue }
+            for plane in 0..COLOURS {
+                if away <= sizes.circle { peak = std.f64.max(peak, cut.planes[plane][row * cut.side + column]) }
+            }
+            for i in 0..config.subpixels {
+                let x = dx + (i.to_f64() + 0.5) / parts - 0.5
+                for j in 0..config.subpixels {
+                    let y = dy + (j.to_f64() + 0.5) / parts - 0.5
+                    let bin = (std.f64.hypot(x, y) / config.probe_bin_pixels).to_u64()
+                    if bin >= bins { continue }
+                    area += 1.0 / (parts * parts)
+                    for plane in 0..COLOURS { light[plane][bin] += (cut.planes[plane][row * cut.side + column] - skies[plane].level) / (parts * parts) }
+                }
+            }
+        }
+    }
+    let radii: [f64; 3] = [0.0, 0.0, 0.0]
+    let is_bright = true
+    for plane in 0..COLOURS {
+        let total = 0.0
+        for value in light[plane] { total += value }
+        let error = skies[plane].noise * (area + config.median_error_factor * area * area / skies[plane].pixels.to_f64()).sqrt()
+        if !(total > config.correction_snr * error) || !(total > 0.0) {
+            is_bright = false
+            continue
+        }
+        let sum = 0.0
+        for bin in 0..bins {
+            let next = sum + light[plane][bin]
+            if next >= total / 2.0 {
+                radii[plane] = (bin.to_f64() + (total / 2.0 - sum) / (next - sum)) * config.probe_bin_pixels
+                break
+            }
+            sum = next
+        }
+    }
+    .Some(Profile { radii, peak, is_bright })
+}

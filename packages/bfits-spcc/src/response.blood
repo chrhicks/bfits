@@ -1,0 +1,89 @@
+namespace bfits_spcc
+
+pub const SPECTRUM_POINTS: u64 = 41
+pub const SPECTRUM_FIRST_NM: f64 = 400.0
+pub const SPECTRUM_STEP_NM: f64 = 10.0
+pub const SPECTRUM_LAST_NM: f64 = 800.0
+const BELL_EXPONENT: f64 = -2.772_588_722_239_781
+
+@derive(Copy, Eq)
+pub struct Bell {
+    centre_nm: f64
+    width_nm: f64
+}
+
+pub fn Bell.at(bell: Bell, nanometres: f64) -> f64 {
+    let away = (nanometres - bell.centre_nm) / bell.width_nm
+    (BELL_EXPONENT * away * away).exp()
+}
+
+pub struct Passband {
+    curves: Vec<Curve>
+    bells: Vec<Bell>
+}
+
+pub fn Passband.at(passband: Passband, nanometres: f64) -> f64 {
+    let through = 1.0
+    for curve in passband.curves { through *= curve.at(nanometres) }
+    if passband.bells.is_empty() { return through }
+    let sum = 0.0
+    for bell in passband.bells { sum += bell.at(nanometres) }
+    through * std.f64.min(sum, 1.0)
+}
+
+pub struct Response {
+    weights: Vec<f64>
+    outside_share: f64
+}
+
+priv fn grid_steps(from: f64, to: f64, step: f64) -> u64 { std.f64.max(((to - from) / step).round(), 1.0).to_u64() }
+
+priv fn photon_area(passband: Passband, from: f64, to: f64, config: Config) -> f64 {
+    let steps = grid_steps(from, to, config.integration_step_nm)
+    let step = (to - from) / steps.to_f64()
+    let sum = 0.0
+    for i in 0..steps + 1 {
+        let nanometres = from + step * i.to_f64()
+        sum += passband.at(nanometres) * nanometres * (if i == 0 || i == steps { 0.5 } else { 1.0 })
+    }
+    sum * step
+}
+
+pub fn response_of(passband: Passband, config: Config) -> Response {
+    let weights = Vec.filled<f64>(SPECTRUM_POINTS, 0.0)
+    let steps = grid_steps(SPECTRUM_FIRST_NM, SPECTRUM_LAST_NM, config.integration_step_nm)
+    let step = (SPECTRUM_LAST_NM - SPECTRUM_FIRST_NM) / steps.to_f64()
+    for i in 0..steps + 1 {
+        let nanometres = SPECTRUM_FIRST_NM + step * i.to_f64()
+        let place = (nanometres - SPECTRUM_FIRST_NM) / SPECTRUM_STEP_NM
+        let left = std.num.min(place.floor().to_u64(), SPECTRUM_POINTS - 2)
+        let share = place - left.to_f64()
+        let amount = passband.at(nanometres) * nanometres * step * (if i == 0 || i == steps { 0.5 } else { 1.0 })
+        weights[left] += amount * (1.0 - share)
+        weights[left + 1] += amount * share
+    }
+    let inside = photon_area(passband, SPECTRUM_FIRST_NM, SPECTRUM_LAST_NM, config)
+    let outside = photon_area(passband, config.curve_lowest_nm, SPECTRUM_FIRST_NM, config) + photon_area(passband, SPECTRUM_LAST_NM, config.curve_highest_nm, config)
+    let total = inside + outside
+    Response { weights, outside_share: if total > 0.0 { outside / total } else { 0.0 } }
+}
+
+pub fn Response.signal(response: Response, spectrum: [f64]) -> f64 {
+    let sum = 0.0
+    for i in 0..SPECTRUM_POINTS { sum += response.weights[i] * spectrum[i] }
+    sum
+}
+
+pub fn blurred_white(curve: Curve, config: Config) -> Vec<f64> {
+    let reach = config.white_blur_half_width_nm
+    let steps = grid_steps(-reach, reach, config.integration_step_nm)
+    let step = 2.0 * reach / steps.to_f64()
+    let spectrum: Vec<f64> = Vec.with_capacity(SPECTRUM_POINTS)
+    for point in 0..SPECTRUM_POINTS {
+        let middle = SPECTRUM_FIRST_NM + SPECTRUM_STEP_NM * point.to_f64()
+        let sum = 0.0
+        for i in 0..steps + 1 { sum += curve.at(middle - reach + step * i.to_f64()) * (if i == 0 || i == steps { 0.5 } else { 1.0 }) }
+        spectrum.push(sum / steps.to_f64())
+    }
+    spectrum
+}

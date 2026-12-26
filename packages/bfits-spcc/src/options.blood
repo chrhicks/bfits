@@ -1,0 +1,293 @@
+namespace bfits_spcc
+
+/// Give a colour stack true colours, from the Gaia spectra of its own stars.
+@derive(cli.Command)
+@cli.Command(name: "bfits-spcc", version: "0.6.0")
+pub struct Spcc {
+    @cli.Command(positional: true, help: "Colour stack: 32-bit float FITS with 3 planes and a sky position")
+    input: Option<std.path.OsPath>,
+    @cli.Command(help: "Sensor name in the curve folder, such as \"Sony IMX571\"", value_name: "NAME")
+    sensor: Option<str>,
+    @cli.Command(help: "Filter in front of the camera; repeat to stack several", value_name: "NAME")
+    filter: Vec<str>,
+    @cli.Command(short: "o", alias: "output", help: "Write the calibrated stack here", value_name: "PATH")
+    out: Option<std.path.OsPath>,
+    @cli.Command(help: "What comes out white. G2V is accepted for a sun-like star", default: "Average Spiral Galaxy", value_name: "NAME")
+    wb_ref: str,
+    @cli.Command(help: "Replace output files that exist. The input is never replaced")
+    overwrite: bool,
+    @cli.Command(help: "Write settings, statistics and times as JSON here, or - for standard output", value_name: "PATH")
+    json: Option<std.path.OsPath>,
+    @cli.Command(help: "Write a stretched preview PNG here, right way up", value_name: "PATH")
+    preview: Option<std.path.OsPath>,
+    @cli.Command(help: "Most parallel workers. The result is the same for any number", default: "8")
+    threads: u64,
+    @cli.Command(help: "Give the sky the same level in all colours. This is the default", section: "Sky options")
+    bg_neutralize: bool,
+    @cli.Command(help: "Leave the sky level alone, for a stack whose background is handled elsewhere", section: "Sky options")
+    no_bg_neutralize: bool,
+    @cli.Command(help: "Mono sensor: filter of the red plane", value_name: "NAME", section: "Filter options")
+    red_filter: Option<str>,
+    @cli.Command(help: "Mono sensor: filter of the green plane", value_name: "NAME", section: "Filter options")
+    green_filter: Option<str>,
+    @cli.Command(help: "Mono sensor: filter of the blue plane", value_name: "NAME", section: "Filter options")
+    blue_filter: Option<str>,
+    @cli.Command(help: "Narrow filter as 2 or 3 bands in nm, NM/WIDTH,NM/WIDTH, such as 656.3/3,500.7/3. hoo is short for that one", value_name: "BANDS", section: "Filter options")
+    narrowband: Option<str>,
+    @cli.Command(help: "Folder with the curve files. BFITS_SPCC_DB is used if absent, then siril/siril-spcc-database in the user's data folder", value_name: "DIR", section: "Data options")
+    spcc_db: Option<std.path.OsPath>,
+    @cli.Command(help: "Folder for the star spectra. BFITS_GAIA_CACHE is used if absent, then bfits/gaia-xp in the user's cache folder", value_name: "DIR", section: "Data options")
+    gaia_cache: Option<std.path.OsPath>,
+    @cli.Command(help: "Never use the network. Star spectra that are not in the cache are an error", section: "Data options")
+    offline: bool,
+    @cli.Command(help: "Find the sky position first, and ignore one in the file", section: "Position options")
+    solve: bool,
+    @cli.Command(help: "With --solve: folder with the 1476 star catalogue files d05_*.1476. BFITS_CATALOG is used if absent", value_name: "DIR", section: "Position options")
+    catalog: Option<std.path.OsPath>,
+    @cli.Command(help: "Print the sensor names in the curve folder", section: "Lists")
+    list_sensors: bool,
+    @cli.Command(help: "Print the filter names in the curve folder", section: "Lists")
+    list_filters: bool,
+    @cli.Command(help: "Print the names of the white references in the curve folder", section: "Lists")
+    list_wb_refs: bool,
+}
+
+pub const CURVES_VARIABLE: str = "BFITS_SPCC_DB"
+pub const CACHE_VARIABLE: str = "BFITS_GAIA_CACHE"
+const CURVES_IN_DATA_FOLDER: str = "siril/siril-spcc-database"
+const CACHE_IN_CACHE_FOLDER: str = "bfits/gaia-xp"
+const HOO_NAME: str = "hoo"
+const HOO_BANDS: str = "656.3/3,500.7/3"
+const FILTER_KINDS: [CurveKind; 3] = [.ColourFilter, .BlockingFilter, .MonoFilter]
+const SENSOR_KINDS: [CurveKind; 2] = [.ColourSensor, .MonoSensor]
+const COLOUR_NAMES: [str; 3] = ["red", "green", "blue"]
+const NARROW_WORDS: [str; 3] = ["dual", "duo", "narrow"]
+
+pub struct Refusal { reason: str }
+
+@derive(Copy, Eq)
+pub enum ListKind {
+    Sensors
+    Filters
+    Whites
+}
+
+pub fn asked_list(options: Spcc) -> Option<ListKind> fails { Refusal } {
+    let asked: Vec<ListKind> = []
+    if options.list_sensors { asked.push(.Sensors) }
+    if options.list_filters { asked.push(.Filters) }
+    if options.list_wb_refs { asked.push(.Whites) }
+    if asked.len() > 1 { fail Refusal { reason: "give only one of --list-sensors, --list-filters and --list-wb-refs" } }
+    if asked.is_empty() { .None } else { .Some(asked[0]) }
+}
+
+pub fn listed_names(folder: CurveFolder, kind: ListKind) -> Vec<str> {
+    match kind {
+        .Sensors => names_of(folder, SENSOR_KINDS),
+        .Filters => names_of(folder, FILTER_KINDS),
+        .Whites => names_of(folder, [.WhiteReference]),
+    }
+}
+
+pub struct Job {
+    input: std.path.OsPath
+    out: std.path.OsPath
+    sensor: str
+}
+
+pub fn job_from(options: Spcc) -> Job fails { Refusal } {
+    if options.threads == 0 { fail Refusal { reason: "--threads must be 1 or more" } }
+    if options.bg_neutralize && options.no_bg_neutralize { fail Refusal { reason: "--bg-neutralize and --no-bg-neutralize can't be used together" } }
+    let .Some(input) = options.input else { fail Refusal { reason: "the input is missing: give the colour stack to calibrate" } }
+    let .Some(sensor) = options.sensor else { fail Refusal { reason: "--sensor is missing. --list-sensors prints the names" } }
+    let .Some(out) = options.out else { fail Refusal { reason: "--out is missing: say where the calibrated stack goes" } }
+    if options.catalog.is_some() && !options.solve { fail Refusal { reason: "--catalog is only used with --solve" } }
+    let colours = colour_filters(options)
+    if options.narrowband.is_some() && (!options.filter.is_empty() || !colours.is_empty()) { fail Refusal { reason: "--narrowband can't be used with a filter option" } }
+    if !colours.is_empty() && colours.len() != COLOURS { fail Refusal { reason: "--red-filter, --green-filter and --blue-filter must be given together" } }
+    Job { input: input.clone(), out: out.clone(), sensor: sensor.clone() }
+}
+
+priv fn colour_filters(options: Spcc) -> Vec<str> {
+    let given: Vec<str> = []
+    for one in [options.red_filter.clone(), options.green_filter.clone(), options.blue_filter.clone()] {
+        if one is .Some(name) { given.push(name.clone()) }
+    }
+    given
+}
+
+pub fn narrow_bells(text: str, config: Config) -> Vec<Bell> fails { Refusal } {
+    let asked = if std.text.eq_ignore_ascii_case(std.text.trim(text), HOO_NAME) { HOO_BANDS } else { text }
+    let bells: Vec<Bell> = []
+    for part in asked.split(",") {
+        let numbers: Vec<f64> = []
+        for word in part.split("/") {
+            let .Some(number) = bfits_bg.number_value(std.text.trim(word)) else { fail Refusal { reason: "--narrowband \"$text\" is not a list like $HOO_BANDS, or $HOO_NAME" } }
+            numbers.push(number)
+        }
+        if numbers.len() != 2 { fail Refusal { reason: "--narrowband \"$text\" is not a list like $HOO_BANDS, or $HOO_NAME" } }
+        if !(numbers[0] >= SPECTRUM_FIRST_NM && numbers[0] <= SPECTRUM_LAST_NM) { fail Refusal { reason: "--narrowband needs bands between ${bfits_bg.number_text(SPECTRUM_FIRST_NM)} and ${bfits_bg.number_text(SPECTRUM_LAST_NM)} nm" } }
+        if !(numbers[1] >= config.narrowband_width_least_nm && numbers[1] <= config.narrowband_width_most_nm) { fail Refusal { reason: "--narrowband needs widths between ${bfits_bg.number_text(config.narrowband_width_least_nm)} and ${bfits_bg.number_text(config.narrowband_width_most_nm)} nm" } }
+        bells.push(Bell { centre_nm: numbers[0], width_nm: numbers[1] })
+    }
+    if bells.len() != 2 && bells.len() != 3 { fail Refusal { reason: "--narrowband needs 2 or 3 bands" } }
+    bells
+}
+
+@derive(Copy, Eq)
+pub enum WarningCode {
+    FilterCardLooksNarrow
+    SlopeUnusual
+    WhiteOutsideSpan
+    FewStars
+    NoSizeCorrection
+    LightOutsideSpectra
+    BlockingFilterMissing
+    CacheNotWritable
+}
+
+pub fn WarningCode.name(code: WarningCode) -> str {
+    match code {
+        .FilterCardLooksNarrow => "filterCardLooksNarrow",
+        .SlopeUnusual => "slopeUnusual",
+        .WhiteOutsideSpan => "whiteOutsideSpan",
+        .FewStars => "fewStars",
+        .NoSizeCorrection => "noSizeCorrection",
+        .LightOutsideSpectra => "lightOutsideSpectra",
+        .BlockingFilterMissing => "blockingFilterMissing",
+        .CacheNotWritable => "cacheNotWritable",
+    }
+}
+
+pub struct Warning {
+    code: WarningCode
+    text: str
+}
+
+pub struct UsedCurve {
+    role: str
+    name: str
+    quality: Option<u64>
+}
+
+pub struct Optics {
+    sensor: str
+    filters: Vec<str>
+    bells: Vec<Bell>
+    white: str
+    curves: Vec<UsedCurve>
+    responses: Vec<Response>
+    white_signal: [f64; 3]
+    warnings: Vec<Warning>
+}
+
+priv fn usable_curve(entry: CurveEntry) -> Curve {
+    match entry.shape {
+        .Usable(curve) => curve.clone(),
+        .Broken { .. } => Curve { wavelengths: [0.0, 1.0], values: [0.0, 0.0] },
+    }
+}
+
+pub fn optics_from(options: Spcc, sensor_name: str, folder: CurveFolder, config: Config) -> Optics fails { Refusal } {
+    let sensor = find_sensor(folder, sensor_name)?
+    let bells = if options.narrowband is .Some(text) { narrow_bells(text, config)? } else { [] }
+    let colours = colour_filters(options)
+    if sensor.is_mono && bells.is_empty() && colours.is_empty() { fail Refusal { reason: "\"${sensor.label}\" is a mono sensor: give --red-filter, --green-filter and --blue-filter, or --narrowband" } }
+    if !sensor.is_mono && !colours.is_empty() { fail Refusal { reason: "\"${sensor.label}\" is a colour sensor: use --filter, not --red-filter, --green-filter and --blue-filter" } }
+    let curves: Vec<UsedCurve> = []
+    for i in 0..(if sensor.is_mono { 1 } else { COLOURS }) { curves.push(UsedCurve { role: if sensor.is_mono { "sensor" } else { "${COLOUR_NAMES[i]}Sensor" }, name: sensor.channels[i].name.clone(), quality: sensor.channels[i].quality }) }
+    let shared: Vec<Curve> = []
+    let filters: Vec<str> = []
+    let has_blocking = false
+    for name in options.filter {
+        let entry = find_entry(folder, FILTER_KINDS, "--filter", name)?
+        if entry.kind is .BlockingFilter { has_blocking = true }
+        curves.push(UsedCurve { role: "filter", name: entry.name.clone(), quality: entry.quality })
+        filters.push(entry.name.clone())
+        shared.push(usable_curve(entry))
+    }
+    let passbands: Vec<Passband> = []
+    for i in 0..COLOURS {
+        let passband = Passband { curves: [usable_curve(sensor.channels[i])], bells: channel_bells(bells, sensor.is_mono, i) }
+        for curve in shared { passband.curves.push(curve.clone()) }
+        if !colours.is_empty() {
+            let entry = find_entry(folder, FILTER_KINDS, "--${COLOUR_NAMES[i]}-filter", colours[i])?
+            curves.push(UsedCurve { role: "${COLOUR_NAMES[i]}Filter", name: entry.name.clone(), quality: entry.quality })
+            filters.push(entry.name.clone())
+            passband.curves.push(usable_curve(entry))
+        }
+        passbands.push(passband)
+    }
+    let white = find_white(folder, options.wb_ref)?
+    curves.push(UsedCurve { role: "whiteReference", name: white.name.clone(), quality: white.quality })
+    let spectrum = blurred_white(usable_curve(white), config)
+    let optics = Optics { sensor: sensor.label.clone(), filters, bells, white: white.name.clone(), curves, responses: [], white_signal: [0.0, 0.0, 0.0], warnings: [] }
+    for i in 0..COLOURS {
+        let response = response_of(passbands[i], config)
+        optics.white_signal[i] = response.signal(spectrum)
+        if !(optics.white_signal[i] > 0.0) { fail Refusal { reason: "the ${COLOUR_NAMES[i]} plane gets no light from the white reference through this sensor and filter" } }
+        if response.outside_share > config.outside_light_share { optics.warnings.push(Warning { code: .LightOutsideSpectra, text: "${std.text.fmt_f64_fixed(response.outside_share * 100.0, 1)} % of the ${COLOUR_NAMES[i]} curve lies outside the 400 to 800 nm of the star spectra" }) }
+        optics.responses.push(response)
+    }
+    let needs_blocking = false
+    for entry in sensor.channels {
+        if entry.needs_blocking_filter { needs_blocking = true }
+    }
+    if needs_blocking && !has_blocking && optics.bells.is_empty() { optics.warnings.push(Warning { code: .BlockingFilterMissing, text: "the curve of \"${optics.sensor}\" is without its blocking filter. Name the camera's filter with --filter" }) }
+    optics
+}
+
+priv fn channel_bells(bells: [Bell], is_mono: bool, colour: u64) -> Vec<Bell> {
+    if !is_mono || bells.is_empty() { return bells.to_vec() }
+    [bells[std.num.min(colour, bells.len() - 1)]]
+}
+
+pub fn filter_card_warning(options: Spcc, cards: [bfits_bg.Card]) -> Option<Warning> {
+    if options.narrowband.is_some() || !options.filter.is_empty() || options.red_filter.is_some() { return .None }
+    let text = std.text.ascii_lower_str(bfits_bg.card_text(cards, "FILTER") ?? "")
+    for word in NARROW_WORDS {
+        if text.contains(word) { return .Some(Warning { code: .FilterCardLooksNarrow, text: "the FILTER card looks like a narrow or dual-band filter, but none was given. For one with hydrogen and oxygen lines add --narrowband hoo" }) }
+    }
+    .None
+}
+
+priv fn given_folder(option: str, path: Option<std.path.OsPath>, variable: str) -> Option<str> needs { std.sys.Env } fails { Refusal } {
+    if path is .Some(given) {
+        let text = given.to_str() catch { std.Malformed { .. } => fail Refusal { reason: "the $option path is not valid UTF-8" } }
+        if text.is_empty() { fail Refusal { reason: "$option needs a folder" } }
+        return .Some(text)
+    }
+    let named = std.sys.Env.var(variable) ?? ""
+    if named.is_empty() { .None } else { .Some(named) }
+}
+
+priv fn user_folder(variable: str, in_home: str, inside: str) -> Option<str> needs { std.sys.Env } {
+    let base = std.sys.Env.var(variable) ?? ""
+    if base.starts_with("/") { return .Some("$base/$inside") }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { .None } else { .Some("$home/$in_home/$inside") }
+}
+
+pub fn curve_folder(options: Spcc) -> str needs { std.sys.Env } fails { Refusal } {
+    if given_folder("--spcc-db", options.spcc_db, CURVES_VARIABLE)? is .Some(folder) { return folder }
+    let .Some(folder) = user_folder("XDG_DATA_HOME", ".local/share", CURVES_IN_DATA_FOLDER) else { fail Refusal { reason: "the curve folder is not known: give --spcc-db, or set $CURVES_VARIABLE" } }
+    folder
+}
+
+pub fn cache_folder(options: Spcc) -> str needs { std.sys.Env } fails { Refusal } {
+    if given_folder("--gaia-cache", options.gaia_cache, CACHE_VARIABLE)? is .Some(folder) { return folder }
+    let .Some(folder) = user_folder("XDG_CACHE_HOME", ".cache", CACHE_IN_CACHE_FOLDER) else { fail Refusal { reason: "the star cache is not known: give --gaia-cache, or set $CACHE_VARIABLE" } }
+    folder
+}
+
+pub fn catalogue_folder(options: Spcc) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { Refusal, std.sys.IoError } {
+    if !options.solve { return .None }
+    let .Some(folder) = given_folder("--catalog", options.catalog, bfits_solve.CATALOGUE_VARIABLE)? else { fail Refusal { reason: "--solve needs --catalog: give the folder with the d05_*.1476 files, or set ${bfits_solve.CATALOGUE_VARIABLE}" } }
+    let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(folder))
+    if !(found is .Ok(info) && info.kind is .Dir) { fail Refusal { reason: "the --catalog folder does not exist" } }
+    bfits_solve.check_catalogue(folder) catch {
+        bfits_solve.Refusal { reason } => fail Refusal { reason },
+        e => fail e,
+    }
+    .Some(folder)
+}

@@ -1,0 +1,227 @@
+namespace bfits_spcc
+
+const RIGHT_ASCENSION: str = "RA---TAN"
+const DECLINATION: str = "DEC--TAN"
+const DISTORTED_ENDING: str = "-SIP"
+const EQUINOX_J2000: f64 = 2000.0
+const NATIVE_POLE_DEGREES: f64 = 180.0
+const SIP_ORDER_LEAST: u64 = 2
+const SIP_ORDER_MOST: u64 = 9
+
+@derive(Copy)
+struct BendTerm {
+    x_power: u64
+    y_power: u64
+    on_x: f64
+    on_y: f64
+}
+
+@derive(Copy)
+struct Bend {
+    x: f64
+    y: f64
+    x_by_u: f64
+    x_by_v: f64
+    y_by_u: f64
+    y_by_v: f64
+}
+
+pub struct SkyMap {
+    middle: bfits_solve.SkyPoint
+    tangent: bfits_solve.Tangent
+    matrix: [f64; 4]
+    inverse: [f64; 4]
+    reference: bfits_solve.Flat
+    bends: Vec<BendTerm>
+    width: u64
+    height: u64
+    projection: str
+    margin: f64
+}
+
+pub fn has_position(cards: [bfits_bg.Card]) -> bool { bfits_bg.find_card(cards, "CTYPE1").is_some() && bfits_bg.find_card(cards, "CRVAL1").is_some() }
+
+priv fn needed_number(cards: [bfits_bg.Card], name: str) -> f64 fails { Refusal } {
+    let .Some(value) = bfits_bg.card_number(cards, name) else { fail Refusal { reason: "the position in the header is not complete: $name is missing or not a number" } }
+    value
+}
+
+pub fn read_position(cards: [bfits_bg.Card], frame: bfits_bg.Frame, config: Config) -> SkyMap fails { Refusal } {
+    if !has_position(cards) { fail Refusal { reason: "the picture has no sky position. Run bfits solve first, or add --solve" } }
+    let first = bfits_bg.card_text(cards, "CTYPE1") ?? ""
+    let second = bfits_bg.card_text(cards, "CTYPE2") ?? ""
+    let is_bent = first.ends_with(DISTORTED_ENDING) && second.ends_with(DISTORTED_ENDING)
+    let ending = if is_bent { DISTORTED_ENDING } else { "" }
+    let is_plain = first == "$RIGHT_ASCENSION$ending" && second == "$DECLINATION$ending"
+    let is_swapped = first == "$DECLINATION$ending" && second == "$RIGHT_ASCENSION$ending"
+    if !is_plain && !is_swapped { fail Refusal { reason: "the position in the header is not a TAN or TAN-SIP projection. Add --solve to find a new one" } }
+    refuse_unknown_terms(cards)?
+    let matrix = pixel_matrix(cards)?
+    let values = [needed_number(cards, "CRVAL1")?, needed_number(cards, "CRVAL2")?]
+    let ordered: [f64; 4] = if is_swapped { [matrix[2], matrix[3], matrix[0], matrix[1]] } else { matrix }
+    let determinant = ordered[0] * ordered[3] - ordered[1] * ordered[2]
+    if !(determinant.abs() > 0.0) || !determinant.is_finite() { fail Refusal { reason: "the position in the header has a scale matrix that can't be inverted" } }
+    let ra = if is_swapped { values[1] } else { values[0] }
+    let dec = if is_swapped { values[0] } else { values[1] }
+    if !(dec >= -90.0 && dec <= 90.0) { fail Refusal { reason: "the position in the header has a declination outside -90 to 90" } }
+    let middle = bfits_solve.SkyPoint { ra: bfits_solve.normal_ra(ra * bfits_solve.DEGREE), dec: dec * bfits_solve.DEGREE }
+    let map = SkyMap {
+        middle,
+        tangent: bfits_solve.Tangent.at(middle),
+        matrix: ordered,
+        inverse: [ordered[3] / determinant, -ordered[1] / determinant, -ordered[2] / determinant, ordered[0] / determinant],
+        reference: bfits_solve.Flat { x: needed_number(cards, "CRPIX1")? - 1.0, y: needed_number(cards, "CRPIX2")? - 1.0 },
+        bends: if is_bent { bend_terms(cards)? } else { [] },
+        width: frame.width,
+        height: frame.height,
+        projection: if is_bent { "TAN-SIP" } else { "TAN" },
+        margin: 0.0,
+    }
+    map.margin = config.edge_margin * largest_edge_bend(map, config.edge_points)
+    map
+}
+
+priv fn refuse_unknown_terms(cards: [bfits_bg.Card]) fails { Refusal } {
+    for card in cards {
+        if card.name.starts_with("PV") && bfits_bg.card_number([card.clone()], card.name) is .Some(value) && value != 0.0 { fail Refusal { reason: "the position in the header has PV terms, which are not read. Add --solve to find a new one" } }
+    }
+    for name in ["CUNIT1", "CUNIT2"] {
+        let unit = bfits_bg.card_text(cards, name) ?? "deg"
+        if unit != "deg" && !unit.is_empty() { fail Refusal { reason: "$name is not deg" } }
+    }
+    let system = bfits_bg.card_text(cards, "RADESYS") ?? ""
+    if !system.is_empty() && system != "ICRS" && system != "FK5" { fail Refusal { reason: "RADESYS is not ICRS or FK5" } }
+    if system != "ICRS" && (bfits_bg.card_number(cards, "EQUINOX") ?? EQUINOX_J2000) != EQUINOX_J2000 { fail Refusal { reason: "EQUINOX is not 2000" } }
+    if (bfits_bg.card_number(cards, "LONPOLE") ?? NATIVE_POLE_DEGREES) != NATIVE_POLE_DEGREES { fail Refusal { reason: "LONPOLE is not 180" } }
+}
+
+priv fn pixel_matrix(cards: [bfits_bg.Card]) -> [f64; 4] fails { Refusal } {
+    let names = ["1_1", "1_2", "2_1", "2_2"]
+    let has_matrix = false
+    let has_rotation = false
+    for name in names {
+        if bfits_bg.find_card(cards, "CD$name").is_some() { has_matrix = true }
+        if bfits_bg.find_card(cards, "PC$name").is_some() { has_rotation = true }
+    }
+    if has_matrix {
+        let matrix: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        for i in 0..names.len() {
+            if bfits_bg.find_card(cards, "CD${names[i]}").is_some() { matrix[i] = needed_number(cards, "CD${names[i]}")? }
+        }
+        return matrix
+    }
+    let across = needed_number(cards, "CDELT1")?
+    let down = needed_number(cards, "CDELT2")?
+    if has_rotation {
+        let matrix: [f64; 4] = [1.0, 0.0, 0.0, 1.0]
+        for i in 0..names.len() {
+            if bfits_bg.find_card(cards, "PC${names[i]}").is_some() { matrix[i] = needed_number(cards, "PC${names[i]}")? }
+        }
+        return [across * matrix[0], across * matrix[1], down * matrix[2], down * matrix[3]]
+    }
+    let (sine, cosine) = std.f64.sin_cos((bfits_bg.card_number(cards, "CROTA2") ?? 0.0) * bfits_solve.DEGREE)
+    [across * cosine, -down * sine, across * sine, down * cosine]
+}
+
+priv fn bend_terms(cards: [bfits_bg.Card]) -> Vec<BendTerm> fails { Refusal } {
+    let orders: Vec<u64> = []
+    for name in ["A_ORDER", "B_ORDER"] {
+        let .Some(order) = bfits_bg.card_whole(cards, name) else { fail Refusal { reason: "the position in the header is not complete: $name is missing" } }
+        if order < SIP_ORDER_LEAST || order > SIP_ORDER_MOST { fail Refusal { reason: "$name is not $SIP_ORDER_LEAST to $SIP_ORDER_MOST" } }
+        orders.push(order)
+    }
+    let terms: Vec<BendTerm> = []
+    for x_power in 0..SIP_ORDER_MOST + 1 {
+        for y_power in 0..SIP_ORDER_MOST + 1 - x_power {
+            let total = x_power + y_power
+            let on_x = if total <= orders[0] { bfits_bg.card_number(cards, "A_${x_power}_${y_power}") ?? 0.0 } else { 0.0 }
+            let on_y = if total <= orders[1] { bfits_bg.card_number(cards, "B_${x_power}_${y_power}") ?? 0.0 } else { 0.0 }
+            if on_x != 0.0 || on_y != 0.0 { terms.push(BendTerm { x_power, y_power, on_x, on_y }) }
+        }
+    }
+    terms
+}
+
+priv fn raised(value: f64, power: u64) -> f64 {
+    let product = 1.0
+    for _ in 0..power { product *= value }
+    product
+}
+
+priv fn slope_of_power(value: f64, power: u64) -> f64 { if power == 0 { 0.0 } else { power.to_f64() * raised(value, power - 1) } }
+
+priv fn bend_at(map: SkyMap, u: f64, v: f64) -> Bend {
+    let bend = Bend { x: 0.0, y: 0.0, x_by_u: 0.0, x_by_v: 0.0, y_by_u: 0.0, y_by_v: 0.0 }
+    for term in map.bends {
+        let across = raised(u, term.x_power)
+        let down = raised(v, term.y_power)
+        let by_u = slope_of_power(u, term.x_power) * down
+        let by_v = across * slope_of_power(v, term.y_power)
+        bend.x += term.on_x * across * down
+        bend.y += term.on_y * across * down
+        bend.x_by_u += term.on_x * by_u
+        bend.x_by_v += term.on_x * by_v
+        bend.y_by_u += term.on_y * by_u
+        bend.y_by_v += term.on_y * by_v
+    }
+    bend
+}
+
+priv fn largest_edge_bend(map: SkyMap, points: u64) -> f64 {
+    if map.bends.is_empty() { return 0.0 }
+    let largest = 0.0
+    let last_x = map.width.to_f64() - 1.0
+    let last_y = map.height.to_f64() - 1.0
+    for i in 0..points {
+        let share = i.to_f64() / (points - 1).to_f64()
+        let across = share * last_x
+        let down = share * last_y
+        let places: Vec<bfits_solve.Flat> = [bfits_solve.Flat { x: across, y: 0.0 }, bfits_solve.Flat { x: across, y: last_y }, bfits_solve.Flat { x: 0.0, y: down }, bfits_solve.Flat { x: last_x, y: down }]
+        for place in places {
+            let bend = bend_at(map, place.x - map.reference.x, place.y - map.reference.y)
+            largest = std.f64.max(largest, std.f64.max(bend.x.abs(), bend.y.abs()))
+        }
+    }
+    largest
+}
+
+pub fn SkyMap.sky_at(map: SkyMap, x: f64, y: f64) -> bfits_solve.SkyPoint {
+    let u = x - map.reference.x
+    let v = y - map.reference.y
+    let bend = bend_at(map, u, v)
+    let across = u + bend.x
+    let down = v + bend.y
+    let flat = bfits_solve.Flat { x: (map.matrix[0] * across + map.matrix[1] * down) * bfits_solve.DEGREE, y: (map.matrix[2] * across + map.matrix[3] * down) * bfits_solve.DEGREE }
+    bfits_solve.sky_from_plane(flat, map.middle)
+}
+
+pub fn SkyMap.is_inside(map: SkyMap, x: f64, y: f64, margin: f64) -> bool {
+    x >= -0.5 - margin && y >= -0.5 - margin && x < map.width.to_f64() - 0.5 + margin && y < map.height.to_f64() - 0.5 + margin
+}
+
+pub fn SkyMap.pixel_of(map: SkyMap, point: bfits_solve.SkyPoint, config: Config) -> Option<bfits_solve.Flat> {
+    let direction = point.vector()
+    if !(map.tangent.depth(direction) > 0.0) { return .None }
+    let flat = map.tangent.flat(direction)
+    let across = (map.inverse[0] * flat.x + map.inverse[1] * flat.y) / bfits_solve.DEGREE
+    let down = (map.inverse[2] * flat.x + map.inverse[3] * flat.y) / bfits_solve.DEGREE
+    if !map.is_inside(across + map.reference.x, down + map.reference.y, map.margin) { return .None }
+    if map.bends.is_empty() { return .Some(bfits_solve.Flat { x: across + map.reference.x, y: down + map.reference.y }) }
+    let u = across
+    let v = down
+    for _ in 0..config.newton_rounds {
+        let bend = bend_at(map, u, v)
+        let f = u + bend.x - across
+        let g = v + bend.y - down
+        let determinant = (1.0 + bend.x_by_u) * (1.0 + bend.y_by_v) - bend.x_by_v * bend.y_by_u
+        let step_u = (f * (1.0 + bend.y_by_v) - g * bend.x_by_v) / determinant
+        let step_v = (g * (1.0 + bend.x_by_u) - f * bend.y_by_u) / determinant
+        if !step_u.is_finite() || !step_v.is_finite() { return .None }
+        u -= step_u
+        v -= step_v
+        if step_u.abs() < config.newton_step_pixels && step_v.abs() < config.newton_step_pixels { return .Some(bfits_solve.Flat { x: u + map.reference.x, y: v + map.reference.y }) }
+    }
+    .None
+}
+
+pub fn SkyMap.arcseconds_per_pixel(map: SkyMap) -> f64 { (map.matrix[0] * map.matrix[3] - map.matrix[1] * map.matrix[2]).abs().sqrt() * 3600.0 }

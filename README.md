@@ -2,8 +2,8 @@
 
 Astrophotography FITS processing in [Blood](https://github.com/anomalyco/blood):
 frame measurement, stretched previews, calibrated deep-sky stacking, full-resolution
-incremental live stacking, sky background extraction, and plate solving in one native
-binary.
+incremental live stacking, sky background extraction, plate solving, and
+spectrophotometric colour calibration in one native binary.
 No daemon, no temporary FITS files, and no external imaging dependencies.
 
 ## Build
@@ -11,9 +11,9 @@ No daemon, no temporary FITS files, and no external imaging dependencies.
 Requires `blood` `0.0.20` (and its bundled `image` package).
 
 ```sh
-# Check, lint, and run all 314 release tests across the workspace
+# Check, lint, and run all 370 release tests across the workspace
 blood check
-blood lint src/*.blood packages/bfits-bg/src/*.blood packages/bfits-solve/src/*.blood
+blood lint src/*.blood packages/bfits-bg/src/*.blood packages/bfits-solve/src/*.blood packages/bfits-spcc/src/*.blood
 blood test --release
 
 # Build the release binary
@@ -151,6 +151,28 @@ bfits solve stack.fit --ra 23.46 --dec 30.64 --radius 5 --fov 2.24
 - Fields from 0.3° to 15° high are supported.
 - Exit codes: `0` solved, `3` no position found, `2` bad arguments, paths, picture or catalogue, `1` reading or writing failed.
 
+### `spcc`
+
+Give a colour stack true colours. The stars in the picture are compared with the
+spectra Gaia took of them, seen through the curves of your sensor and filter, and
+red and blue are multiplied so that the chosen white comes out white:
+
+```sh
+bfits spcc stack-solved.fit --sensor "Sony IMX571" --out colour.fit --json colour.json
+bfits spcc dual-solved.fit --sensor "Sony IMX571" --narrowband 656.3/3,500.7/3 --out colour.fit
+bfits spcc stack.fit --solve --catalog /path/to/catalogue --sensor "Sony IMX571" --out colour.fit
+bfits spcc --list-sensors
+```
+
+- The input is a 32-bit float RGB stack with a TAN or TAN-SIP position, from `bfits solve --out` or found on the way with `--solve`. Run `bfits background` first if the sky has a gradient.
+- `--spcc-db <DIR>` (or `BFITS_SPCC_DB`) names the folder with the JSON curve files. The default is `siril/siril-spcc-database` in your data folder. It is only read.
+- `--filter <NAME>` adds a filter in front of a colour camera. A mono sensor takes `--red-filter`, `--green-filter` and `--blue-filter`.
+- `--narrowband <NM/WIDTH,NM/WIDTH>` describes a dual-band filter by its lines and widths in nm. `hoo` is short for `656.3/3,500.7/3`. If the header looks dual-band and no filter is given, `spcc` warns and goes on.
+- `--wb-ref <NAME>` picks what comes out white: `Average Spiral Galaxy` (default), `G2V`, or any name from `--list-wb-refs`.
+- `--bg-neutralize` (default) also gives the sky one level in all colours; `--no-bg-neutralize` leaves it alone. Green is never changed by default, and nothing is cut at 0 or 1.
+- Star spectra come from the GAVO data centre in Heidelberg, through `/usr/bin/curl`. The request holds sky tile numbers and brightness limits only, under the name `bfits/0.6`. They are kept in `--gaia-cache <DIR>` (or `BFITS_GAIA_CACHE`, default `bfits/gaia-xp` in your cache folder), so the next run of that part of the sky needs no network. `--offline` never asks.
+- Exit codes: `0` written, `3` too few stars or no position found, `2` bad arguments, names, paths or picture, `1` reading, writing or the network failed.
+
 ## Performance
 
 Measured on 8-core x86-64 Linux (Ryzen 7 3800X, 8 threads, warm filesystem
@@ -168,24 +190,27 @@ float RGB stacks:
 | `background` (`gradient` / `uneven`, 313 MB float32 RGB) | 0.77–0.92 s | 328 MiB | 0 | Streaming atomic output |
 | `solve` (1 raw frame, hinted TAN-SIP / TAN) | 39 / 34 ms | 94 MiB | 0 | 51/51 solved; 0.25 px corner error |
 | `solve` (313 MB float32 RGB stack, blind) | 107 ms | 350 MiB | 0 | 0.25–0.35″ RMS; 204 ms with `--out` |
+| `spcc` (313 MB float32 RGB stack, spectra in the cache) | 0.8 s | 326 MiB | 0 | 1,219 stars on M 33; 4.7 s with one thread. The first run of a field also downloads 2–3 MB |
 
 ## Input, output, and safety
 
 - **Frame & stack inputs:** uncompressed 16-bit unsigned integer FITS (`BITPIX=16`, `BZERO=32768`) with `RGGB`, `BGGR`, `GRBG`, or `GBRG` Bayer pattern, up to 2³² − 1 pixels.
-- **Stack output & `background` I/O:** 32-bit float FITS (`BITPIX=-32`, `NAXIS=3` RGB or `NAXIS=2` mono for `background`), `ROWORDER='TOP-DOWN'`, finite values only (no `NaN` or `Inf`). Site/observer metadata cards are not copied into `background` or `solve` outputs.
+- **Stack output & `background` I/O:** 32-bit float FITS (`BITPIX=-32`, `NAXIS=3` RGB or `NAXIS=2` mono for `background`), `ROWORDER='TOP-DOWN'`, finite values only (no `NaN` or `Inf`). Site/observer metadata cards are not copied into `background`, `solve` or `spcc` outputs.
 - **`solve` input:** 16-bit integer (signed or unsigned, any `BZERO`/`BSCALE`, `BLANK`) or 32-bit float FITS, 1 or 3 planes.
+- **`spcc` input:** 32-bit float FITS with 3 planes and a TAN or TAN-SIP position.
 - **Path safety:** every command canonicalizes paths and refuses to overwrite input frames, sidecars beside inputs, or colliding outputs. Output files are written atomically via temporary sibling files and renamed on completion.
-- **Determinism:** `analyze`, `stack`, `livestack`, `background`, and `solve` produce byte-identical outputs across `--threads` counts (`1`, `4`, `8`).
+- **Determinism:** `analyze`, `stack`, `livestack`, `background`, `solve`, and `spcc` produce byte-identical outputs across `--threads` counts (`1`, `4`, `8`).
 
 ## Workspace
 
-The repository is a three-package Blood workspace (`workspace.blood`) with no
-external runtime dependencies beyond Blood's standard library and `image`
-package:
+The repository is a four-package Blood workspace (`workspace.blood`) with no
+dependencies beyond Blood's standard library and `image` package. Only the first
+`spcc` run of a field needs another program, `curl`:
 
 - `src/` — root `bfits` package (`analyze`, `preview`, `batch`, `stack`, `livestack`, CLI dispatch, FITS I/O, calibration, registration, warping, Winsorized clipping, and tests).
 - `packages/bfits-bg/` — standalone `bfits_bg` library and CLI package wired into `bfits background` (`bfits_bg.run_background`), usable independently inside any Blood workspace.
 - `packages/bfits-solve/` — standalone `bfits_solve` plate solver, wired into `bfits solve` (`bfits_solve.run_solve`).
+- `packages/bfits-spcc/` — standalone `bfits_spcc` colour calibration, wired into `bfits spcc` (`bfits_spcc.run_spcc`).
 
 ## License
 

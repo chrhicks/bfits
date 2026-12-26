@@ -1,0 +1,108 @@
+namespace bfits_spcc
+
+@derive(Copy)
+struct TileSky { levels: [f64; 3] }
+
+@derive(Copy)
+pub struct SkyLevels {
+    levels: [f64; 3]
+    tiles: u64
+    tiles_used: u64
+}
+
+priv fn sorted_order(values: [f64]) -> Vec<u64> {
+    let keys: Vec<u64> = Vec.with_capacity(values.len())
+    for i in 0..values.len() {
+        let bits = values[i].to_f32().to_bits()
+        let ordered = if bits >> 31 == 1 { ~bits } else { bits | 0x8000_0000 }
+        keys.push(ordered.to_u64() << 32 | i)
+    }
+    std.slice.sort_u64(mut keys)
+    for key in mut keys { key = key & 0xffff_ffff }
+    keys
+}
+
+priv fn sorted_kept(values: [f64], mut order: Vec<u64>, is_out: [bool]) -> Vec<f64> {
+    order.retain({ i => !is_out[i] })
+    let sorted: Vec<f64> = Vec.with_capacity(order.len())
+    for i in order { sorted.push(values[i]) }
+    sorted
+}
+
+pub fn joint_levels(planes: [Vec<f64>], sigmas: f64, rounds: u64) -> [f64; 3] {
+    let count = planes[0].len()
+    let is_out = Vec.filled<bool>(count, false)
+    let orders: Vec<Vec<u64>> = []
+    for plane in 0..COLOURS { orders.push(sorted_order(planes[plane])) }
+    let levels: [f64; 3] = [0.0, 0.0, 0.0]
+    for round in 0..rounds + 1 {
+        let changed = false
+        let reaches: [f64; 3] = [0.0, 0.0, 0.0]
+        for plane in 0..COLOURS {
+            let sorted = sorted_kept(planes[plane], mut orders[plane], is_out)
+            levels[plane] = bfits_bg.median_of_sorted(sorted) ?? 0.0
+            reaches[plane] = sigmas * bfits_bg.GAUSSIAN_SPREAD_OF_MEDIAN_DEVIATION * deviation_of_sorted(sorted, levels[plane])
+        }
+        if round == rounds { break }
+        for i in 0..count {
+            if is_out[i] { continue }
+            for plane in 0..COLOURS {
+                if (planes[plane][i] - levels[plane]).abs() > reaches[plane] {
+                    is_out[i] = true
+                    changed = true
+                    break
+                }
+            }
+        }
+        if !changed { break }
+    }
+    levels
+}
+
+priv fn tile_sky(file: [u8], frame: bfits_bg.Frame, coverage: bfits_bg.Coverage, column: u64, row: u64, config: Config) -> Option<TileSky> {
+    let side = config.sky_tile_pixels
+    let planes: Vec<Vec<f64>> = [Vec.with_capacity(side * side), Vec.with_capacity(side * side), Vec.with_capacity(side * side)]
+    for y in row * side..(row + 1) * side {
+        let words = coverage.row(y)
+        let starts: [u64; 3] = [frame.row_at(0, y), frame.row_at(1, y), frame.row_at(2, y)]
+        for x in column * side..(column + 1) * side {
+            if bfits_bg.bit_is_set(words, x) { continue }
+            let at = x * bfits_bg.SAMPLE_BYTES
+            let red = bfits_bg.sample_at(file, starts[0] + at).to_f64()
+            let green = bfits_bg.sample_at(file, starts[1] + at).to_f64()
+            let blue = bfits_bg.sample_at(file, starts[2] + at).to_f64()
+            if !(red.is_finite() && green.is_finite() && blue.is_finite()) { continue }
+            planes[0].push(red)
+            planes[1].push(green)
+            planes[2].push(blue)
+        }
+    }
+    if planes[0].len().to_f64() < config.sky_covered_share * (side * side).to_f64() { return .None }
+    .Some(TileSky { levels: joint_levels(planes, config.sky_clip_sigmas, config.sky_clip_rounds) })
+}
+
+pub fn sky_levels(file: [u8], frame: bfits_bg.Frame, coverage: bfits_bg.Coverage, gains: [f64; 3], config: Config, workers: u64) -> Option<SkyLevels> needs { std.tasks.Tasks } {
+    let across = frame.width / config.sky_tile_pixels
+    let down = frame.height / config.sky_tile_pixels
+    let tiles = std.tasks.for_n_bounded(across * down, workers) { i => tile_sky(file, frame, coverage, i % across, i / across, config) }
+    let skies: Vec<TileSky> = []
+    for tile in tiles {
+        if tile is .Some(sky) { skies.push(sky) }
+    }
+    if skies.is_empty() { return .None }
+    let brightness: Vec<f64> = []
+    for sky in skies { brightness.push(gains[0] * sky.levels[0] + gains[1] * sky.levels[1] + gains[2] * sky.levels[2]) }
+    let order: Vec<u64> = Vec.from_fn(skies.len()) { i => i }
+    order.sort_by { a, b => if brightness[a] == brightness[b] { a.cmp(b) } else { brightness[a].cmp(brightness[b]) } }
+    let wanted = std.num.max((config.sky_share * skies.len().to_f64()).ceil().to_u64(), config.sky_tiles_least)
+    let used = std.num.min(wanted, skies.len())
+    let lists: Vec<Vec<f64>> = [[], [], []]
+    for i in 0..used {
+        for plane in 0..COLOURS { lists[plane].push(skies[order[i]].levels[plane]) }
+    }
+    .Some(SkyLevels {
+        levels: [bfits_bg.median(lists[0].clone()) ?? 0.0, bfits_bg.median(lists[1].clone()) ?? 0.0, bfits_bg.median(lists[2].clone()) ?? 0.0],
+        tiles: skies.len(),
+        tiles_used: used,
+    })
+}

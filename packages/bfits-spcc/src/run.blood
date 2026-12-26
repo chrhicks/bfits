@@ -1,0 +1,202 @@
+namespace bfits_spcc
+
+const EXIT_DONE: u8 = 0
+const EXIT_FAILED: u8 = 1
+const EXIT_REFUSED: u8 = 2
+const EXIT_NO_ANSWER: u8 = 3
+const LEVEL_DECIMALS: u64 = 6
+const SCATTER_DECIMALS: u64 = 3
+
+struct NoAnswer { reason: str }
+
+pub fn run_spcc(options: Spcc) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } { run_with(options, Config {}) }
+
+pub fn run_with(options: Spcc, config: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    try {
+        if asked_list(options)? is .Some(kind) { print_names(options, kind)? } else { calibrate(options, config)? }
+    } catch {
+        Refusal { reason } => {
+            say(reason)
+            EXIT_REFUSED
+        },
+        bfits_bg.Refusal { reason } => {
+            say(reason)
+            EXIT_REFUSED
+        },
+        NoAnswer { reason } => {
+            say("$reason. No result file was written")
+            EXIT_NO_ANSWER
+        },
+        NoPosition { reason } => {
+            say("$reason. No result file was written")
+            EXIT_NO_ANSWER
+        },
+        NetworkFault { reason } => {
+            say("$reason. No result file was written")
+            EXIT_FAILED
+        },
+        bfits_solve.CatalogueError.Broken { name, reason } => {
+            say("the catalogue file $name can't be used: $reason. No result file was written")
+            EXIT_REFUSED
+        },
+        bfits_solve.CatalogueError.Unreadable { name, kind } => {
+            say("the catalogue file $name can't be read: ${bfits_bg.io_reason(kind)}. No result file was written")
+            EXIT_FAILED
+        },
+        std.sys.IoError { kind, .. } => {
+            say("${bfits_bg.io_reason(kind)}. No result file was written")
+            EXIT_FAILED
+        },
+        std.os.Errno { code } => {
+            say("closing the input failed with system error $code")
+            EXIT_FAILED
+        },
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$PROGRAM_NAME: $text") }
+
+priv fn print_names(options: Spcc, kind: ListKind) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Refusal, std.sys.IoError } {
+    let text = ""
+    for name in listed_names(read_curves(curve_folder(options)?)?, kind) { text.push("$name\n") }
+    std.sys.Stdio.write_out(text)?
+    EXIT_DONE
+}
+
+priv fn colour_frame(header: bfits_bg.Header, file_bytes: u64) -> bfits_bg.Frame fails { Refusal, bfits_bg.Refusal } {
+    let frame = bfits_bg.read_frame(header, file_bytes)?
+    if frame.planes != COLOURS { fail Refusal { reason: "the picture has ${frame.planes} plane, and colour calibration needs 3" } }
+    frame
+}
+
+priv fn pedestal_level(cards: [bfits_bg.Card]) -> f64 {
+    let .Some(pedestal) = bfits_bg.card_number(cards, "PEDESTAL") else { return 0.0 }
+    let .Some(scale) = bfits_bg.card_number(cards, "ADUSCALE") else { return 0.0 }
+    let level = pedestal / scale
+    if level.is_finite() { level } else { 0.0 }
+}
+
+priv fn calibrate(options: Spcc, config: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Refusal, bfits_bg.Refusal, NoAnswer, NoPosition, NetworkFault, bfits_solve.CatalogueError, std.sys.IoError, std.os.Errno } {
+    let started = std.sys.Clock.now()
+    let job = job_from(options)?
+    let map = std.sys.Fs.mmap_ro_os(job.input)?
+    defer std.ReadMap.close(move map)?
+    let file = map.view_of()
+    let header = bfits_bg.read_header(file)?
+    let frame = colour_frame(header, file.len())?
+    let curves = curve_folder(options)?
+    let optics = optics_from(options, job.sensor, read_curves(curves)?, config)?
+    let cache = cache_folder(options)?
+    let catalogue = catalogue_folder(options)?
+    let folders: Vec<ProtectedFolder> = [ProtectedFolder { label: "curve folder", path: curves }]
+    for path in cache_folders(cache, config.tile_level) { folders.push(ProtectedFolder { label: "star cache", path: path.clone() }) }
+    if catalogue is .Some(folder) { folders.push(ProtectedFolder { label: "catalogue folder", path: folder.clone() }) }
+    let places = guard_paths(job, options, folders, tile_folder(cache, config.tile_level))?
+    let warnings: Vec<Warning> = optics.warnings.clone()
+    if filter_card_warning(options, header.cards) is .Some(warning) { warnings.push(warning) }
+    if file.len() - (frame.data_at + frame.data_bytes()) >= bfits_bg.BLOCK_BYTES { say("only the first image of the file is read") }
+    let workers = bfits_bg.Workers { requested: options.threads, effective: std.num.min(options.threads, std.num.max(std.tasks.Tasks.width(), 1)) }
+    let opened = std.sys.Clock.now()
+    let cards = if catalogue is .Some(folder) { solved_cards(file, folder, workers.effective)? } else { header.cards.clone() }
+    let sky_map = read_position(cards, frame, config)?
+    let metadata = bfits_bg.kept_metadata(cards)
+    for note in metadata.notes { say(note) }
+    let placed = std.sys.Clock.now()
+    let haul = gather_stars(sky_map, StarSource { cache, is_offline: options.offline, kept: places.kept.clone() }, config)?
+    if !haul.is_cache_writable { warnings.push(Warning { code: .CacheNotWritable, text: "the star cache can't be written, so the next run has to download the spectra again" }) }
+    let gathered = std.sys.Clock.now()
+    let coverage = bfits_bg.find_coverage(file, frame, bfits_bg.Config {}, workers.effective)
+    let scene = Scene { frame, coverage, full_scale: largest_value(file, frame, config, workers.effective) }
+    let selection = select_stars(file, scene, sky_map, haul.list.stars, optics.responses, config, workers.effective)
+    if selection.used.len() < config.min_stars { fail NoAnswer { reason: "only ${selection.used.len()} of ${selection.in_picture} Gaia stars in the picture can be used, and ${config.min_stars} are needed. Dropped: ${selection.dropped.text()}" } }
+    let red = fit_gain(colour_points(selection.used, optics.white_signal, 0), config)
+    let blue = fit_gain(colour_points(selection.used, optics.white_signal, 2), config)
+    for warning in fit_warnings(selection, red, blue, config) { warnings.push(warning.clone()) }
+    let gains: [f64; 3] = [red.gain, 1.0, blue.gain]
+    let measured = std.sys.Clock.now()
+    let is_neutralized = !options.no_bg_neutralize
+    let sky = if is_neutralized { sky_levels(file, frame, scene.coverage, gains, config, workers.effective) } else { Option<SkyLevels>.None }
+    if is_neutralized && sky.is_none() { fail NoAnswer { reason: "no part of the picture is large and covered enough to measure the sky. --no-bg-neutralize leaves the sky alone" } }
+    let pedestal = pedestal_level(cards)
+    let recipe = match sky {
+        .Some(found) => Recipe { gains, levels: found.levels, target: found.levels[1] },
+        .None => Recipe { gains, levels: [pedestal, pedestal, pedestal], target: pedestal },
+    }
+    let levelled = std.sys.Clock.now()
+    let written = write_result(places.result.path, result_header(metadata, frame, gains, selection.used.len()).view_of(), file, frame, scene.coverage, recipe, places.preview.is_some(), config, workers.effective)?
+    for warning in warnings { say("warning: ${warning.text}") }
+    let is_complete = true
+    if places.preview is .Some(place) { is_complete = extra_written(place.label, try write_preview(place.path, written.reduced, frame, config)) && is_complete }
+    let ended = std.sys.Clock.now()
+    let finding = Finding {
+        frame,
+        optics,
+        is_neutralized,
+        is_offline: options.offline,
+        is_solved: options.solve,
+        projection: sky_map.projection.clone(),
+        arcseconds_per_pixel: sky_map.arcseconds_per_pixel(),
+        gaia: GaiaSummary { tiles: haul.tiles, from_cache: haul.from_cache, fetched: haul.fetched, bytes_fetched: haul.bytes_fetched, magnitude_limit: haul.magnitude_limit, stars: haul.list.stars.len(), stars_dropped: haul.list.dropped },
+        selection,
+        red,
+        blue,
+        recipe,
+        sky,
+        uncovered: scene.coverage.uncovered_pixels,
+        tallies: written.tallies,
+        warnings,
+        config: config.clone(),
+        workers,
+        times: StageTimes { open_ns: opened - started, position_ns: placed - opened, gaia_ns: gathered - placed, measure_ns: measured - gathered, sky_ns: levelled - measured, write_ns: ended - levelled, total_ns: ended - started },
+    }
+    if !(options.json is .Some(path) && path.is_dash()) { print_summary(finding)? }
+    if options.json.is_some() { is_complete = extra_written("--json", try write_report(places.report, finding)) && is_complete }
+    if is_complete { EXIT_DONE } else { EXIT_FAILED }
+}
+
+pub fn fit_warnings(selection: Selection, red: GainFit, blue: GainFit, config: Config) -> Vec<Warning> {
+    let warnings: Vec<Warning> = []
+    if selection.used.len() < config.few_stars { warnings.push(Warning { code: .FewStars, text: "only ${selection.used.len()} stars could be used, so the gains are less certain" }) }
+    if selection.size_correction.is_none() { warnings.push(Warning { code: .NoSizeCorrection, text: "too few bright, lonely stars to correct for different star sizes in the colours" }) }
+    for one in [("red", red.is_slope_fixed, red.slope, red.is_white_inside()), ("blue", blue.is_slope_fixed, blue.slope, blue.is_white_inside())] {
+        if !one.1 && !(one.2 >= config.slope_low && one.2 <= config.slope_high) { warnings.push(Warning { code: .SlopeUnusual, text: "the ${one.0} colours of the stars don't fit this sensor and filter (slope ${std.text.fmt_f64_fixed(one.2, 2)}, 1 is ideal). Check --sensor, --filter and --narrowband" }) }
+        if !one.3 { warnings.push(Warning { code: .WhiteOutsideSpan, text: "no stars on one side of the white reference in ${one.0}, so that gain is a guess beyond the measured colours" }) }
+    }
+    warnings
+}
+
+priv fn signed_level(value: f64) -> str { "${if value >= 0.0 { "+" } else { "" }}${std.text.fmt_f64_fixed(value, LEVEL_DECIMALS)}" }
+
+priv fn print_summary(finding: Finding) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let sky = if finding.is_neutralized { "moved red ${signed_level(finding.recipe.offset(0))}, blue ${signed_level(finding.recipe.offset(2))}" } else { "left alone" }
+    let text = "white      ${finding.optics.white}\n"
+    text.push("stars      ${finding.selection.used.len()} used of ${finding.selection.in_picture} in the picture\n")
+    text.push("gains      red ${gain_text(finding.recipe.gains[0])}   green 1   blue ${gain_text(finding.recipe.gains[2])}\n")
+    text.push("sky        $sky\n")
+    text.push("scatter    red/green ${std.text.fmt_f64_fixed(finding.red.scatter_magnitudes, SCATTER_DECIMALS)} mag, blue/green ${std.text.fmt_f64_fixed(finding.blue.scatter_magnitudes, SCATTER_DECIMALS)} mag\n")
+    std.sys.Stdio.write_out(text)?
+}
+
+struct ExtraFault { reason: str }
+
+priv fn write_preview(path: str, reduced: [Vec<f32>], frame: bfits_bg.Frame, config: Config) needs { std.sys.Fs } fails { ExtraFault } {
+    if frame.width < config.preview_block_pixels || frame.height < config.preview_block_pixels { fail ExtraFault { reason: "the frame is too small for a preview" } }
+    let png = bfits_bg.preview_png(reduced, frame, bfits_bg.Config { preview_block_pixels: config.preview_block_pixels }) catch { _ => fail ExtraFault { reason: "the picture could not be encoded" } }
+    std.sys.Fs.write_atomic(path, png) catch { std.sys.IoError { kind, .. } => fail ExtraFault { reason: bfits_bg.io_reason(kind) } }
+}
+
+priv fn write_report(place: Option<OutputPlace>, finding: Finding) needs { std.sys.Fs, std.sys.Stdio } fails { ExtraFault } {
+    let text = report_text(finding) catch { std.json.Bad { .. } => fail ExtraFault { reason: "the numbers could not be written as JSON" } }
+    try {
+        match place {
+            .Some(file) => std.sys.Fs.write_atomic(file.path, std.bytes.of_str(text))?,
+            .None => std.sys.Stdio.write_out(text)?,
+        }
+    } catch { std.sys.IoError { kind, .. } => fail ExtraFault { reason: bfits_bg.io_reason(kind) } }
+}
+
+priv fn extra_written(label: str, outcome: Result<(), ExtraFault>) -> bool needs { std.sys.Stdio } {
+    let .Err(fault) = outcome else { return true }
+    say("the result file is complete, but $label failed: ${fault.reason}")
+    false
+}

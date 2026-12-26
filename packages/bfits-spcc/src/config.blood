@@ -1,0 +1,97 @@
+namespace bfits_spcc
+
+pub struct Config {
+    tile_level: u64 = 5
+    cover_points: u64 = 129
+    band_floor_magnitude: f64 = -5.0
+    band_edges_magnitude: [f64; 3] = [13.0, 14.0, 15.0]
+    target_stars: u64 = 1000
+
+    curl_program: str = "/usr/bin/curl"
+    curl_first_words: Vec<str> = []
+    service_host: str = "dc.g-vo.org"
+    service_path: str = "/tap/sync"
+    user_agent: str = "bfits/0.6"
+    max_rows: u64 = 100_000
+    max_reply_bytes: u64 = 40_000_000
+    connect_seconds: u64 = 10
+    silent_seconds: u64 = 180
+    total_seconds: u64 = 240
+    curl_grace_seconds: u64 = 10
+    tries: u64 = 3
+    timeouts_before_split: u64 = 2
+    timeouts_in_a_row: u64 = 4
+    retry_pause_ms: u64 = 2_000
+    retry_pause_most_ms: u64 = 60_000
+    retry_after_most_seconds: u64 = 120
+
+    stale_temporary_hours: i64 = 24
+
+    integration_step_nm: f64 = 0.5
+    curve_lowest_nm: f64 = 200.0
+    curve_highest_nm: f64 = 1200.0
+    white_blur_half_width_nm: f64 = 5.0
+    outside_light_share: f64 = 0.05
+    narrowband_width_least_nm: f64 = 1.0
+    narrowband_width_most_nm: f64 = 100.0
+
+    newton_step_pixels: f64 = 0.000_001
+    newton_rounds: u64 = 20
+    edge_points: u64 = 129
+    edge_margin: f64 = 2.0
+
+    centre_sigma_pixels: f64 = 1.5
+    centre_reach_pixels: f64 = 5.0
+    centre_rounds: u64 = 6
+    centre_step: f64 = 1.6
+    centre_settled_pixels: f64 = 0.001
+    max_shift_pixels: f64 = 1.0
+
+    probe_circle_pixels: f64 = 16.0
+    probe_ring_inner_pixels: f64 = 20.0
+    probe_ring_outer_pixels: f64 = 28.0
+    probe_neighbour_pixels: f64 = 40.0
+    probe_rounds: u64 = 3
+    probe_growth: f64 = 1.25
+    probe_bin_pixels: f64 = 0.1
+
+    circle: f64 = 4.0
+    circle_least_pixels: f64 = 3.0
+    wide_circle: f64 = 10.0
+    ring_inner: f64 = 12.0
+    ring_outer: f64 = 17.0
+    subpixels: u64 = 5
+    ring_clip_sigmas: f64 = 2.5
+    ring_clip_rounds: u64 = 5
+    median_error_factor: f64 = 1.57
+
+    saturation: Option<f64> = Option.None
+    saturation_share: f64 = 0.7
+    min_snr: f64 = 50.0
+    neighbour_radii: f64 = 2.0
+    profile_sigmas: f64 = 3.0
+    correction_stars: u64 = 20
+    correction_snr: f64 = 100.0
+    correction_neighbour: f64 = 25.0
+
+    tukey: f64 = 4.685
+    fit_rounds: u64 = 50
+    fit_settled: f64 = 0.000_000_001
+    span_share: f64 = 0.9
+    free_slope_span: f64 = 0.15
+    slope_low: f64 = 0.5
+    slope_high: f64 = 1.5
+    min_stars: u64 = 20
+    few_stars: u64 = 100
+
+    sky_tile_pixels: u64 = 64
+    sky_covered_share: f64 = 0.9
+    sky_clip_sigmas: f64 = 2.5
+    sky_clip_rounds: u64 = 8
+    sky_share: f64 = 0.2
+    sky_tiles_least: u64 = 20
+
+    band_rows: u64 = 64
+    preview_block_pixels: u64 = 4
+    output_file_mode: u32 = 0o644
+}

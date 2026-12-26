@@ -1,0 +1,216 @@
+namespace bfits_spcc
+
+priv fn picture_of(path: str) -> bfits_bg.Frame needs { std.sys.Fs } fails { std.sys.IoError, bfits_bg.Refusal } {
+    let bytes = std.sys.Fs.read(path)?
+    bfits_bg.read_frame(bfits_bg.read_header(bytes.view_of())?, bytes.len())?
+}
+
+test "the known gains of a made-up field come back and green stays the same" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot { hole: .Some(12) })?
+        let answer = answer_to(base, ["-o", "$base/out.fits", "--json", "$base/out.json", "--preview", "$base/out.png"])?
+        assert answer.code == 0
+        let report = report_in(std.sys.Fs.read_text("$base/out.json")?)?
+        let gains = numbers_at(report, "gains")?
+        for plane in 0..COLOURS { assert (gains[plane] / MADE_GAINS[plane] - 1.0).abs() < 0.005 }
+        assert answer.out.contains("gains      red ${gain_text(gains[0])}   green 1   blue ${gain_text(gains[2])}")
+        let sky = numbers_at(report, "sky")?
+        for pair in [(0u64, 0.004f64), (1, 0.006), (2, 0.0045)] { assert (sky[pair.0] - pair.1).abs() < 0.00001 }
+        assert number_at(report.get("stars")?, "used")? > 100.0
+        assert number_at(report.get("gaia")?, "tilesFetched")? == 0.0
+
+        let before = std.sys.Fs.read("$base/in.fits")?
+        let after = std.sys.Fs.read("$base/out.fits")?
+        let source = picture_of("$base/in.fits")?
+        let result = picture_of("$base/out.fits")?
+        assert after.len() % bfits_bg.BLOCK_BYTES == 0
+        let plane_bytes = source.plane_bytes()
+        assert before[source.data_at + plane_bytes..source.data_at + 2 * plane_bytes] == after[result.data_at + plane_bytes..result.data_at + 2 * plane_bytes]
+        for plane in 0..COLOURS {
+            assert bfits_bg.sample_at(after, result.row_at(plane, 100) + 5 * bfits_bg.SAMPLE_BYTES).to_bits() == 0
+            for x in 40u64..60 {
+                let old = bfits_bg.sample_at(before, source.row_at(plane, 3) + x * bfits_bg.SAMPLE_BYTES).to_f64()
+                let new = bfits_bg.sample_at(after, result.row_at(plane, 3) + x * bfits_bg.SAMPLE_BYTES)
+                if plane != 1 { assert new.to_bits() == (gains[plane] * (old - sky[plane]) + sky[1]).to_f32().to_bits() }
+            }
+        }
+        assert std.sys.Fs.read("$base/out.png")?.len() > 1000
+    }
+}
+
+test "the same bytes come out for 1, 4 and 8 threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot {})?
+        let pictures: Vec<Vec<u8>> = []
+        for threads in ["1", "4", "8"] {
+            let answer = answer_to(base, ["-o", "$base/$threads.fits", "--preview", "$base/$threads.png", "--threads", threads.clone()])?
+            assert answer.code == 0
+            pictures.push(std.sys.Fs.read("$base/$threads.fits")?)
+        }
+        assert pictures[0] == pictures[1] && pictures[0] == pictures[2]
+        assert std.sys.Fs.read("$base/1.png")? == std.sys.Fs.read("$base/8.png")?
+    }
+}
+
+test "without neutralizing only the gain is applied, around the pedestal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot { numbers: [("PEDESTAL", "100"), ("ADUSCALE", "50000")] })?
+        let answer = answer_to(base, ["-o", "$base/out.fits", "--no-bg-neutralize", "--json", "-"])?
+        assert answer.code == 0
+        let report = report_in(answer.out)?
+        assert report.get("sky")? is .Null
+        let gains = numbers_at(report, "gains")?
+        let before = std.sys.Fs.read("$base/in.fits")?
+        let after = std.sys.Fs.read("$base/out.fits")?
+        let source = picture_of("$base/in.fits")?
+        let result = picture_of("$base/out.fits")?
+        for plane in 0..COLOURS {
+            let old = bfits_bg.sample_at(before, source.row_at(plane, 9)).to_f64()
+            assert bfits_bg.sample_at(after, result.row_at(plane, 9)) == (gains[plane] * (old - 0.002) + 0.002).to_f32()
+        }
+        let both = answer_to(base, ["-o", "$base/both.fits", "--no-bg-neutralize", "--bg-neutralize"])?
+        assert both.code == 2 && files_in(base) == ["cache", "curves", "in.fits", "out.fits"]
+    }
+}
+
+test "hoo and its written-out bands give the same picture" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot {})?
+        let optics = made_optics("$base/curves", .Some("hoo"))?
+        std.sys.Fs.write("$base/in.fits", made_picture(Shot {}, made_stars(Shot {})?, optics.responses, optics.white_signal))?
+        let short = answer_to(base, ["-o", "$base/short.fits", "--narrowband", "HOO", "--json", "-"])?
+        let long = answer_to(base, ["-o", "$base/long.fits", "--narrowband", "656.3/3,500.7/3"])?
+        assert short.code == 0 && long.code == 0
+        assert std.sys.Fs.read("$base/short.fits")? == std.sys.Fs.read("$base/long.fits")?
+        let report = report_in(short.out)?
+        let gains = numbers_at(report, "gains")?
+        for plane in 0..COLOURS { assert (gains[plane] / MADE_GAINS[plane] - 1.0).abs() < 0.005 }
+        assert report.get("fits")?.get("blue")?.get("slopeFixed")?.as_bool() == Option.Some(true)
+        assert report.get("fits")?.get("red")?.get("slopeFixed")?.as_bool() == Option.Some(false)
+    }
+}
+
+test "a mono sensor needs its three filters or a narrowband list" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot {})?
+        let mono = ["-o", "$base/out.fits", "--sensor", "Made Mono"]
+        let words: Vec<str> = ["$base/in.fits", "--spcc-db", "$base/curves", "--gaia-cache", "$base/cache", "--offline"]
+        for word in mono { words.push(word.clone()) }
+        let bare = answer_with(words, Config {})?
+        assert bare.code == 2 && bare.err.contains("mono sensor")
+        for word in ["--red-filter", "made r", "--green-filter", "Made G"] { words.push(word.clone()) }
+        let two = answer_with(words, Config {})?
+        assert two.code == 2 && two.err.contains("must be given together")
+        for word in ["--blue-filter", "Made B", "--json", "-"] { words.push(word.clone()) }
+        let three = answer_with(words, Config {})?
+        assert three.code == 0
+        assert report_in(three.out)?.get("settings")?.get("filters")?.len() == 3
+    }
+}
+
+test "private cards never reach the picture, the report or the messages" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot { texts: [("OBSERVER", "Planted Person"), ("DATE-OBS", "2020-01-01T03:00:00"), ("TELESCOP", "Planted Mount"), ("INSTRUME", "Example Cam"), ("FILTER", "Dual band")], numbers: [("SITELAT", "33.45"), ("SITELONG", "-112.07"), ("EXPTIME", "300.0")] })?
+        let answer = answer_to(base, ["-o", "$base/out.fits", "--json", "$base/out.json"])?
+        assert answer.code == 0
+        let after = std.sys.Fs.read("$base/out.fits")?
+        let header = bfits_bg.read_header(after)?
+        let text = std.sys.Fs.read_text("$base/out.json")?
+        for shown in [after[0..header.data_at].to_str()?, text.clone(), answer.out.clone(), answer.err.clone()] {
+            for secret in ["Planted", "33.45", "112.07", "2020-01", base.clone()] { assert !shown.contains(secret) }
+        }
+        assert bfits_bg.card_text(header.cards, "INSTRUME") == Option.Some("Example Cam") && bfits_bg.card_number(header.cards, "EXPTIME") == Option.Some(300.0)
+        assert bfits_bg.card_text(header.cards, "PROGRAM") == Option.Some("bfits 0.6.0") && bfits_bg.card_text(header.cards, "CTYPE1") == Option.Some("RA---TAN-SIP")
+        assert after[0..header.data_at].to_str()?.contains("HISTORY spcc kr=1.")
+        assert !text.contains("149.1") && !text.contains("20.7,")
+        assert has_warning(report_in(text)?, "filterCardLooksNarrow")? && answer.err.contains("--narrowband hoo")
+    }
+}
+
+test "outputs never replace the input, its side files or anything in a data folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot {})?
+        let input = std.sys.Fs.read("$base/in.fits")?
+        std.sys.Fs.write("$base/in.fits.json", std.bytes.of_str("mine"))?
+        std.sys.Fs.write("$base/old.fits", std.bytes.of_str("old"))?
+        std.sys.Fs.symlink("$base/in.fits", "$base/link.fits")?
+        std.sys.Fs.symlink("$base/in.fits.json", "$base/link.json")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$base/in.fits"), std.path.OsPath.from_str("$base/hard.fits"))?
+        let before = files_in(base)
+        for bad in [
+            ("$base/in.fits", "", ""), ("$base/link.fits", "", ""), ("$base/hard.fits", "", ""),
+            ("$base/in.fits.json", "", ""), ("$base/in.fits.stats.json", "", ""), ("$base/in.fits.png", "", ""), ("$base/link.json", "", ""),
+            ("$base/out.fits", "--json", "$base/in.fits.stats.json"), ("$base/out.fits", "--preview", "$base/in.fits.png"), ("$base/out.fits", "--json", "$base/in.fits"),
+            ("$base/out.fits", "--json", "$base/out.fits"), ("$base/out.fits", "--preview", "$base/curves/x.png"), ("$base/cache/out.fits", "", ""),
+            ("-", "", ""), ("$base/none/out.fits", "", ""), ("$base/curves", "", ""),
+        ] {
+            let words: Vec<str> = ["-o", bad.0.clone(), "--overwrite"]
+            if !bad.1.is_empty() { for word in [bad.1.clone(), bad.2.clone()] { words.push(word.clone()) } }
+            assert answer_to(base, words)?.code == 2
+        }
+        assert files_in(base) == before
+        assert std.sys.Fs.read("$base/in.fits")? == input && std.sys.Fs.read_text("$base/in.fits.json")? == "mine"
+        let kept = answer_to(base, ["-o", "$base/old.fits"])?
+        assert kept.code == 2 && kept.err.contains("--overwrite") && std.sys.Fs.read_text("$base/old.fits")? == "old"
+        assert answer_to(base, ["-o", "$base/old.fits", "--overwrite"])?.code == 0
+        assert std.sys.Fs.read("$base/old.fits")?.len() > 1000
+    }
+}
+
+test "bad words, missing positions and too few stars leave nothing behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot { stars: 19 })?
+        let few = answer_to(base, ["-o", "$base/out.fits"])?
+        assert few.code == 3 && few.err.contains("are needed")
+        for bad in [["--threads", "0"], ["--wb-ref", "Made Twin"], ["--wb-ref", "nothing"], ["--filter", "Made Broken"], ["--red-filter", "Made R"], ["--narrowband", "656.3"], ["--narrowband", "656.3/3"], ["--narrowband", "300/3,500/3"], ["--narrowband", "656.3/3,500.7/0"], ["--catalog", "$base/none"]] {
+            let words: Vec<str> = ["-o", "$base/out.fits"]
+            for word in bad { words.push(word.clone()) }
+            assert answer_to(base, words)?.code == 2
+        }
+        let mixed = answer_to(base, ["-o", "$base/out.fits", "--narrowband", "hoo", "--filter", "Made Clear"])?
+        assert mixed.code == 2 && mixed.err.contains("can't be used with a filter")
+        std.sys.Fs.write("$base/in.fits", made_picture(Shot { has_position: false }, [], made_optics("$base/curves", .None)?.responses, [1.0, 1.0, 1.0]))?
+        let lost = answer_to(base, ["-o", "$base/out.fits"])?
+        assert lost.code == 2 && lost.err.contains("--solve")
+        assert files_in(base) == ["cache", "curves", "in.fits"]
+    }
+}
+
+test "names are listed without an input" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_curves("$base/curves")?
+        for list in [("--list-sensors", "Made Camera\nMade Mono\n"), ("--list-filters", "Made B\nMade Block\nMade Broken\nMade Clear\nMade G\nMade R\n"), ("--list-wb-refs", "Average Spiral Galaxy\nMade Twin\nStar, type G2(v)\n")] {
+            let answer = answer_with([list.0.clone(), "--spcc-db", "$base/curves"], Config {})?
+            assert answer.code == 0 && answer.out == list.1
+        }
+        assert answer_with(["--list-sensors", "--list-filters", "--spcc-db", "$base/curves"], Config {})?.code == 2
+        assert answer_with(["--list-sensors"], Config {})?.code == 2
+    }
+}

@@ -1,0 +1,316 @@
+namespace bfits_spcc
+
+pub const DEFAULT_WHITE: str = "Average Spiral Galaxy"
+const WHITE_ALIAS: str = "G2V"
+const WHITE_ALIAS_NAME: str = "Star, type G2(v)"
+const JSON_DEPTH: u64 = 16
+const CLOSEST_NAMES: u64 = 3
+
+@derive(Copy, Eq)
+pub enum CurveKind {
+    MonoSensor
+    ColourSensor
+    MonoFilter
+    ColourFilter
+    BlockingFilter
+    WhiteReference
+}
+
+@derive(Eq)
+pub struct Curve {
+    wavelengths: Vec<f64>
+    values: Vec<f64>
+}
+
+pub enum Shape {
+    Usable { curve: Curve }
+    Broken { reason: str }
+}
+
+pub struct CurveEntry {
+    kind: CurveKind
+    name: str
+    model: str
+    channel: str
+    quality: Option<u64>
+    needs_blocking_filter: bool
+    file: str
+    shape: Shape
+}
+
+pub struct CurveFolder {
+    entries: Vec<CurveEntry>
+    unreadable_files: u64
+}
+
+priv fn kind_from(text: str) -> Option<CurveKind> {
+    match text {
+        "MONO_SENSOR" => .Some(.MonoSensor),
+        "OSC_SENSOR" => .Some(.ColourSensor),
+        "MONO_FILTER" => .Some(.MonoFilter),
+        "OSC_FILTER" => .Some(.ColourFilter),
+        "OSC_LPF" => .Some(.BlockingFilter),
+        "WB_REF" => .Some(.WhiteReference),
+        _ => .None,
+    }
+}
+
+priv fn nanometres_per(unit: str) -> Option<f64> {
+    match std.text.ascii_lower_str(unit) {
+        "nm" | "nanometer" | "nanometers" | "nanometre" | "nanometres" => .Some(1.0),
+        "angstrom" | "angstroms" => .Some(0.1),
+        "micrometer" | "micrometers" | "micrometre" | "micrometres" => .Some(1000.0),
+        "m" | "meter" | "meters" | "metre" | "metres" => .Some(1_000_000_000.0),
+        _ => .None,
+    }
+}
+
+priv fn text_in(entry: std.json.Value, key: str) -> str {
+    if entry.get_view(key) is .Some(found) && found.as_str() is .Some(text) { text } else { "" }
+}
+
+priv fn number_in(entry: std.json.Value, key: str) -> Option<f64> {
+    let .Some(found) = entry.get_view(key) else { return .None }
+    number_of(found)
+}
+
+priv fn number_of(value: std.json.Value) -> Option<f64> {
+    match value {
+        .Number(number) => bfits_bg.number_value(number.text),
+        _ => .None,
+    }
+}
+
+priv fn list_in(entry: std.json.Value, key: str) -> Option<Vec<f64>> {
+    let .Some(group) = entry.get_view(key) else { return .None }
+    let .Some(list) = group.get_view("value") else { return .None }
+    if !list.is_array() { return .None }
+    let numbers: Vec<f64> = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { return .None }
+        let .Some(number) = number_of(item) else { return .None }
+        numbers.push(number)
+    }
+    .Some(numbers)
+}
+
+priv fn shape_of(entry: std.json.Value) -> Shape {
+    let .Some(wavelengths) = list_in(entry, "wavelength") else { return .Broken("wavelength.value is not a list of finite numbers") }
+    let .Some(values) = list_in(entry, "values") else { return .Broken("values.value is not a list of finite numbers") }
+    let units = if entry.get_view("wavelength") is .Some(group) { text_in(group, "units") } else { "" }
+    let .Some(scale) = nanometres_per(units) else { return .Broken("wavelength.units is not a known unit") }
+    let range = if entry.get_view("values") is .Some(group) { number_in(group, "range") } else { Option<f64>.None }
+    let .Some(full) = range else { return .Broken("values.range is missing") }
+    if !(full > 0.0) { return .Broken("values.range is not above 0") }
+    if wavelengths.len() != values.len() { return .Broken("wavelength.value and values.value have different lengths") }
+    let curve = cleaned_curve(wavelengths, values, scale, full)
+    if curve.wavelengths.len() < 2 { return .Broken("wavelength.value has fewer than 2 different points") }
+    .Usable(curve)
+}
+
+priv fn cleaned_curve(wavelengths: [f64], values: [f64], scale: f64, full: f64) -> Curve {
+    let order: Vec<u64> = Vec.from_fn(wavelengths.len()) { i => i }
+    order.sort_by { a, b => if wavelengths[a] == wavelengths[b] { a.cmp(b) } else { wavelengths[a].cmp(wavelengths[b]) } }
+    let curve = Curve { wavelengths: [], values: [] }
+    for i in order {
+        let nanometres = wavelengths[i] * scale
+        let kept = curve.wavelengths.len()
+        if kept > 0 && curve.wavelengths[kept - 1] == nanometres { continue }
+        curve.wavelengths.push(nanometres)
+        curve.values.push(std.f64.max(values[i] / full, 0.0))
+    }
+    curve
+}
+
+pub fn Curve.at(curve: Curve, nanometres: f64) -> f64 {
+    let last = curve.wavelengths.len() - 1
+    if !(nanometres >= curve.wavelengths[0] && nanometres <= curve.wavelengths[last]) { return 0.0 }
+    let low: u64 = 0
+    let high = last
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if curve.wavelengths[middle] <= nanometres { low = middle } else { high = middle }
+    }
+    let share = (nanometres - curve.wavelengths[low]) / (curve.wavelengths[high] - curve.wavelengths[low])
+    curve.values[low] + (curve.values[high] - curve.values[low]) * share
+}
+
+pub fn curve_entries(bytes: [u8], file: str) -> Vec<CurveEntry> fails { std.json.Bad } {
+    let entries: Vec<CurveEntry> = []
+    let document = std.json.decode_value_bytes(bytes, JSON_DEPTH)?
+    if document.is_array() {
+        for i in 0..document.len() {
+            if document.at_view(i) is .Some(item) && curve_entry(item, file) is .Some(entry) { entries.push(entry.clone()) }
+        }
+    } else if curve_entry(document, file) is .Some(entry) { entries.push(entry.clone()) }
+    entries
+}
+
+priv fn curve_entry(item: std.json.Value, file: str) -> Option<CurveEntry> {
+    if !item.is_object() { return .None }
+    let .Some(kind) = kind_from(text_in(item, "type")) else { return .None }
+    let name = text_in(item, "name")
+    if name.is_empty() { return .None }
+    let quality = match number_in(item, "dataQualityMarker") {
+        .Some(mark) => if mark >= 0.0 { Option.Some(mark.to_u64()) } else { Option<u64>.None },
+        .None => Option<u64>.None,
+    }
+    .Some(CurveEntry {
+        kind,
+        name,
+        model: text_in(item, "model"),
+        channel: std.text.ascii_upper_str(text_in(item, "channel")),
+        quality,
+        needs_blocking_filter: item.get_view("is_dslr") is .Some(flag) && flag.as_bool() == Option.Some(true),
+        file: file.clone(),
+        shape: shape_of(item),
+    })
+}
+
+pub fn read_curves(folder: str) -> CurveFolder needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(folder))
+    if !(found is .Ok(info) && info.kind is .Dir) { fail Refusal { reason: "the curve folder does not exist. Give it with --spcc-db, or set $CURVES_VARIABLE" } }
+    let paths: Vec<str> = []
+    for entry in std.fs_ops.walk_dir(folder)? {
+        if !entry.is_dir && std.text.ascii_lower_str(entry.path).ends_with(".json") && !is_hidden(entry.path, folder) { paths.push(entry.path.clone()) }
+    }
+    std.slice.sort(mut paths)
+    let curves = CurveFolder { entries: [], unreadable_files: 0 }
+    for path in paths {
+        let file = std.path.file_name(path) ?? ""
+        let read = try entries_in(path, file)
+        match read {
+            .Ok(entries) => { for entry in entries { curves.entries.push(entry.clone()) } },
+            .Err(_) => { curves.unreadable_files += 1 },
+        }
+    }
+    if curves.entries.is_empty() { fail Refusal { reason: "the curve folder holds no curves" } }
+    curves
+}
+
+@derive(Copy)
+struct FileFault {}
+
+priv fn entries_in(path: str, file: str) -> Vec<CurveEntry> needs { std.sys.Fs } fails { FileFault } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail FileFault {} }
+    curve_entries(bytes, file) catch { std.json.Bad { .. } => fail FileFault {} }
+}
+
+priv fn is_hidden(path: str, folder: str) -> bool { path.starts_with(folder) && path[folder.len()..].contains("/.") }
+
+priv fn is_same_name(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(std.text.trim(a), std.text.trim(b)) }
+
+pub fn names_of(folder: CurveFolder, kinds: [CurveKind]) -> Vec<str> {
+    let names: Vec<str> = []
+    for entry in folder.entries {
+        if is_one_of(entry.kind, kinds) { names.push(if entry.kind is .ColourSensor { entry.model.clone() } else { entry.name.clone() }) }
+    }
+    std.slice.sort(mut names)
+    let single: Vec<str> = []
+    for name in names {
+        if single.is_empty() || single[single.len() - 1] != name { single.push(name.clone()) }
+    }
+    single
+}
+
+priv fn is_one_of(kind: CurveKind, kinds: [CurveKind]) -> bool {
+    for one in kinds {
+        if one == kind { return true }
+    }
+    false
+}
+
+pub fn find_entry(folder: CurveFolder, kinds: [CurveKind], option: str, asked: str) -> CurveEntry fails { Refusal } {
+    let found: Vec<u64> = []
+    for i in 0..folder.entries.len() {
+        if is_one_of(folder.entries[i].kind, kinds) && is_same_name(folder.entries[i].name, asked) { found.push(i) }
+    }
+    if found.is_empty() { fail Refusal { reason: unknown_name(folder, kinds, option, asked) } }
+    if found.len() > 1 { fail Refusal { reason: "$option \"$asked\" is unclear: the curve folder has ${found.len()} entries with that name" } }
+    usable(folder.entries[found[0]])?
+}
+
+priv fn usable(entry: CurveEntry) -> CurveEntry fails { Refusal } {
+    if entry.shape is .Broken(reason) { fail Refusal { reason: "the curve \"${entry.name}\" in ${entry.file} can't be used: $reason" } }
+    entry.clone()
+}
+
+pub struct SensorChoice {
+    label: str
+    is_mono: bool
+    channels: Vec<CurveEntry>
+}
+
+pub fn find_sensor(folder: CurveFolder, asked: str) -> SensorChoice fails { Refusal } {
+    let models: Vec<u64> = []
+    let monos: Vec<u64> = []
+    for i in 0..folder.entries.len() {
+        let entry = folder.entries[i]
+        if entry.kind is .ColourSensor && is_same_name(entry.model, asked) { models.push(i) }
+        if entry.kind is .MonoSensor && is_same_name(entry.name, asked) { monos.push(i) }
+    }
+    if models.is_empty() && monos.is_empty() { fail Refusal { reason: unknown_name(folder, [.ColourSensor, .MonoSensor], "--sensor", asked) } }
+    if monos.len() + (if models.is_empty() { 0 } else { 1 }) > 1 { fail Refusal { reason: "--sensor \"$asked\" is unclear: the curve folder has more than one sensor with that name" } }
+    if monos.len() == 1 {
+        let entry = usable(folder.entries[monos[0]])?
+        return SensorChoice { label: entry.name.clone(), is_mono: true, channels: [entry.clone(), entry.clone(), entry] }
+    }
+    let channels: Vec<CurveEntry> = []
+    for colour in ["RED", "GREEN", "BLUE"] {
+        let matching: Vec<u64> = []
+        for i in models {
+            if folder.entries[i].channel == colour { matching.push(i) }
+        }
+        if matching.len() != 1 { fail Refusal { reason: "--sensor \"$asked\" has ${matching.len()} $colour curves in the curve folder, and exactly 1 is needed" } }
+        channels.push(usable(folder.entries[matching[0]])?)
+    }
+    SensorChoice { label: folder.entries[models[0]].model.clone(), is_mono: false, channels }
+}
+
+pub fn find_white(folder: CurveFolder, asked: str) -> CurveEntry fails { Refusal } {
+    let name = if is_same_name(asked, WHITE_ALIAS) { WHITE_ALIAS_NAME } else { asked }
+    find_entry(folder, [.WhiteReference], "--wb-ref", name)?
+}
+
+priv fn unknown_name(folder: CurveFolder, kinds: [CurveKind], option: str, asked: str) -> str {
+    let text = "$option \"$asked\" is not in the curve folder"
+    let near = closest_names(names_of(folder, kinds), asked)
+    if !near.is_empty() { text.push(". Closest names: ${std.text.join(near, "; ")}") }
+    if folder.unreadable_files > 0 { text.push(". ${folder.unreadable_files} files there could not be read") }
+    text
+}
+
+struct NearName {
+    distance: u64
+    name: str
+}
+
+pub fn closest_names(names: [str], asked: str) -> Vec<str> {
+    let wanted = std.text.ascii_lower_str(std.text.trim(asked))
+    let near: Vec<NearName> = []
+    for name in names {
+        let given = std.text.ascii_lower_str(name)
+        let distance = if !wanted.is_empty() && given.contains(wanted) { 0 } else { edits_between(wanted, given) }
+        near.push(NearName { distance, name: name.clone() })
+    }
+    near.sort_by { a, b => if a.distance == b.distance { a.name.cmp(b.name) } else { a.distance.cmp(b.distance) } }
+    let closest: Vec<str> = []
+    for i in 0..std.num.min(near.len(), CLOSEST_NAMES) { closest.push(near[i].name.clone()) }
+    closest
+}
+
+priv fn edits_between(a: str, b: str) -> u64 {
+    let left = std.bytes.of_str(a)
+    let right = std.bytes.of_str(b)
+    let row: Vec<u64> = Vec.from_fn(right.len() + 1) { i => i }
+    for i in 0..left.len() {
+        let diagonal = row[0]
+        row[0] = i + 1
+        for j in 0..right.len() {
+            let changed = diagonal + (if left[i] == right[j] { 0 } else { 1 })
+            diagonal = row[j + 1]
+            row[j + 1] = std.num.min(changed, std.num.min(diagonal, row[j]) + 1)
+        }
+    }
+    row[right.len()]
+}

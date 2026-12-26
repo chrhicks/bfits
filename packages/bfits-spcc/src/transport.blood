@@ -1,0 +1,91 @@
+namespace bfits_spcc
+
+const STATUS_MARK: str = "bfits-status "
+const TYPE_MARK: str = "bfits-type "
+const WAIT_MARK: str = "bfits-wait "
+const REPLY_NOTE: str = "%{stderr}\\nbfits-status %{http_code}\\nbfits-type %{content_type}\\nbfits-wait %header{retry-after}\\n"
+const TABLE_TYPE: str = "application/fits"
+const STATUS_DONE: u64 = 200
+const STATUS_TOO_MANY: u64 = 429
+const STATUS_SERVER_FAULT: u64 = 500
+const CURL_TIMED_OUT: u8 = 28
+const CURL_TOO_LARGE: u8 = 63
+const CURL_UNTRUSTED: [u8; 5] = [58, 60, 77, 83, 90]
+const CURL_PASSING: [u8; 11] = [5, 6, 7, 16, 18, 35, 52, 55, 56, 92, 95]
+const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000
+
+pub enum Reply {
+    Table { file: Vec<u8> }
+    Busy { reason: str, wait_seconds: Option<u64> }
+    TimedOut
+    Failed { reason: str }
+}
+
+pub fn query_text(tiles: [u64], band: Band, level: u64) -> str {
+    let ranges: Vec<str> = []
+    for tile in tiles { ranges.push("g.source_id between ${first_id_of(tile, level)} and ${last_id_of(tile, level)}") }
+    let limits = "g.phot_g_mean_mag >= ${bfits_bg.number_text(band.low)} and g.phot_g_mean_mag < ${bfits_bg.number_text(band.high)}"
+    "select s.source_id, g.ra, g.dec, g.phot_g_mean_mag, s.flux, s.flux_error from gdr3spec.spectra as s join gaia.dr3lite as g on s.source_id = g.source_id where (${std.text.join(ranges, " or ")}) and $limits"
+}
+
+pub fn curl_words(query: str, config: Config) -> Vec<str> {
+    [
+        "-q", "--silent", "--globoff", "--proto", "=https", "--tlsv1.2", "--max-redirs", "0",
+        "--user-agent", config.user_agent.clone(),
+        "--connect-timeout", "${config.connect_seconds}",
+        "--speed-limit", "1", "--speed-time", "${config.silent_seconds}",
+        "--max-time", "${config.total_seconds}",
+        "--max-filesize", "${config.max_reply_bytes}",
+        "--write-out", REPLY_NOTE,
+        "--data-urlencode", "REQUEST=doQuery",
+        "--data-urlencode", "LANG=ADQL",
+        "--data-urlencode", "FORMAT=fits",
+        "--data-urlencode", "MAXREC=${config.max_rows}",
+        "--data-urlencode", "QUERY=$query",
+        "--url", "https://${config.service_host}${config.service_path}",
+    ]
+}
+
+pub fn ask_service(tiles: [u64], band: Band, config: Config) -> Reply needs { std.sys.Process } {
+    let command = std.sys.command(config.curl_program)
+    for word in config.curl_first_words { std.sys.arg(mut command, word) }
+    for word in curl_words(query_text(tiles, band, config.tile_level), config) { std.sys.arg(mut command, word) }
+    std.sys.timeout(mut command, (config.total_seconds + config.curl_grace_seconds) * NANOSECONDS_PER_SECOND)
+    let ran = try std.sys.run_bytes(command, config.max_reply_bytes)
+    let .Ok(output) = ran else { return .Failed("${config.curl_program} can't be started. Install curl, or use --offline with a filled cache") }
+    if output.spawn.is_some() { return .Failed("${config.curl_program} can't be started. Install curl, or use --offline with a filled cache") }
+    if output.timed_out { return .TimedOut }
+    let code = match output.status {
+        .Code { code } => code,
+        _ => return .Busy { reason: "the download was stopped", wait_seconds: .None },
+    }
+    if code != 0 { return curl_fault(code, config) }
+    if output.truncated { return .Failed("the reply of ${config.service_host} is too large") }
+    let note = output.stderr.to_str() ?? ""
+    let status = std.num.parse_u64(note_after(note, STATUS_MARK)) ?? 0
+    if status == STATUS_TOO_MANY || status >= STATUS_SERVER_FAULT { return .Busy { reason: "${config.service_host} answered with status $status", wait_seconds: (try std.num.parse_u64(note_after(note, WAIT_MARK))).ok() } }
+    if status != STATUS_DONE { return .Failed("${config.service_host} answered with status $status") }
+    let kind = std.text.ascii_lower_str(note_after(note, TYPE_MARK))
+    if kind != TABLE_TYPE && !kind.starts_with("$TABLE_TYPE;") { return .Failed("${config.service_host} did not answer with a table") }
+    .Table(output.stdout.clone())
+}
+
+priv fn curl_fault(code: u8, config: Config) -> Reply {
+    if code == CURL_TIMED_OUT { return .TimedOut }
+    if code == CURL_TOO_LARGE { return .Failed("the reply of ${config.service_host} is too large") }
+    for one in CURL_UNTRUSTED {
+        if one == code { return .Failed("the certificate of ${config.service_host} can't be checked (curl error $code)") }
+    }
+    for one in CURL_PASSING {
+        if one == code { return .Busy { reason: "${config.service_host} can't be reached, or the connection broke (curl error $code)", wait_seconds: .None } }
+    }
+    .Failed("the request to ${config.service_host} failed (curl error $code)")
+}
+
+priv fn note_after(note: str, mark: str) -> str {
+    let found = ""
+    for line in note.split("\n") {
+        if line.starts_with(mark) { found = std.text.trim(line[mark.len()..]) }
+    }
+    found
+}

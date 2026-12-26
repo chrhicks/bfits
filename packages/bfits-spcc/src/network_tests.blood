@@ -1,0 +1,304 @@
+namespace bfits_spcc
+
+struct Setting {
+    map: SkyMap
+    rows: Vec<u8>
+}
+
+priv fn setting(base: str, shot: Shot) -> Setting needs { std.sys.Fs } fails { Refusal, bfits_bg.Refusal, std.sys.IoError } {
+    let rows = made_rows(made_stars(shot)?)
+    std.sys.Fs.write("$base/table.fits", table_reply(rows))?
+    std.sys.Fs.write("$base/empty.fits", table_reply([]))?
+    Setting { map: shot_map(shot)?, rows }
+}
+
+priv fn few() -> Config { Config { target_stars: 10 } }
+
+priv fn gathered(base: str, map: SkyMap, config: Config) -> Haul needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { NetworkFault } {
+    provide { std.sys.Stdio.Null } {
+        gather_stars(map, StarSource { cache: "$base/cache", is_offline: false, kept: [] }, config) catch {
+            NetworkFault { reason } => fail NetworkFault { reason },
+            Refusal { reason } => fail NetworkFault { reason },
+        }
+    }
+}
+
+priv fn asked_words(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for name in files_in(base) {
+        if name.starts_with("asked-") { return std.sys.Fs.read("$base/$name")?.to_str()? }
+    }
+    ""
+}
+
+test "a second run asks nobody" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let made = setting(base, Shot {})?
+        let config = Config { target_stars: 10, ..fake_service(base, "table \"$$base/table.fits\"")? }
+        let first = gathered(base, made.map, config)?
+        assert first.fetched == first.tiles && first.tiles == 1 && first.from_cache == 0 && first.list.stars.len() == 150 && calls_to(base) == 1
+        let second = gathered(base, made.map, config)?
+        assert second.fetched == 0 && second.from_cache == 1 && second.list.stars.len() == 150 && calls_to(base) == 1
+        for i in 0..150 { assert first.list.stars[i].id == second.list.stars[i].id && first.list.stars[i].flux == second.list.stars[i].flux }
+        let file = std.sys.Fs.read("${tile_folder("$base/cache", 5)}/${tile_name(tiles_of(made.map, config)[0], band_at(0, config))}")?
+        assert tile_rows(file, tiles_of(made.map, config)[0], band_at(0, config), config)? == made.rows
+    }
+}
+
+test "the request holds one plain name, no settings file, no redirects and nothing about the picture" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot { texts: [("OBSERVER", "Planted Person"), ("OBJECT", "Planted Galaxy")], numbers: [("SITELAT", "33.45")] })?
+        let _ = setting(base, Shot {})?
+        std.sys.Fs.remove_tree("$base/cache")?
+        let config = Config { target_stars: 10, ..fake_service(base, "table \"$$base/table.fits\"")? }
+        let answer = answer_with(made_words(base, ["-o", "$base/out.fits"]), config)?
+        assert answer.code == 0
+        let words = asked_words(base)?
+        assert words.starts_with("-q\n")
+        assert words.contains("\n--user-agent\nbfits/0.6\n") && words.split("--user-agent").len() == 2
+        assert words.contains("\n--proto\n=https\n") && words.contains("\n--max-redirs\n0\n") && words.contains("\n--url\nhttps://dc.g-vo.org/tap/sync\n")
+        for banned in ["\n-L\n", "\n--location", "\n-k\n", "\n--insecure", "\n-H\n", "\n--header", "\n--referer", "\n--cookie", "\n--user\n", "\n-x\n", "Planted", "33.45", "in.fits", "149.1", "20.7", base.clone()] { assert !words.contains(banned) }
+        let tile = tiles_of(shot_map(Shot {})?, config)[0]
+        assert words.contains("(g.source_id between ${first_id_of(tile, 5)} and ${last_id_of(tile, 5)}) and g.phot_g_mean_mag >= -5 and g.phot_g_mean_mag < 13")
+    }
+}
+
+test "a 429 is waited out as long as the service asks, and then the run goes on" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let made = setting(base, Shot {})?
+        let config = Config { target_stars: 10, ..fake_service(base, "if [ $$call -lt 3 ]; then echo '<e>caller 203.0.113.9</e>'; reply 429 text/xml 7; else table \"$$base/table.fits\"; fi")? }
+        provide { std.sys.Clock.Test } {
+            let before = std.sys.Clock.now()
+            let haul = gathered(base, made.map, config)?
+            assert haul.list.stars.len() == 150 && calls_to(base) == 3
+            assert std.sys.Clock.now() - before == 14_000_000_000
+        }
+        std.sys.Fs.remove_tree("$base/cache")?
+        std.sys.Fs.remove("$base/calls")?
+        let brief = Config { target_stars: 10, retry_pause_ms: 2000, ..fake_service(base, "if [ $$call -lt 2 ]; then reply 429 text/xml 1; else table \"$$base/table.fits\"; fi")? }
+        provide { std.sys.Clock.Test } {
+            let before = std.sys.Clock.now()
+            assert gathered(base, made.map, brief)?.list.stars.len() == 150 && calls_to(base) == 2
+            assert std.sys.Clock.now() - before == 1_000_000_000
+        }
+    }
+}
+
+test "a 429 without a time to wait uses growing pauses of its own" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let made = setting(base, Shot {})?
+        let config = Config { target_stars: 10, retry_pause_ms: 2000, ..fake_service(base, "if [ $$call -lt 3 ]; then reply 429 text/xml ''; else table \"$$base/table.fits\"; fi")? }
+        provide { std.sys.Clock.Test } {
+            let before = std.sys.Clock.now()
+            assert gathered(base, made.map, config)?.list.stars.len() == 150
+            let waited = std.sys.Clock.now() - before
+            assert waited >= 6_000_000_000 && waited < 7_000_000_000
+        }
+    }
+}
+
+test "a service that keeps refusing ends the run with a clear message and no file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot {})?
+        std.sys.Fs.remove_tree("$base/cache")?
+        for one in [("echo 'caller 203.0.113.9'; reply 429 text/xml ''", "status 429", 3u64), ("reply 503 text/xml 0", "status 503", 3), ("reply 429 text/xml 9999", "asks to wait 9999 seconds", 1), ("echo 'caller 203.0.113.9' >&2; exit 7", "curl error 7", 3), ("echo '203.0.113.9'; reply 400 text/xml ''", "status 400", 1), ("exit 60", "certificate", 1), ("echo '203.0.113.9'; reply 200 text/html ''", "did not answer with a table", 1)] {
+            let config = fake_service(base, one.0)?
+            let answer = answer_with(made_words(base, ["-o", "$base/out.fits", "--json", "$base/out.json"]), config)?
+            assert answer.code == 1 && answer.err.contains(one.1) && answer.err.contains("1 sky tiles are still missing")
+            assert !answer.err.contains("203.0.113.9") && calls_to(base) == one.2
+            std.sys.Fs.remove("$base/calls")?
+            assert !files_in(base).contains("out.fits") && !files_in(base).contains("out.json") && !files_in(base).contains("cache")
+        }
+        let missing = Config { curl_program: "$base/no-curl" }
+        let answer = answer_with(made_words(base, ["-o", "$base/out.fits"]), missing)?
+        assert answer.code == 1 && answer.err.contains("can't be started")
+    }
+}
+
+test "a download that breaks off leaves the cache clean and is tried again" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let made = setting(base, Shot {})?
+        let broken = Config { target_stars: 10, tries: 2, ..fake_service(base, "head -c 9000 \"$$base/table.fits\"; exit 18")? }
+        assert (try gathered(base, made.map, broken)) is .Err(_)
+        assert calls_to(base) == 2 && !files_in(base).contains("cache")
+        let short = Config { target_stars: 10, ..fake_service(base, "head -c 9000 \"$$base/table.fits\"; reply 200 application/fits ''")? }
+        assert (try gathered(base, made.map, short)) is .Err(NetworkFault { reason }) && reason.contains("ends before its last row")
+        assert !files_in(base).contains("cache")
+        std.sys.Fs.remove("$base/calls")?
+        let healed = Config { target_stars: 10, ..fake_service(base, "if [ $$call -lt 2 ]; then head -c 9000 \"$$base/table.fits\"; exit 18; fi; table \"$$base/table.fits\"")? }
+        assert gathered(base, made.map, healed)?.list.stars.len() == 150
+        assert files_in(tile_folder("$base/cache", 5)).len() == 1
+    }
+}
+
+test "runs that overlap on an empty cache all finish and leave one whole tile" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let made = setting(base, Shot {})?
+        let script = "tries=0; while [ $$(wc -c < \"$$base/calls\") -lt 4 ] && [ $$tries -lt 100 ]; do sleep 0.05; tries=$$((tries + 1)); done; table \"$$base/table.fits\""
+        let config = Config { target_stars: 10, ..fake_service(base, script)? }
+        let counts = std.tasks.for_n_bounded(4, 4) { _ =>
+            let haul = try gathered(base, made.map, config)
+            match haul {
+                .Ok(one) => one.list.stars.len(),
+                .Err(_) => 0,
+            }
+        }
+        for count in counts { assert count == 150 }
+        assert calls_to(base) == 4
+        let tile = tiles_of(made.map, config)[0]
+        assert files_in(tile_folder("$base/cache", 5)) == [tile_name(tile, band_at(0, config))]
+        assert read_tile("$base/cache", tile, band_at(0, config), config) == Option.Some(made.rows.clone())
+    }
+}
+
+test "after two timeouts, or a full table, the sky tiles are asked for in halves" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let made = setting(base, Shot {})?
+        let wide = shot_map(Shot { width: 5000, height: 700 })?
+        let home = tiles_of(made.map, Config {})[0]
+        let tiles = tiles_of(wide, Config {})
+        assert tiles.len() > 1
+        let answer = "case \"$$*\" in *${first_id_of(home, 5)}*) table \"$$base/table.fits\";; *) table \"$$base/empty.fits\";; esac"
+        let slow = Config { target_stars: 10, ..fake_service(base, "[ $$call -lt 3 ] && exit 28; $answer")? }
+        let haul = gathered(base, wide, slow)?
+        assert haul.fetched == tiles.len() && haul.list.stars.len() == 150 && calls_to(base) == 4
+        std.sys.Fs.remove_tree("$base/cache")?
+        std.sys.Fs.remove("$base/calls")?
+        let full = Config { max_rows: 151, target_stars: 10, ..fake_service(base, answer)? }
+        assert gathered(base, wide, full)?.list.stars.len() == 150 && calls_to(base) == 1
+        std.sys.Fs.remove_tree("$base/cache")?
+        std.sys.Fs.remove("$base/calls")?
+        let cut = Config { max_rows: 150, target_stars: 10, ..fake_service(base, answer)? }
+        assert (try gathered(base, wide, cut)) is .Err(NetworkFault { reason }) && reason.contains("more stars than one request")
+        assert calls_to(base) > 1
+        std.sys.Fs.remove("$base/calls")?
+        let dead = fake_service(base, "exit 28")?
+        assert (try gathered("$base/other", wide, dead)) is .Err(NetworkFault { reason }) && reason.contains("4 times in a row")
+        assert calls_to(base) == 4
+    }
+}
+
+test "offline never starts curl" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot {})?
+        let config = fake_service(base, "exit 7")?
+        std.sys.Fs.remove_tree("$base/cache")?
+        let answer = answer_with(made_words(base, ["-o", "$base/out.fits", "--offline"]), config)?
+        assert answer.code == 1 && answer.err.contains("1 of 1 sky tiles") && calls_to(base) == 0
+    }
+}
+
+test "damaged tiles count as missing and are replaced" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let made = setting(base, Shot {})?
+        let config = Config { target_stars: 10, ..fake_service(base, "table \"$$base/table.fits\"")? }
+        let band = band_at(0, config)
+        let tile = tiles_of(made.map, config)[0]
+        let path = "${tile_folder("$base/cache", 5)}/${tile_name(tile, band)}"
+        assert store_tile("$base/cache", tile, band, made.rows, [], config)?
+        let good = std.sys.Fs.read(path)?
+        let flipped = good.clone()
+        flipped[good.len() / 2] = flipped[good.len() / 2] ^ 1
+        let other = tile_file(tile + 1, band, [], config).view_of().to_vec()
+        for bad in [good[0..good.len() - 2880].to_vec(), flipped, other, Vec.new<u8>()] {
+            std.sys.Fs.write(path, bad)?
+            assert read_tile("$base/cache", tile, band, config).is_none()
+            assert gathered(base, made.map, config)?.fetched == 1
+            assert std.sys.Fs.read(path)? == good
+        }
+        std.sys.Fs.write("$base/elsewhere.fits", good)?
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink("$base/elsewhere.fits", path)?
+        assert read_tile("$base/cache", tile, band, config).is_none()
+    }
+}
+
+test "a cache that can't be written gives a warning, not a failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot {})?
+        let _ = setting(base, Shot {})?
+        std.sys.Fs.remove_tree("$base/cache")?
+        std.sys.Fs.write("$base/cache", std.bytes.of_str("a file"))?
+        let config = Config { target_stars: 10, ..fake_service(base, "table \"$$base/table.fits\"")? }
+        let answer = answer_with(made_words(base, ["-o", "$base/out.fits", "--json", "-"]), config)?
+        assert answer.code == 0 && has_warning(report_in(answer.out)?, "cacheNotWritable")?
+        assert std.sys.Fs.read_text("$base/cache")? == "a file"
+    }
+}
+
+test "old leftovers are removed and young ones stay" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let config = few()
+        let band = band_at(0, config)
+        let place = tile_folder("$base/cache", 5)
+        std.sys.Fs.make_dir_all(place)?
+        let name = tile_name(42, band)
+        for one in [".$name.blood-tmp-1-2", "notes.txt"] { std.sys.Fs.write("$place/$one", std.bytes.of_str("x"))? }
+        assert store_tile("$base/cache", 42, band, [], [], config)?
+        assert files_in(place) == [".$name.blood-tmp-1-2", name.clone(), "notes.txt"]
+        assert store_tile("$base/cache", 42, band, [], [], Config { stale_temporary_hours: -1 })?
+        assert files_in(place) == [name.clone(), "notes.txt"]
+        assert read_tile("$base/cache", 42, band, config) == Option.Some(Vec.new<u8>())
+    }
+}
+
+test "tables with wrong stars or columns are refused" {
+    let config = few()
+    let band = band_at(0, config)
+    let id = first_id_of(42, 5)
+    let flux = made_flux(0.0, 1.0)
+    let good = star_row(id, 1.0, 2.0, 12.0, flux)
+    assert rows_by_tile(good, [42], band, 5)?[0].rows == good
+    for bad in [star_row(first_id_of(43, 5), 1.0, 2.0, 12.0, flux), star_row(id, 1.0, 2.0, 13.0, flux), star_row(id, 1.0, 2.0, std.f64.NAN, flux)] { assert (try rows_by_tile(bad, [42], band, 5)) is .Err(_) }
+    let twice = good.clone()
+    twice.append_move(good.clone())
+    assert (try rows_by_tile(twice, [42], band, 5)) is .Err(_)
+    let file = table_reply(good)
+    assert star_table(file)?.rows == 1
+    for change in [("phot_g_mean_mag", "phot_x_mean_mag"), ("41E", "40E"), ("W.m**-2.nm**-1", "W.m**-2.um**-1")] {
+        let text = file[0..5760].to_str()?.replace(change.0, change.1)
+        let changed = std.bytes.of_str(text).clone()
+        changed.append_move(file[5760..].to_vec())
+        assert (try star_table(changed)) is .Err(_)
+    }
+    let list = StarList { stars: [], dropped: 0 }
+    let dark = star_row(id, 1.0, 2.0, 12.0, Vec.filled<f64>(41, 0.0))
+    let broken = star_row(id, 1.0, 2.0, 12.0, Vec.filled<f64>(41, std.f64.NAN))
+    for rows in [good, dark, broken] { read_stars(rows, mut list) }
+    assert list.stars.len() == 1 && list.dropped == 2
+}

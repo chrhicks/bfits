@@ -1,0 +1,64 @@
+namespace bfits_spcc
+
+pub const PROGRAM_NAME: str = "bfits"
+pub const PROGRAM_VERSION: str = "0.6.0"
+const GAIN_DECIMALS: u64 = 4
+
+pub fn gain_text(gain: f64) -> str { std.text.fmt_f64_fixed(gain, GAIN_DECIMALS) }
+
+pub fn result_header(metadata: bfits_bg.Metadata, frame: bfits_bg.Frame, gains: [f64; 3], stars: u64) -> std.bytes.Bytes {
+    let out = bfits_bg.HeaderWriter.new()
+    out.logical("SIMPLE", true)
+    out.number("BITPIX", "-32")
+    out.whole("NAXIS", 3)
+    out.whole("NAXIS1", frame.width)
+    out.whole("NAXIS2", frame.height)
+    out.whole("NAXIS3", frame.planes)
+    out.logical("EXTEND", true)
+    out.number("BZERO", "0.0")
+    out.number("BSCALE", "1.0")
+    if frame.row_order is .Some(order) { out.text("ROWORDER", order.name()) }
+    for card in metadata.cards {
+        match card.value {
+            .Number(text) => out.number(card.name, text),
+            .Text(text) => out.text(card.name, text),
+            _ => {},
+        }
+    }
+    out.text("PROGRAM", "$PROGRAM_NAME $PROGRAM_VERSION")
+    out.history("spcc kr=${gain_text(gains[0])} kb=${gain_text(gains[2])} stars=$stars")
+    bfits_bg.HeaderWriter.finish(move out)
+}
+
+pub struct Written {
+    tallies: Vec<PlaneTally>
+    reduced: Vec<Vec<f32>>
+    write_ns: u64
+}
+
+pub fn write_result(path: str, head: [u8], file: [u8], frame: bfits_bg.Frame, coverage: bfits_bg.Coverage, recipe: Recipe, wants_preview: bool, config: Config, workers: u64) -> Written needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let out = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(path), config.output_file_mode)?
+    let written = try { stream_result(out, head, file, frame, coverage, recipe, wants_preview, config, workers)? } catch {
+        e => {
+            std.sys.AtomicFile.abort(move out)
+            fail e
+        },
+    }
+    let committing = std.sys.Clock.now()
+    std.sys.AtomicFile.commit(move out)?
+    written.write_ns += std.sys.Clock.now() - committing
+    written
+}
+
+priv fn stream_result(out: std.sys.AtomicFile, head: [u8], file: [u8], frame: bfits_bg.Frame, coverage: bfits_bg.Coverage, recipe: Recipe, wants_preview: bool, config: Config, workers: u64) -> Written needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let write_ns: u64 = 0
+    std.sys.AtomicFile.write_all(out, head)?
+    let painting = Painting.new(frame, config, workers)
+    while painting.advance(file, frame, coverage, recipe, wants_preview, config) {
+        let started = std.sys.Clock.now()
+        for band in painting.bands { std.sys.AtomicFile.write_all(out, band.bytes)? }
+        write_ns += std.sys.Clock.now() - started
+    }
+    std.sys.AtomicFile.write_all(out, Vec.filled<u8>(bfits_bg.padding_after(frame.data_bytes()), 0))?
+    Written { tallies: painting.tallies.clone(), reduced: painting.reduced.clone(), write_ns }
+}

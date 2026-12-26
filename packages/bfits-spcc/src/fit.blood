@@ -1,0 +1,111 @@
+namespace bfits_spcc
+
+const MAGNITUDES_PER_LOG: f64 = 1.085_736_204_758_129_6
+const LEAST_WEIGHT: f64 = 0.000_000_000_001
+
+@derive(Copy)
+pub struct GainFit {
+    gain: f64
+    slope: f64
+    is_slope_fixed: bool
+    scatter_magnitudes: f64
+    kept: u64
+    span: [f64; 2]
+}
+
+pub fn GainFit.gain_error(fit: GainFit) -> f64 { fit.gain * fit.scatter_magnitudes / MAGNITUDES_PER_LOG / fit.kept.to_f64().sqrt() }
+
+pub fn GainFit.is_white_inside(fit: GainFit) -> bool { fit.span[0] < 0.0 && fit.span[1] > 0.0 }
+
+@derive(Copy)
+pub struct Point {
+    x: f64
+    y: f64
+}
+
+@derive(Copy)
+struct Line {
+    level: f64
+    slope: f64
+}
+
+pub fn colour_points(used: [UsedStar], white: [f64; 3], colour: u64) -> Vec<Point> {
+    let points: Vec<Point> = Vec.with_capacity(used.len())
+    let white_ratio = (white[colour] / white[1]).ln()
+    for star in used { points.push(Point { x: (star.expected[colour] / star.expected[1]).ln() - white_ratio, y: (star.flux[colour] / star.flux[1]).ln() }) }
+    points
+}
+
+priv fn start_line(sorted: [Point], is_slope_fixed: bool) -> Line {
+    let slope = 1.0
+    if !is_slope_fixed {
+        let half = sorted.len() / 2
+        let slopes: Vec<f64> = []
+        for i in 0..sorted.len() - half {
+            let run = sorted[i + half].x - sorted[i].x
+            if run > 0.0 { slopes.push((sorted[i + half].y - sorted[i].y) / run) }
+        }
+        slope = bfits_bg.median(move slopes) ?? 1.0
+    }
+    let levels: Vec<f64> = []
+    for point in sorted { levels.push(point.y - slope * point.x) }
+    Line { level: bfits_bg.median(move levels) ?? 0.0, slope }
+}
+
+priv fn scatter_about(points: [Point], line: Line) -> f64 {
+    let left: Vec<f64> = Vec.with_capacity(points.len())
+    for point in points { left.push(point.y - line.level - line.slope * point.x) }
+    std.slice.sort_f64(mut left)
+    let middle = bfits_bg.median_of_sorted(left) ?? 0.0
+    bfits_bg.GAUSSIAN_SPREAD_OF_MEDIAN_DEVIATION * deviation_of_sorted(left, middle)
+}
+
+priv fn refit(points: [Point], line: Line, reach: f64, is_slope_fixed: bool) -> Option<Line> {
+    let sum = 0.0
+    let sum_x = 0.0
+    let sum_y = 0.0
+    let sum_xx = 0.0
+    let sum_xy = 0.0
+    for point in points {
+        let share = (point.y - line.level - line.slope * point.x) / reach
+        if !(share.abs() < 1.0) { continue }
+        let weight = (1.0 - share * share) * (1.0 - share * share)
+        sum += weight
+        sum_x += weight * point.x
+        sum_y += weight * point.y
+        sum_xx += weight * point.x * point.x
+        sum_xy += weight * point.x * point.y
+    }
+    if !(sum > LEAST_WEIGHT) { return .None }
+    if is_slope_fixed { return .Some(Line { level: (sum_y - line.slope * sum_x) / sum, slope: line.slope }) }
+    let determinant = sum * sum_xx - sum_x * sum_x
+    if !(determinant > LEAST_WEIGHT * sum * sum) { return .None }
+    let slope = (sum * sum_xy - sum_x * sum_y) / determinant
+    .Some(Line { level: (sum_y - slope * sum_x) / sum, slope })
+}
+
+pub fn fit_gain(given: [Point], config: Config) -> GainFit {
+    let points = given.to_vec()
+    points.sort_by { a, b => if a.x == b.x { a.y.cmp(b.y) } else { a.x.cmp(b.x) } }
+    let last = points.len() - 1
+    let edge = (1.0 - config.span_share) / 2.0
+    let span: [f64; 2] = [points[(edge * last.to_f64()).floor().to_u64()].x, points[((1.0 - edge) * last.to_f64()).ceil().to_u64()].x]
+    let is_white_inside = span[0] < 0.0 && span[1] > 0.0
+    let is_slope_fixed = !(is_white_inside && span[1] - span[0] >= config.free_slope_span)
+    let line = start_line(points, is_slope_fixed)
+    let scatter = scatter_about(points, line)
+    for _ in 0..config.fit_rounds {
+        if !(scatter > 0.0) { break }
+        let .Some(next) = refit(points, line, config.tukey * scatter, is_slope_fixed) else { break }
+        let change = std.f64.max((next.level - line.level).abs(), (next.slope - line.slope).abs())
+        line = next
+        scatter = scatter_about(points, line)
+        if change < config.fit_settled { break }
+    }
+    let kept: u64 = 0
+    for point in points {
+        if (point.y - line.level - line.slope * point.x).abs() <= config.tukey * scatter { kept += 1 }
+    }
+    if !(scatter > 0.0) { kept = std.num.max(kept, 1) }
+    GainFit { gain: (-line.level).exp(), slope: line.slope, is_slope_fixed, scatter_magnitudes: scatter * MAGNITUDES_PER_LOG, kept, span }
+}

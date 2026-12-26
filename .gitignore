@@ -4,5 +4,6 @@ packages/*/.blood/
 /bfits.new
 packages/bfits-bg/bfits-bg
 packages/bfits-solve/bfits-solve
+packages/bfits-spcc/bfits-spcc
 bench/
 docs/
