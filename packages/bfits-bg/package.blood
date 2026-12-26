@@ -3,5 +3,8 @@ Package {
     version: "0.8.0"
     entry: "bfits_bg.main"
     src: "src"
-    deps: [Dep { name: "image", source: .Blood }]
+    deps: [
+        Dep { name: "image", source: .Blood },
+        Dep { name: "bfits_fits", source: .Path { path: "../bfits-fits" } },
+    ]
 }

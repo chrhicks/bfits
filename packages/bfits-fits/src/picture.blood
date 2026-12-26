@@ -1,0 +1,121 @@
+namespace bfits_fits
+
+pub struct Ask {
+    hdu: Option<str> = Option.None
+    is_whole: bool = false
+}
+
+pub struct Picture {
+    index: u64
+    head: Vec<u8>
+    notes: Vec<str>
+    data_at: u64
+    data_end: u64
+    width: u64
+    height: u64
+    planes: u64
+    sample_bytes: u64
+    section: Option<Section>
+    tiles: Option<Tiles>
+    full_width: u64
+    full_height: u64
+}
+
+pub fn open_picture(file: [u8], ask: Ask) -> Picture fails { Fault } {
+    let found = units(file)?
+    let index = choose(found, ask.hdu)?
+    let unit = found[index]
+    let cards = unit.cards(file)
+    let mark = if unit.contents is .Tiles { "Z" } else { "" }
+    let width = card_whole(cards, "${mark}NAXIS1") ?? 0
+    let height = card_whole(cards, "${mark}NAXIS2") ?? 0
+    let bits = card_integer(cards, "${mark}BITPIX") ?? 0
+    let tiles: Option<Tiles> = .None
+    if unit.contents is .Tiles {
+        let table = tiles_from(file, unit)?
+        table.check(file)?
+        tiles = .Some(table)
+    }
+    let notes: Vec<str> = []
+    if choice_note(found, index) is .Some(note) { notes.push(note) }
+    let section: Option<Section> = .None
+    if !ask.is_whole && unit.is_picture() {
+        let trim = trim_from(cards, width, height)
+        for note in trim.notes { notes.push(note.clone()) }
+        section = trim.section
+    }
+    if section.is_some() && unit.data_end() > file.len() { fail Fault { reason: "the file ends before its last pixel" } }
+    let planes: u64 = 1
+    if unit.is_picture() && (section.is_some() || tiles.is_some()) {
+        for i in 3..=(card_whole(cards, "${mark}NAXIS") ?? 0) { planes *= card_whole(cards, "${mark}NAXIS$i") ?? 1 }
+    }
+    Picture {
+        index,
+        head: plain_head(file, found, unit, section),
+        notes,
+        data_at: unit.data_at,
+        data_end: unit.data_end(),
+        width: if section is .Some(part) { part.width } else { width },
+        height: if section is .Some(part) { part.height } else { height },
+        planes,
+        sample_bytes: (if bits < 0 { 0 - bits } else { bits }).to_u64() / 8,
+        section,
+        tiles,
+        full_width: width,
+        full_height: height,
+    }
+}
+
+pub fn Picture.is_in_place(picture: Picture) -> bool { picture.section.is_none() && picture.tiles.is_none() }
+
+pub fn Picture.pixels_at(picture: Picture) -> u64 { if picture.is_in_place() { picture.data_at } else { 0 } }
+
+pub fn Picture.pixels_len(picture: Picture, file: [u8]) -> u64 { if picture.is_in_place() { file.len() } else { picture.unpacked_bytes() } }
+
+pub fn Picture.row_bytes(picture: Picture) -> u64 { picture.width * picture.sample_bytes }
+
+pub fn Picture.unpacked_bytes(picture: Picture) -> u64 { picture.row_bytes() * picture.height * picture.planes }
+
+struct Problem {
+    piece: u64
+    reason: str
+}
+
+priv fn share_of(count: u64, workers: u64) -> u64 { std.num.max((count + workers - 1) / workers, 1) }
+
+priv fn Picture.rows_per_piece(picture: Picture, workers: u64) -> u64 {
+    let .Some(tiles) = picture.tiles else { return share_of(picture.height, workers) }
+    let tall = tiles.tile[1]
+    share_of(share_of(picture.height, std.num.min(workers, tiles.counts[1])), tall) * tall
+}
+
+pub fn Picture.unpacked(picture: Picture, file: [u8], workers: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Fault } {
+    let row_bytes = picture.row_bytes()
+    let plane_bytes = row_bytes * picture.height
+    let rows = picture.rows_per_piece(workers)
+    let out = Vec.filled<u8>(picture.unpacked_bytes(), 0)
+    let problem = std.sync.Mutex.new(Option<Problem>.None)
+    for plane in 0..picture.planes {
+        std.tasks.par_for_chunks_mut(mut out.slice_mut(plane * plane_bytes, (plane + 1) * plane_bytes), rows * row_bytes) { piece, mut part =>
+            if picture.fill(file, plane, piece * rows, mut part) is .Some(reason) { keep_earliest(problem, Problem { piece, reason: reason.clone() }) }
+        }
+    }
+    if std.sync.Mutex.into_inner(move problem) is .Some(first) { fail Fault { reason: first.reason.clone() } }
+    out
+}
+
+priv fn keep_earliest(problem: std.sync.Mutex<Option<Problem>>, found: Problem) {
+    problem.with { mut held =>
+        if !(held is .Some(earlier) && earlier.piece <= found.piece) { held = .Some(found.clone()) }
+    }
+}
+
+priv fn Picture.fill(picture: Picture, file: [u8], plane: u64, first_row: u64, mut part: [u8]) -> Option<str> {
+    let row_bytes = picture.row_bytes()
+    let reader = RowReader.new()
+    for r in 0..part.len() / row_bytes {
+        let outcome = try reader.read(file, picture, .None, plane, first_row + r, 0, mut part[r * row_bytes..(r + 1) * row_bytes])
+        if outcome is .Err(fault) { return .Some(fault.reason.clone()) }
+    }
+    .None
+}

@@ -35,7 +35,7 @@ test "solve is listed with its options" {
         }
         let help = say("", "--help")?
         assert help.code == 0
-        for option in ["--catalog", "--fov", "--fov-min", "--fov-max", "--ra", "--dec", "--radius", "--projection", "--threads", "--json", "--wcs", "--out", "--overwrite"] { assert help.out.contains(option) }
+        for option in ["--catalog", "--fov", "--fov-min", "--fov-max", "--ra", "--dec", "--radius", "--projection", "--threads", "--json", "--wcs", "--out", "--overwrite", "--hdu", "--no-trim"] { assert help.out.contains(option) }
     }
 }
 
@@ -138,5 +138,21 @@ test "the json, stats and preview files beside the input survive --overwrite" {
                 assert std.sys.Fs.read_text("$root/$name")? == "keep $name"
             }
         }
+    }
+}
+
+test "solve reads a packed picture inside its overscan" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("bfits-solve")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        prepare(root)?
+        let framed = bfits_fits.plain_from(std.sys.Fs.read("$root/in.fits")?)?.framed(bfits_fits.Border { left: 20, top: 10, right: 6, bottom: 0 }, "DATASEC ", [])
+        std.sys.Fs.write("$root/packed.fits", bfits_fits.joined([bfits_fits.empty_primary([]), framed.tiled("SCI")]))?
+        assert say(root, "@in.fits --catalog @sky --out @expected.fits")?.code == 0
+        let said = say(root, "@packed.fits --catalog @sky --hdu SCI --out @out.fits")?
+        assert said.code == 0 && said.err.contains("bfits: only the part named by DATASEC is read")
+        assert std.sys.Fs.read("$root/out.fits")? == std.sys.Fs.read("$root/expected.fits")?
+        assert say(root, "@packed.fits --catalog @sky --hdu 0")?.code == 2
     }
 }

@@ -74,7 +74,7 @@ test "background lists its options" {
         assert say(["--help"])?.out.contains("background")
         let help = say(["background", "--help"])?
         assert help.code == 0
-        for option in ["-o, --out, --output", "--mode", "--overwrite", "--json", "--model", "--preview", "--sky-level", "--threads", "--boxes", "--box-size", "--smoothing", "--tolerance"] { assert help.out.contains(option) }
+        for option in ["-o, --out, --output", "--mode", "--overwrite", "--json", "--model", "--preview", "--sky-level", "--threads", "--boxes", "--box-size", "--smoothing", "--tolerance", "--hdu", "--no-trim"] { assert help.out.contains(option) }
         for gone in ["--benchmark", "bfits-bg"] { assert !help.out.contains(gone) }
     }
 }
@@ -192,5 +192,25 @@ test "background ends with code 1 when a file can't be read or an extra can't be
         assert partial.err.contains("the result file is complete, but --preview failed")
         assert std.sys.Fs.exists("$root/new.fits")?
         assert !std.sys.Fs.exists("$root/new.png")?
+    }
+}
+
+test "background reads a packed picture and cuts off its overscan" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let plain = bfits_fits.plain_from(tilted(false))?
+        let framed = plain.framed(bfits_fits.Border { left: 32, top: 4, right: 0, bottom: 0 }, "DATASEC ", [])
+        std.sys.Fs.write("$root/plain.fits", plain.file())?
+        std.sys.Fs.write("$root/packed.fits", bfits_fits.joined([bfits_fits.empty_primary([]), framed.tiled("SCI")]))?
+        assert bfits.run(background(root, "plain.fits --out expected.fits")) == 0
+        let said = say(background(root, "packed.fits --hdu SCI --out out.fits"))?
+        assert said.code == 0 && said.err.contains("bfits: only the part named by DATASEC is read: columns 33 to 512, rows 5 to 324")
+        assert std.sys.Fs.read("$root/out.fits")? == std.sys.Fs.read("$root/expected.fits")?
+        assert bfits.run(background(root, "packed.fits --no-trim --out whole.fits")) == 0
+        assert std.sys.Fs.read("$root/whole.fits")?.len() > std.sys.Fs.read("$root/out.fits")?.len()
+        let absent = say(background(root, "packed.fits --hdu 4 --out no.fits"))?
+        assert absent.code == 2 && absent.err.contains("the file has no such HDU") && !std.sys.Fs.exists("$root/no.fits")?
     }
 }

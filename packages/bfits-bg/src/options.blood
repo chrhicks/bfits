@@ -4,7 +4,7 @@ namespace bfits_bg
 @derive(cli.Command)
 @cli.Command(name: "bfits-bg", version: "0.8.0")
 pub struct Background {
-    @cli.Command(positional: true, help: "Finished stack: 32-bit float FITS, 1 or 3 planes")
+    @cli.Command(positional: true, help: "Finished stack: 32-bit float FITS or .fits.fz, 1 or 3 planes")
     input: std.path.OsPath,
     @cli.Command(help: "Sky model: gradient is a tilted plane, uneven a smooth surface", default: "gradient")
     mode: Mode,
@@ -30,6 +30,10 @@ pub struct Background {
     smoothing: Option<f64>,
     @cli.Command(help: "How far above the sky a box may be, in units of sky scatter, above 1 to 10", default: "3", section: "Sky options")
     tolerance: f64,
+    @cli.Command(help: "Read this picture of a file with several: its number, 0 for the first part, or its EXTNAME. If absent, the first part if it holds a picture, else SCI, else the first picture", value_name: "SPEC", section: "Picture options")
+    hdu: Option<str>,
+    @cli.Command(help: "Read the whole picture. If absent, only the part named by TRIMSEC or DATASEC in the header is read", section: "Picture options")
+    no_trim: bool,
 }
 
 const BOXES_LEAST: u64 = 8

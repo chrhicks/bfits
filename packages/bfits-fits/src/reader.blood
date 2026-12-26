@@ -1,0 +1,113 @@
+namespace bfits_fits
+
+pub const RESTART_PIXELS: u64 = 256
+
+pub struct Restarts {
+    per_tile: u64
+    points: Vec<Restart>
+}
+
+pub struct RowReader {
+    band: Vec<u8>
+    cell: Vec<u8>
+    scratch: Scratch
+    held: Option<u64>
+}
+
+pub fn RowReader.new() -> RowReader { RowReader { band: [], cell: [], scratch: Scratch { values: [], bytes: [] }, held: .None } }
+
+priv fn Tiles.can_restart(tiles: Tiles) -> bool { tiles.method is .Rice && tiles.tile[1] == 1 && tiles.tile[2] == 1 }
+
+pub fn Picture.restarts(picture: Picture, file: [u8], workers: u64) -> Option<Restarts> needs { std.tasks.Tasks } fails { Fault } {
+    let .Some(tiles) = picture.tiles else { return .None }
+    if !tiles.can_restart() { return .None }
+    let per_tile = (tiles.tile[0] - 1) / RESTART_PIXELS
+    let per_piece = share_of(tiles.count(), workers)
+    let pieces = std.tasks.for_n_bounded(share_of(tiles.count(), per_piece), workers) { i => tiles.piece_restarts(file, per_tile, i * per_piece, std.num.min((i + 1) * per_piece, tiles.count())) }
+    let points: Vec<Restart> = Vec.with_capacity(per_tile * tiles.count())
+    for piece in pieces {
+        match piece {
+            .Ok(found) => points.append_copy(found),
+            .Err(fault) => fail Fault { reason: fault.reason.clone() },
+        }
+    }
+    .Some(Restarts { per_tile, points })
+}
+
+priv fn Tiles.piece_restarts(tiles: Tiles, file: [u8], per_tile: u64, from: u64, to: u64) -> Result<Vec<Restart>, Fault> {
+    let points: Vec<Restart> = Vec.with_capacity(per_tile * (to - from))
+    let values = Vec.filled<i32>(RESTART_PIXELS, 0)
+    for index in from..to {
+        let packed = tiles.coded(file, tiles.columns.packed, index) ?? file[0..0]
+        let steps = if packed.is_empty() { 0u64 } else { (tiles.values_in(tiles.place_of(index)) - 1) / RESTART_PIXELS }
+        let state = if packed.is_empty() { Restart { bit: 0, last: 0 } } else { rice_start(packed, tiles.rice) }
+        for step in 0..per_tile {
+            if step < steps {
+                let .Some(next) = rice_decode(packed, tiles.rice, tiles.block, state, mut values) else { return .Err(tile_fault(index)) }
+                state = next
+            }
+            points.push(state)
+        }
+    }
+    .Ok(points)
+}
+
+pub fn RowReader.read(mut reader: RowReader, file: [u8], picture: Picture, restarts: Option<Restarts>, plane: u64, row: u64, first: u64, mut out: [u8]) fails { Fault } {
+    let line = row + (if picture.section is .Some(part) { part.y0 } else { 0 })
+    let from = first + (if picture.section is .Some(part) { part.x0 } else { 0 })
+    let .Some(tiles) = picture.tiles else {
+        let at = picture.data_at + ((plane * picture.full_height + line) * picture.full_width + from) * picture.sample_bytes
+        let _ = std.slice.copy_bytes(mut out, file[at..at + out.len()])
+        return
+    }
+    if tiles.can_restart() && read_line(tiles, file, restarts, plane * tiles.counts[1] + line, from, mut reader.scratch, mut out)? { return }
+    reader.hold(file, tiles, plane, line / tiles.tile[1])?
+    let at = (line % tiles.tile[1] * tiles.sides[0] + from) * tiles.sample_bytes
+    let _ = std.slice.copy_bytes(mut out, reader.band[at..at + out.len()])
+}
+
+priv fn read_line(tiles: Tiles, file: [u8], restarts: Option<Restarts>, line: u64, from: u64, mut scratch: Scratch, mut out: [u8]) -> bool fails { Fault } {
+    let to = from + out.len() / tiles.sample_bytes
+    let at = from
+    while at < to {
+        let across = at / tiles.tile[0]
+        let index = line * tiles.counts[0] + across
+        let packed = tiles.coded(file, tiles.columns.packed, index) ?? file[0..0]
+        if packed.is_empty() { return false }
+        let tile_from = across * tiles.tile[0]
+        let end = std.num.min(to, tile_from + tiles.extent(0, across))
+        let skipped = at - tile_from
+        let point = if restarts.is_some() { skipped / RESTART_PIXELS } else { 0u64 }
+        let state = rice_start(packed, tiles.rice)
+        if restarts is .Some(table) && point > 0 { state = table.points[index * table.per_tile + point - 1] }
+        let count = end - tile_from - point * RESTART_PIXELS
+        if scratch.values.len() < count { scratch.values = Vec.filled(std.num.max(count, tiles.tile[0]), 0) }
+        if rice_decode(packed, tiles.rice, tiles.block, state, mut scratch.values.slice_mut(0, count)).is_none() { fail tile_fault(index) }
+        tiles.write_values(file, index, skipped, scratch.values[skipped - point * RESTART_PIXELS..count], mut out[(at - from) * tiles.sample_bytes..(end - from) * tiles.sample_bytes])
+        at = end
+    }
+    true
+}
+
+priv fn RowReader.hold(mut reader: RowReader, file: [u8], tiles: Tiles, plane: u64, down: u64) fails { Fault } {
+    let key = plane * tiles.counts[1] + down
+    if reader.held == Option.Some(key) { return }
+    reader.held = .None
+    let deep = plane / tiles.tile[2]
+    let rows = tiles.extent(1, down)
+    let row_bytes = tiles.sides[0] * tiles.sample_bytes
+    if reader.band.len() < row_bytes * rows { reader.band = Vec.filled(row_bytes * rows, 0) }
+    for across in 0..tiles.counts[0] {
+        let place = Place { across, down, deep }
+        let bytes = tiles.values_in(place) * tiles.sample_bytes
+        if reader.cell.len() < bytes { reader.cell = Vec.filled(bytes, 0) }
+        tiles.decode(file, tiles.index_of(place), mut reader.scratch, mut reader.cell.slice_mut(0, bytes))?
+        let wide = tiles.extent(0, across) * tiles.sample_bytes
+        let slab = plane % tiles.tile[2] * rows * wide
+        for r in 0..rows {
+            let to = r * row_bytes + across * tiles.tile[0] * tiles.sample_bytes
+            let _ = std.slice.copy_bytes(mut reader.band.slice_mut(to, to + wide), reader.cell[slab + r * wide..slab + (r + 1) * wide])
+        }
+    }
+    reader.held = .Some(key)
+}

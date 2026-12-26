@@ -1,0 +1,82 @@
+namespace bfits_fits
+
+priv fn shown(cards: [str]) -> Vec<u8> {
+    let whole = made_part(cards, [])
+    let end = find_card(whole, "END") ?? 0
+    whole[0..end].to_vec()
+}
+
+test "values are read as FITS writes them" {
+    let cards = shown(["EXTNAME = 'it''s /ok  ' / name", "GAIN    = 1.5D2 / e", "OFFSET  = +12", "LESS    = -3", "ZIMAGE  =                    T / yes", "OBJECT  = 'open", "HISTORY = 'text'", "EMPTY   ="])
+    assert card_text(cards, "EXTNAME") == Option.Some("it's /ok")
+    assert card_number(cards, "GAIN") == Option.Some(150.0)
+    assert card_whole(cards, "OFFSET") == Option.Some(12) && card_whole(cards, "LESS").is_none() && card_integer(cards, "LESS") == Option.Some(-3)
+    assert card_flag(cards, "ZIMAGE") && !card_flag(cards, "GAIN")
+    for name in ["OBJECT", "EMPTY", "ABSENT", "GAIN"] { assert card_text(cards, name).is_none() }
+    assert card_number(cards, "EXTNAME").is_none()
+}
+
+test "a section is read only if it lies inside the picture" {
+    let expected = Section { x0: 2, y0: 0, width: 8, height: 5 }
+    for text in ["[3:10,1:5]", " [ 3:10 , 1:5 ] "] { assert section_from(text, 12, 5) == Option.Some(expected) }
+    for text in ["[0:10,1:5]", "[3:13,1:5]", "[3:10,1:6]", "[10:3,1:5]", "[3:10,5:1]", "[3:10]", "[3:10,1:5,1:2]", "3:10,1:5", "[a:b,1:5]", "[3-10,1:5]", "[]", "[", "", "[-3:10,1:5]", "[3:99999999999999999999,1:5]"] { assert section_from(text, 12, 5).is_none() }
+    assert section_from("[4:4,2:2]", 12, 5) == Option.Some(Section { x0: 3, y0: 1, width: 1, height: 1 })
+}
+
+test "TRIMSEC comes before DATASEC, and a bad section is ignored with a note" {
+    let both = trim_from(shown(["DATASEC = '[1:10,1:5]'", "TRIMSEC = '[3:10,1:5]'"]), 12, 5)
+    assert both.section == Option.Some(Section { x0: 2, y0: 0, width: 8, height: 5 })
+    assert both.notes.len() == 1 && both.notes[0].contains("TRIMSEC") && both.notes[0].contains("columns 3 to 10, rows 1 to 5") && both.notes[0].contains("--no-trim")
+    let second = trim_from(shown(["DATASEC = '[1:10,1:5]'", "TRIMSEC = '[3:40,1:5]'"]), 12, 5)
+    assert second.section == Option.Some(Section { x0: 0, y0: 0, width: 10, height: 5 })
+    assert second.notes.len() == 2 && second.notes[0].contains("TRIMSEC in the header is not a part of the picture")
+    for quiet in [["TRIMSEC = 'N/A'", "DATASEC = 'UNKNOWN'"], ["TRIMSEC = '[1:12,1:5]'", "DATASEC = '[3:10,1:5]'"], ["OBJECT  = '[3:10,1:5]'", "BIASSEC = '[1:2,1:5]'"]] {
+        let trim = trim_from(shown(quiet), 12, 5)
+        assert trim.section.is_none() && trim.notes.is_empty()
+    }
+}
+
+test "the header of a plain file is passed on untouched" {
+    let file = small_plain(0).file()
+    let picture = open_picture(file, Ask {})?
+    assert picture.is_in_place() && picture.pixels_at() == BLOCK_BYTES && picture.pixels_len(file) == file.len()
+    assert picture.head == file[0..BLOCK_BYTES]
+}
+
+test "a trimmed header moves the reference pixel and drops the sections" {
+    let cards = [
+        "SIMPLE  = T", "BITPIX  = 16", "NAXIS   = 2", "NAXIS1  = 12", "NAXIS2  = 5", "TRIMSEC = '[4:10,2:5]'", "DATASEC = '[1:10,1:5]'", "BIASSEC = '[11:12,1:5]'",
+        "CRPIX1  = 6.5", "CRPIX2  = 3", "CRPIX1A = 100", "CRVAL1  = 10.25", "BAYERPAT= 'RGGB'", "XBAYROFF= 1", "OBJECT  = 'M 42'",
+    ]
+    let file = made_part(cards, Vec.filled<u8>(120, 1))
+    let picture = open_picture(file, Ask {})?
+    let head = picture.head.view_of()
+    assert head.len() % BLOCK_BYTES == 0 && !picture.is_in_place()
+    assert picture.width == 7 && picture.height == 4 && picture.unpacked_bytes() == 56
+    for one in [("NAXIS1", 7.0f64), ("NAXIS2", 4.0), ("CRPIX1", 3.5), ("CRPIX2", 2.0), ("CRPIX1A", 97.0), ("CRVAL1", 10.25), ("XBAYROFF", 4.0), ("YBAYROFF", 1.0)] { assert card_number(head, one.0) == Option.Some(one.1) }
+    for gone in ["TRIMSEC", "DATASEC", "BIASSEC"] { assert find_card(head, gone).is_none() }
+    assert card_text(head, "OBJECT") == Option.Some("M 42")
+    let whole = open_picture(file, Ask { is_whole: true })?
+    assert whole.is_in_place() && whole.width == 12 && whole.notes.is_empty()
+}
+
+test "an extension takes cards from the first part only with INHERIT = T, and its own win" {
+    let first = empty_primary(["OBJECT  = 'M 42'", "EXPTIME = 30.0", "BZERO   = 5", "DATASEC = '[1:2,1:2]'", "FILTER  = 'Ha'"])
+    for way in [("T", true), ("F", false)] {
+        let own = small_plain(0)
+        own.cards.push("INHERIT = ${way.0}")
+        own.cards.push("FILTER  = 'OIII'")
+        let head = open_picture(joined([first.clone(), own.extension("SCI")]), Ask {})?.head
+        assert card_flag(head, "SIMPLE") && card_text(head, "FILTER") == Option.Some("OIII") && card_number(head, "CRPIX1") == Option.Some(2.5)
+        assert (card_text(head, "OBJECT") == Option.Some("M 42")) == way.1
+        assert (card_number(head, "EXPTIME") == Option.Some(30.0)) == way.1
+        for gone in ["XTENSION", "INHERIT", "EXTNAME", "PCOUNT", "BZERO", "DATASEC"] { assert find_card(head, gone).is_none() }
+    }
+}
+
+test "a packed picture gets the header of the picture, not of its table" {
+    let head = open_picture(joined([empty_primary([]), small_plain(0).tiled("SCI")]), Ask {})?.head
+    assert card_integer(head, "BITPIX") == Option.Some(16) && card_whole(head, "NAXIS") == Option.Some(2)
+    assert card_whole(head, "NAXIS1") == Option.Some(4) && card_whole(head, "NAXIS2") == Option.Some(3)
+    for gone in ["TFIELDS", "TTYPE1", "TFORM1", "ZIMAGE", "ZCMPTYPE", "ZBITPIX", "ZNAXIS1"] { assert find_card(head, gone).is_none() }
+}

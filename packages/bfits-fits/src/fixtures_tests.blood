@@ -1,0 +1,125 @@
+namespace bfits_fits
+
+pub struct Plain {
+    cards: Vec<str>
+    data: Vec<u8>
+}
+
+@derive(Copy)
+pub struct Border {
+    left: u64
+    top: u64
+    right: u64
+    bottom: u64
+}
+
+pub fn plain_of(cards: [str], data: [u8]) -> Plain {
+    let full: Vec<str> = []
+    for card in cards { full.push("$card${" ".repeat(CARD_BYTES - card.len())}") }
+    Plain { cards: full, data: data.to_vec() }
+}
+
+pub fn made_part(cards: [str], data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for card in cards {
+        let start = out.len()
+        out.push_str(card)
+        out.resize(start + CARD_BYTES, ' ')
+    }
+    finish_cards(mut out)
+    out.push_bytes(data)
+    let whole = out.len() + padding_after(out.len())
+    out.resize(whole, 0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn joined(parts: [Vec<u8>]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts { out.append_copy(part) }
+    out
+}
+
+pub fn empty_primary(extra: [str]) -> Vec<u8> {
+    let cards: Vec<str> = ["SIMPLE  = T", "BITPIX  = 8", "NAXIS   = 0", "EXTEND  = T"]
+    for card in extra { cards.push(card.clone()) }
+    made_part(cards, [])
+}
+
+pub fn plain_from(file: [u8]) -> Plain fails { Fault, std.Malformed } {
+    let unit = units(file)?[0]
+    let raw = unit.cards(file)
+    let cards: Vec<str> = []
+    for i in 0..raw.len() / CARD_BYTES { cards.push(std.text.from_utf8_slice(raw[i * CARD_BYTES..(i + 1) * CARD_BYTES])?) }
+    Plain { cards, data: file[unit.data_at..unit.data_end()].to_vec() }
+}
+
+pub fn Plain.file(plain: Plain) -> Vec<u8> { made_part(plain.cards, plain.data) }
+
+pub fn Plain.extension(plain: Plain, name: str) -> Vec<u8> {
+    let cards: Vec<str> = ["XTENSION= 'IMAGE   '"]
+    for i in 1..plain.cards.len() { cards.push(plain.cards[i].clone()) }
+    for card in ["PCOUNT  = 0", "GCOUNT  = 1", "EXTNAME = '$name'"] { cards.push(card.clone()) }
+    made_part(cards, plain.data)
+}
+
+pub fn Plain.number(plain: Plain, name: str) -> u64 {
+    for card in plain.cards {
+        let raw: [u8] = card
+        if card_is(raw, 0, name) { return card_whole(raw, name) ?? 0 }
+    }
+    0
+}
+
+pub fn Plain.tiled(plain: Plain, name: str) -> Vec<u8> {
+    let width = plain.number("NAXIS1")
+    let rows = plain.data.len() / std.num.max(plain.number("NAXIS1") * plain.sample_bytes(), 1)
+    let row_bytes = width * plain.sample_bytes()
+    let cards: Vec<str> = [
+        "XTENSION= 'BINTABLE'", "BITPIX  = 8", "NAXIS   = 2", "NAXIS1  = 8", "NAXIS2  = $rows", "PCOUNT  = ${plain.data.len()}", "GCOUNT  = 1", "TFIELDS = 1",
+        "TTYPE1  = 'COMPRESSED_DATA'", "TFORM1  = '1PB($row_bytes)'", "ZIMAGE  = T", "ZCMPTYPE= 'NOCOMPRESS'", "EXTNAME = '$name'",
+    ]
+    for card in plain.cards {
+        let title = card_name(card, 0)
+        if title == "SIMPLE" { continue }
+        cards.push(if title == "BITPIX" || title.starts_with("NAXIS") { "Z$title${" ".repeat(7 - title.len())}${card[8..]}" } else { card.clone() })
+    }
+    let table = std.bytes.Bytes.new()
+    for row in 0..rows {
+        table.push_u32_be(row_bytes.to_u32())
+        table.push_u32_be((row * row_bytes).to_u32())
+    }
+    table.push_bytes(plain.data)
+    made_part(cards, table.view_of())
+}
+
+priv fn Plain.sample_bytes(plain: Plain) -> u64 {
+    for card in plain.cards {
+        if card_integer(card, "BITPIX") is .Some(bits) { return (if bits < 0 { 0 - bits } else { bits }).to_u64() / 8 }
+    }
+    1
+}
+
+pub fn Plain.framed(plain: Plain, border: Border, section: str, shifted: [(str, u64)]) -> Plain {
+    let width = plain.number("NAXIS1")
+    let height = plain.number("NAXIS2")
+    let sample = plain.sample_bytes()
+    let wide = width + border.left + border.right
+    let tall = height + border.top + border.bottom
+    let planes = plain.data.len() / (width * height * sample)
+    let data = Vec.filled<u8>(wide * tall * planes * sample, 7)
+    for row in 0..height * planes {
+        let to = ((row / height * tall + border.top + row % height) * wide + border.left) * sample
+        let _ = std.slice.copy_bytes(mut data.slice_mut(to, to + width * sample), plain.data[row * width * sample..(row + 1) * width * sample])
+    }
+    let cards: Vec<str> = []
+    for card in plain.cards {
+        let title = card_name(card, 0)
+        let written = if title == "NAXIS1" { "NAXIS1  = $wide" } else if title == "NAXIS2" { "NAXIS2  = $tall" } else { card.clone() }
+        for move_by in shifted {
+            if title == move_by.0 { written = "$title${" ".repeat(8 - title.len())}= ${number_text((card_number(card, title) ?? 0.0) + move_by.1.to_f64())}" }
+        }
+        cards.push(written)
+    }
+    cards.push("$section= '[${border.left + 1}:${border.left + width},${border.top + 1}:${border.top + height}]'")
+    plain_of(cards, data)
+}
