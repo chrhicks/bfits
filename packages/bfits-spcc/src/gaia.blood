@@ -1,11 +1,22 @@
 namespace bfits_spcc
 
 const MILLISECONDS_PER_SECOND: u64 = 1000
+const NANOSECONDS_PER_MILLISECOND_WHOLE: u64 = 1_000_000
+const BYTES_PER_MEGABYTE: f64 = 1_000_000.0
 
 pub struct NetworkFault { reason: str }
 
+struct Shortfall {
+    reason: str
+    left: u64
+}
+
 pub struct Haul {
+    provider: Provider
+    fallback_reason: Option<str>
     tiles: u64
+    bands: u64
+    requests: u64
     from_cache: u64
     fetched: u64
     bytes_fetched: u64
@@ -21,18 +32,77 @@ pub struct StarSource {
     kept: Vec<KeptFile>
 }
 
+struct ShelfTile {
+    tile: u64
+    bands: Vec<Vec<u8>>
+}
+
+struct Trip {
+    is_allowed: bool
+    ends_ns: u64
+    requests: u64
+    bytes: u64
+    chunks: Vec<MirrorChunk>
+    shelf: Vec<ShelfTile>
+}
+
 priv fn tell(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$PROGRAM_NAME: $text") }
 
-pub fn gather_stars(map: SkyMap, source: StarSource, config: Config) -> Haul needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { NetworkFault, Refusal } {
+pub fn gather_stars(map: SkyMap, source: StarSource, config: Config) -> Haul needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { NetworkFault, Refusal } {
     let tiles = tiles_of(map, config)
-    if !source.is_offline { guard_tiles(source.cache, tiles, source.kept, config)? }
-    let haul = Haul { tiles: tiles.len(), from_cache: 0, fetched: 0, bytes_fetched: 0, magnitude_limit: 0.0, is_cache_writable: true, in_picture: 0, list: StarList { stars: [], dropped: 0 } }
+    if !source.is_offline {
+        for provider in config.providers { guard_tiles(source.cache, provider, tiles, source.kept, config)? }
+    }
+    let trip = Trip { is_allowed: false, ends_ns: 0, requests: 0, bytes: 0, chunks: [], shelf: [] }
+    let fewest = tiles.len()
+    for provider in config.providers {
+        return gather_from(map, tiles, provider, source, mut trip, config) catch {
+            Shortfall { left, .. } => {
+                fewest = std.num.min(fewest, left)
+                continue
+            },
+            Refusal { reason } => fail Refusal { reason },
+        }
+    }
+    if source.is_offline { fail NetworkFault { reason: "$fewest of ${tiles.len()} sky tiles are not in the star cache, and --offline forbids fetching them" } }
+    let started = std.sys.Clock.now()
+    let last_end = started + config.network_seconds * NANOSECONDS_PER_SECOND
+    let reasons: Vec<str> = []
+    let left = tiles.len()
+    trip.is_allowed = true
+    for i in 0..config.providers.len() {
+        let provider = config.providers[i]
+        let is_last = i + 1 == config.providers.len()
+        trip.ends_ns = if is_last { last_end } else { std.num.min(last_end, std.sys.Clock.now() + std.num.min(config.first_provider_seconds * NANOSECONDS_PER_SECOND, config.network_seconds * NANOSECONDS_PER_SECOND / config.first_provider_share)) }
+        let haul = gather_from(map, tiles, provider, source, mut trip, config) catch {
+            Shortfall { reason, left: missing } => {
+                left = missing
+                if !reasons.contains(reason) { reasons.push(reason.clone()) }
+                if !is_last { tell("$reason. Getting the star spectra from ${config.providers[i + 1].host(config)} instead") }
+                continue
+            },
+            Refusal { reason } => fail Refusal { reason },
+        }
+        if !reasons.is_empty() { haul.fallback_reason = .Some(std.text.join(reasons, ". ")) }
+        tell("got star spectra from ${provider.host(config)}: ${tiles.len()} sky tiles, ${haul.bands} brightness bands, ${haul.requests} requests, ${std.text.fmt_f64_fixed(haul.bytes_fetched.to_f64() / BYTES_PER_MEGABYTE, 1)} MB")
+        return haul
+    }
+    fail NetworkFault { reason: "${std.text.join(reasons, ". ")}. $left sky tiles are still missing. Tiles that arrived are kept, so a later run goes on from there" }
+}
+
+priv fn gather_from(map: SkyMap, tiles: [u64], provider: Provider, source: StarSource, mut trip: Trip, config: Config) -> Haul needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Shortfall, Refusal } {
+    let haul = Haul { provider, fallback_reason: .None, tiles: tiles.len(), bands: 0, requests: 0, from_cache: 0, fetched: 0, bytes_fetched: 0, magnitude_limit: 0.0, is_cache_writable: true, in_picture: 0, list: StarList { stars: [], dropped: 0 } }
     for index in 0..config.band_edges_magnitude.len() {
         let band = band_at(index, config)
         let known: Vec<TileRows> = []
         let missing: Vec<u64> = []
         for tile in tiles {
-            match read_tile(source.cache, tile, band, config) {
+            if provider is .Zenodo && trip.shelf.find_index({ one => one.tile == tile }) is .Some(at) {
+                haul.fetched += 1
+                known.push(TileRows { tile, rows: trip.shelf[at].bands[index].clone() })
+                continue
+            }
+            match read_tile(source.cache, provider, tile, band, config) {
                 .Some(rows) => {
                     haul.from_cache += 1
                     known.push(TileRows { tile, rows: rows.clone() })
@@ -41,16 +111,27 @@ pub fn gather_stars(map: SkyMap, source: StarSource, config: Config) -> Haul nee
             }
         }
         if !missing.is_empty() {
-            if source.is_offline { fail NetworkFault { reason: "${missing.len()} of ${tiles.len()} sky tiles are not in the star cache, and --offline forbids fetching them" } }
-            tell("getting star spectra from ${config.service_host}: ${missing.len()} sky tiles, magnitude ${bfits_bg.number_text(band.low)} to ${bfits_bg.number_text(band.high)}")
-            fetch_tiles(missing, band, source, mut known, mut haul, config)?
+            if !trip.is_allowed { fail Shortfall { reason: "sky tiles are not in the star cache", left: missing.len() } }
+            match provider {
+                .Gavo => {
+                    tell("getting star spectra from ${provider.host(config)}: ${missing.len()} sky tiles, magnitude ${bfits_bg.number_text(band.low)} to ${bfits_bg.number_text(band.high)}")
+                    fetch_tiles(missing, band, source, mut known, mut haul, mut trip, config)?
+                },
+                .Zenodo => {
+                    tell("getting star spectra from ${provider.host(config)}: ${missing.len()} sky tiles, all brightness bands")
+                    fetch_pieces(missing, band, source, mut known, mut haul, mut trip, config)?
+                },
+            }
         }
         known.sort_by { a, b => a.tile.cmp(b.tile) }
         for one in known { read_stars(one.rows, mut haul.list) }
+        haul.bands += 1
         haul.magnitude_limit = band.high
         haul.in_picture = count_inside(map, haul.list.stars, config)
         if haul.in_picture >= config.target_stars { break }
     }
+    haul.requests = trip.requests
+    haul.bytes_fetched = trip.bytes
     haul.list.stars.sort_by { a, b => a.id.cmp(b.id) }
     haul
 }
@@ -70,7 +151,13 @@ enum Step {
     Stopped { reason: str }
 }
 
-priv fn fetch_tiles(missing: Vec<u64>, band: Band, source: StarSource, mut known: Vec<TileRows>, mut haul: Haul, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { NetworkFault, Refusal } {
+priv fn ask_in_time(wish: Wish, left: u64, ends_ns: u64, config: Config) -> Reply needs { std.sys.Clock, std.sys.Process } fails { Shortfall } {
+    let now = std.sys.Clock.now()
+    if now >= ends_ns { fail Shortfall { reason: "${wish.provider().host(config)} did not finish in time", left } }
+    ask_provider(wish, (ends_ns - now + NANOSECONDS_PER_SECOND - 1) / NANOSECONDS_PER_SECOND, config)
+}
+
+priv fn fetch_tiles(missing: Vec<u64>, band: Band, source: StarSource, mut known: Vec<TileRows>, mut haul: Haul, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { Shortfall, Refusal } {
     let groups: Vec<Vec<u64>> = [missing.clone()]
     let left = missing.len()
     let in_a_row: u64 = 0
@@ -82,16 +169,17 @@ priv fn fetch_tiles(missing: Vec<u64>, band: Band, source: StarSource, mut known
         let timeouts: u64 = 0
         loop {
             attempt += 1
-            let reply = ask_service(group, band, config)
+            let reply = ask_in_time(.Table { tiles: group.clone(), band }, left, trip.ends_ns, config)?
+            trip.requests += 1
             if reply is .TimedOut {
                 timeouts += 1
                 in_a_row += 1
             } else { in_a_row = 0 }
-            if in_a_row >= config.timeouts_in_a_row { fail NetworkFault { reason: unfinished("${config.service_host} gave no answer $in_a_row times in a row", left) } }
+            if in_a_row >= config.timeouts_in_a_row { fail Shortfall { reason: "${config.service_host} gave no answer $in_a_row times in a row", left } }
             let step = match reply {
-                .Table(file) => take_table(file, group, band, source, mut known, mut haul, config)?,
+                .Arrived(file) => take_table(file, group, band, source, mut known, mut haul, mut trip, config)?,
                 .Busy { reason, wait_seconds } => Step.Again { reason: reason.clone(), wait_seconds },
-                .TimedOut => if timeouts >= config.timeouts_before_split && group.len() > 1 { Step.Split } else { Step.Again { reason: "${config.service_host} took too long to answer", wait_seconds: .None } },
+                .TimedOut => if timeouts >= config.timeouts_before_split && group.len() > 1 { Step.Split } else { slow_step(config.service_host) },
                 .Failed(reason) => Step.Stopped { reason: reason.clone() },
             }
             match step {
@@ -106,44 +194,135 @@ priv fn fetch_tiles(missing: Vec<u64>, band: Band, source: StarSource, mut known
                     groups.push(group.slice(0, half))
                     break
                 },
-                .Again { reason, wait_seconds } => {
-                    if attempt >= config.tries { fail NetworkFault { reason: unfinished(reason, left) } }
-                    tell("$reason. Trying again, attempt ${attempt + 1} of ${config.tries}")
-                    pause(attempt, wait_seconds, reason, left, config)?
-                },
-                .Stopped { reason } => fail NetworkFault { reason: unfinished(reason, left) },
+                .Again { reason, wait_seconds } => pause(attempt, wait_seconds, reason, left, trip.ends_ns, config)?,
+                .Stopped { reason } => fail Shortfall { reason: reason.clone(), left },
             }
         }
     }
 }
 
-priv fn unfinished(reason: str, left: u64) -> str { "$reason. $left sky tiles are still missing. Tiles that arrived are kept, so a later run goes on from there" }
+priv fn slow_step(host: str) -> Step { .Again { reason: "$host took too long to answer", wait_seconds: .None } }
 
-priv fn pause(attempt: u64, wait_seconds: Option<u64>, reason: str, left: u64, config: Config) needs { std.sys.Clock } fails { NetworkFault } {
+priv fn pause(attempt: u64, wait_seconds: Option<u64>, reason: str, left: u64, ends_ns: u64, config: Config) needs { std.sys.Clock, std.sys.Stdio } fails { Shortfall } {
+    if attempt >= config.tries { fail Shortfall { reason: reason.clone(), left } }
     let wait_ms = match wait_seconds {
         .Some(asked) => {
-            if asked > config.retry_after_most_seconds { fail NetworkFault { reason: unfinished("$reason and asks to wait $asked seconds", left) } }
+            if asked > config.retry_after_most_seconds { fail Shortfall { reason: "$reason and asks to wait $asked seconds", left } }
             asked * MILLISECONDS_PER_SECOND
         },
         .None => std.num.min(config.retry_pause_ms << std.num.min(attempt - 1, 16), config.retry_pause_most_ms),
     }
+    if std.sys.Clock.now() + wait_ms * NANOSECONDS_PER_MILLISECOND_WHOLE >= ends_ns { fail Shortfall { reason: "$reason, and there is no time left to try again", left } }
+    tell("$reason. Trying again, attempt ${attempt + 1} of ${config.tries}")
     std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
 }
 
-priv fn take_table(file: [u8], group: [u64], band: Band, source: StarSource, mut known: Vec<TileRows>, mut haul: Haul, config: Config) -> Step needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
+priv fn take_table(file: [u8], group: [u64], band: Band, source: StarSource, mut known: Vec<TileRows>, mut haul: Haul, mut trip: Trip, config: Config) -> Step needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
     let checked = try split_reply(file, group, band, config)
     match checked {
         .Ok(split) => {
             if split.is_cut { return if group.len() > 1 { Step.Split } else { Step.Stopped { reason: "a sky tile holds more stars than one request may return" } } }
-            haul.bytes_fetched += file.len()
+            trip.bytes += file.len()
             for one in split.tiles {
                 haul.fetched += 1
-                if haul.is_cache_writable { haul.is_cache_writable = store_tile(source.cache, one.tile, band, one.rows, source.kept, config)? }
+                if haul.is_cache_writable { haul.is_cache_writable = store_tile(source.cache, .Gavo, one.tile, band, one.rows, source.kept, config)? }
                 known.push(one.clone())
             }
             .Done
         },
         .Err(fault) => .Stopped("the reply of ${config.service_host} can't be used: ${fault.reason}"),
+    }
+}
+
+struct Pull {
+    file: Option<Vec<u8>>
+    reason: str
+    requests: u64
+}
+
+priv fn pull(wish: Wish, ends_ns: u64, config: Config) -> Pull needs { std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let requests: u64 = 0
+    loop {
+        let reply = ask_in_time(wish, 0, ends_ns, config) catch { Shortfall { reason, .. } => return Pull { file: .None, reason, requests } }
+        requests += 1
+        let step = match reply {
+            .Arrived(file) => return Pull { file: .Some(file.clone()), reason: "", requests },
+            .Busy { reason, wait_seconds } => Step.Again { reason: reason.clone(), wait_seconds },
+            .TimedOut => slow_step(config.mirror_host),
+            .Failed(reason) => return Pull { file: .None, reason: reason.clone(), requests },
+        }
+        if step is .Again { reason, wait_seconds } { pause(requests, wait_seconds, reason, 0, ends_ns, config) catch { Shortfall { reason: why, .. } => return Pull { file: .None, reason: why, requests } } }
+    }
+}
+
+priv fn pull_all(wishes: [Wish], mut trip: Trip, config: Config) -> Vec<Pull> needs { std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let ends_ns = trip.ends_ns
+    let pulls = std.tasks.for_n_bounded(wishes.len(), config.mirror_requests_at_once) { i => pull(wishes[i], ends_ns, config) }
+    for one in pulls {
+        trip.requests += one.requests
+        if one.file is .Some(file) { trip.bytes += file.len() }
+    }
+    pulls
+}
+
+priv fn unusable(reason: str, left: u64, config: Config) -> Shortfall { Shortfall { reason: "the reply of ${config.mirror_host} can't be used: $reason", left } }
+
+priv fn learn_chunks(missing: [u64], mut trip: Trip, config: Config) needs { std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Shortfall } {
+    let numbers: Vec<u64> = []
+    for tile in missing {
+        let chunk = chunk_of(tile, config.tile_level)
+        if !numbers.contains(chunk) && trip.chunks.find_index({ one => one.chunk == chunk }).is_none() { numbers.push(chunk) }
+    }
+    let wishes: Vec<Wish> = []
+    for chunk in numbers { wishes.push(.Piece { chunk, first: 0, last: MIRROR_START_BYTES - 1 }) }
+    let pulls = pull_all(wishes, mut trip, config)
+    for i in 0..numbers.len() {
+        let .Some(start) = pulls[i].file.clone() else { fail Shortfall { reason: pulls[i].reason.clone(), left: missing.len() } }
+        trip.chunks.push(read_chunk(start, numbers[i]) catch { TableFault { reason } => fail unusable(reason, missing.len(), config) })
+    }
+}
+
+priv fn fetch_pieces(missing: [u64], band: Band, source: StarSource, mut known: Vec<TileRows>, mut haul: Haul, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Shortfall, Refusal } {
+    learn_chunks(missing, mut trip, config)?
+    let left = missing.len()
+    let start: u64 = 0
+    while start < missing.len() {
+        let batch = std.num.min(config.mirror_requests_at_once, missing.len() - start)
+        let owners: Vec<MirrorChunk> = []
+        let wishes: Vec<Wish> = []
+        let orders: Vec<Option<u64>> = []
+        for tile in missing[start..start + batch] {
+            let chunk = chunk_of(tile, config.tile_level)
+            let owner = trip.chunks[trip.chunks.find_index({ one => one.chunk == chunk }) ?? 0].clone()
+            let span = owner.span_of(tile, config.tile_level)
+            if span.stars * MIRROR_STAR_BYTES > config.max_reply_bytes { fail Shortfall { reason: "the reply of ${config.mirror_host} would be too large", left } }
+            owners.push(owner)
+            orders.push(if span.stars == 0 { Option<u64>.None } else { Option.Some(wishes.len()) })
+            if span.stars > 0 { wishes.push(.Piece { chunk, first: span.first_byte(), last: span.first_byte() + span.stars * MIRROR_STAR_BYTES - 1 }) }
+        }
+        let pulls = pull_all(wishes, mut trip, config)
+        let faults: Vec<str> = []
+        for i in 0..batch {
+            let tile = missing[start + i]
+            let records: Vec<u8> = []
+            if orders[i] is .Some(order) {
+                let .Some(file) = pulls[order].file.clone() else {
+                    faults.push(pulls[order].reason.clone())
+                    continue
+                }
+                records = file
+            }
+            let bands = rows_from_mirror(records, tile, owners[i], config) catch { TableFault { reason } => fail unusable(reason, left, config) }
+            for index in 0..bands.len() {
+                if haul.is_cache_writable { haul.is_cache_writable = store_tile(source.cache, .Zenodo, tile, band_at(index, config), bands[index], source.kept, config)? }
+            }
+            haul.fetched += 1
+            known.push(TileRows { tile, rows: bands[band.index].clone() })
+            trip.shelf.push(ShelfTile { tile, bands })
+            left -= 1
+        }
+        if !faults.is_empty() { fail Shortfall { reason: faults[0].clone(), left } }
+        start += batch
     }
 }
 

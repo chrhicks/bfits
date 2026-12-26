@@ -1,14 +1,26 @@
 namespace bfits_spcc
 
 const CACHE_FORMAT: u64 = 1
-const CACHE_SOURCE: str = "gavo-gdr3spec"
 const CACHE_HEAD_BLOCKS: u64 = 8
 const TEMPORARY_MARK: str = ".blood-tmp-"
 const NANOSECONDS_PER_HOUR: i64 = 3_600_000_000_000
 
-pub fn cache_folders(cache: str, level: u64) -> [str; 4] { [cache.clone(), "$cache/v$CACHE_FORMAT", "$cache/v$CACHE_FORMAT/gavo", tile_folder(cache, level)] }
+pub fn cache_folders(cache: str, config: Config) -> Vec<str> {
+    let folders: Vec<str> = [cache.clone(), "$cache/v$CACHE_FORMAT"]
+    for provider in config.providers {
+        folders.push("$cache/v$CACHE_FORMAT/${provider.folder()}")
+        folders.push(tile_folder(cache, provider, config.tile_level))
+    }
+    folders
+}
 
-pub fn tile_folder(cache: str, level: u64) -> str { "$cache/v$CACHE_FORMAT/gavo/L$level" }
+pub fn tile_folders(cache: str, config: Config) -> Vec<str> {
+    let folders: Vec<str> = []
+    for provider in config.providers { folders.push(tile_folder(cache, provider, config.tile_level)) }
+    folders
+}
+
+pub fn tile_folder(cache: str, provider: Provider, level: u64) -> str { "$cache/v$CACHE_FORMAT/${provider.folder()}/L$level" }
 
 pub fn tile_name(tile: u64, band: Band) -> str {
     let digits = "$tile"
@@ -22,10 +34,10 @@ struct TileCard {
     value: bfits_bg.CardValue
 }
 
-priv fn tile_cards(tile: u64, band: Band, rows: u64, sum: str, config: Config) -> Vec<TileCard> {
+priv fn tile_cards(provider: Provider, tile: u64, band: Band, rows: u64, sum: str, config: Config) -> Vec<TileCard> {
     [
         TileCard { name: "XPFORMAT", value: .Number("$CACHE_FORMAT") },
-        TileCard { name: "XPSOURCE", value: .Text(CACHE_SOURCE) },
+        TileCard { name: "XPSOURCE", value: .Text(provider.label()) },
         TileCard { name: "XPLEVEL", value: .Number("${config.tile_level}") },
         TileCard { name: "XPTILE", value: .Number("$tile") },
         TileCard { name: "XPGMIN", value: .Number(bfits_bg.number_text(band.low)) },
@@ -38,14 +50,14 @@ priv fn tile_cards(tile: u64, band: Band, rows: u64, sum: str, config: Config) -
     ]
 }
 
-pub fn tile_file(tile: u64, band: Band, rows: [u8], config: Config) -> std.bytes.Bytes {
+pub fn tile_file(provider: Provider, tile: u64, band: Band, rows: [u8], config: Config) -> std.bytes.Bytes {
     let table = table_bytes(rows)
     let out = bfits_bg.HeaderWriter.new()
     out.logical("SIMPLE", true)
     out.whole("BITPIX", 8)
     out.whole("NAXIS", 0)
     out.logical("EXTEND", true)
-    for card in tile_cards(tile, band, rows.len() / STAR_BYTES, std.enc.hex_32(std.crypto.sha256(table.view_of())), config) {
+    for card in tile_cards(provider, tile, band, rows.len() / STAR_BYTES, std.enc.hex_32(std.crypto.sha256(table.view_of())), config) {
         match card.value {
             .Number(text) => out.number(card.name, text),
             .Text(text) => out.text(card.name, text),
@@ -57,11 +69,11 @@ pub fn tile_file(tile: u64, band: Band, rows: [u8], config: Config) -> std.bytes
     bytes
 }
 
-pub fn tile_rows(file: [u8], tile: u64, band: Band, config: Config) -> Vec<u8> fails { TableFault } {
+pub fn tile_rows(file: [u8], provider: Provider, tile: u64, band: Band, config: Config) -> Vec<u8> fails { TableFault } {
     let span = star_table(file)?
     let head = bfits_bg.read_header(file) catch { bfits_bg.Refusal { reason } => fail TableFault { reason } }
     if span.rows_at + span.rows * STAR_BYTES + bfits_bg.padding_after(span.rows * STAR_BYTES) != file.len() { fail TableFault { reason: "its size is wrong" } }
-    for wanted in tile_cards(tile, band, span.rows, std.enc.hex_32(std.crypto.sha256(file[span.head_at..])), config) {
+    for wanted in tile_cards(provider, tile, band, span.rows, std.enc.hex_32(std.crypto.sha256(file[span.head_at..])), config) {
         let .Some(at) = bfits_bg.find_card(head.cards, wanted.name) else { fail TableFault { reason: "${wanted.name} is missing" } }
         if head.cards[at].value != wanted.value { fail TableFault { reason: "${wanted.name} is wrong" } }
     }
@@ -69,18 +81,18 @@ pub fn tile_rows(file: [u8], tile: u64, band: Band, config: Config) -> Vec<u8> f
     split[0].rows.clone()
 }
 
-pub fn read_tile(cache: str, tile: u64, band: Band, config: Config) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let path = "${tile_folder(cache, config.tile_level)}/${tile_name(tile, band)}"
+pub fn read_tile(cache: str, provider: Provider, tile: u64, band: Band, config: Config) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let path = "${tile_folder(cache, provider, config.tile_level)}/${tile_name(tile, band)}"
     let most = config.max_rows * STAR_BYTES + CACHE_HEAD_BLOCKS * bfits_bg.BLOCK_BYTES
     let read = try std.sys.Fs.read_regular_bounded_nofollow(path, most)
     let .Ok(bytes) = read else { return .None }
-    let rows = try tile_rows(bytes.view_of(), tile, band, config)
+    let rows = try tile_rows(bytes.view_of(), provider, tile, band, config)
     let .Ok(found) = rows else { return .None }
     .Some(found.clone())
 }
 
-pub fn guard_tiles(cache: str, tiles: [u64], kept: [KeptFile], config: Config) needs { std.sys.Fs } fails { Refusal } {
-    let folder = tile_folder(cache, config.tile_level)
+pub fn guard_tiles(cache: str, provider: Provider, tiles: [u64], kept: [KeptFile], config: Config) needs { std.sys.Fs } fails { Refusal } {
+    let folder = tile_folder(cache, provider, config.tile_level)
     for tile in tiles {
         for index in 0..config.band_edges_magnitude.len() {
             let checked = try kept_in_place_of(folder, tile_name(tile, band_at(index, config)), kept)
@@ -100,10 +112,10 @@ priv fn kept_in_place_of(folder: str, name: str, kept: [KeptFile]) -> Option<str
     .None
 }
 
-pub fn store_tile(cache: str, tile: u64, band: Band, rows: [u8], kept: [KeptFile], config: Config) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
-    let folder = tile_folder(cache, config.tile_level)
+pub fn store_tile(cache: str, provider: Provider, tile: u64, band: Band, rows: [u8], kept: [KeptFile], config: Config) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
+    let folder = tile_folder(cache, provider, config.tile_level)
     let name = tile_name(tile, band)
-    write_tile(folder, name, tile_file(tile, band, rows, config).view_of(), kept, config) catch {
+    write_tile(folder, name, tile_file(provider, tile, band, rows, config).view_of(), kept, config) catch {
         std.sys.IoError { .. } => return false,
         Refusal { reason } => fail Refusal { reason },
     }

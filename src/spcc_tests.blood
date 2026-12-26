@@ -21,7 +21,7 @@ test "spcc is listed with its options" {
         }
         let help = say("", "--help")?
         assert help.code == 0
-        for option in ["--sensor", "--sensor-type", "--filter", "--red-filter", "--green-filter", "--blue-filter", "--narrowband", "--wb-ref", "--bg-neutralize", "--no-bg-neutralize", "--spcc-db", "--gaia-cache", "--offline", "--solve", "--catalog", "--json", "--preview", "--overwrite", "--threads", "--list-sensors", "--list-filters", "--list-wb-refs", "--out"] { assert help.out.contains(option) }
+        for option in ["--sensor", "--sensor-type", "--filter", "--red-filter", "--green-filter", "--blue-filter", "--narrowband", "--wb-ref", "--bg-neutralize", "--no-bg-neutralize", "--spcc-db", "--gaia-cache", "--offline", "--network-timeout", "--solve", "--catalog", "--json", "--preview", "--overwrite", "--threads", "--list-sensors", "--list-filters", "--list-wb-refs", "--out"] { assert help.out.contains(option) }
     }
 }
 

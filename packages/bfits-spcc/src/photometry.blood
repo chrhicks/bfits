@@ -111,6 +111,57 @@ pub fn deviation_of_sorted(sorted: [f64], level: f64) -> f64 {
     if count % 2 == 1 { last } else { before * 0.5 + last * 0.5 }
 }
 
+pub fn half_height_width(file: [u8], frame: bfits_bg.Frame, coverage: bfits_bg.Coverage, predicted: Spot, limit: f64, config: Config) -> Option<f64> {
+    let .Some(cut) = cutout(file, frame, coverage, predicted, config.probe_ring_outer_pixels) else { return .None }
+    let side = cut.side
+    let light: Vec<f64> = Vec.with_capacity(side * side)
+    for i in 0..side * side { light.push(cut.planes[0][i] + cut.planes[1][i] + cut.planes[2][i]) }
+    let around: Vec<f64> = []
+    let highest = std.f64.NEG_INFINITY
+    let top_row: u64 = 0
+    let top_column: u64 = 0
+    for row in 0..side {
+        for column in 0..side {
+            let away = std.f64.hypot(cut.left + column.to_f64() - predicted.x, cut.top + row.to_f64() - predicted.y)
+            if away >= config.probe_ring_inner_pixels && away <= config.probe_ring_outer_pixels { around.push(light[row * side + column]) }
+            if away > config.width_search_pixels { continue }
+            for plane in 0..COLOURS {
+                if !(cut.planes[plane][row * side + column] < limit) { return .None }
+            }
+            let block = 0.0
+            for i in row - 1..row + 2 {
+                for j in column - 1..column + 2 { block += light[i * side + j] / 9.0 }
+            }
+            if block > highest {
+                highest = block
+                top_row = row
+                top_column = column
+            }
+        }
+    }
+    let sky = bfits_bg.median(move around) ?? 0.0
+    let rings = config.probe_ring_inner_pixels.to_u64()
+    let sums = Vec.filled<f64>(rings, 0.0)
+    let counts = Vec.filled<f64>(rings, 0.0)
+    for row in 0..side {
+        for column in 0..side {
+            let ring = std.f64.hypot(column.to_f64() - top_column.to_f64(), row.to_f64() - top_row.to_f64()).round().to_u64()
+            if ring >= rings { continue }
+            sums[ring] += light[row * side + column] - sky
+            counts[ring] += 1.0
+        }
+    }
+    let half = (highest - sky) / 2.0
+    if !(half > 0.0) { return .None }
+    let inner = std.f64.max(sums[0], highest - sky)
+    for ring in 1..rings {
+        let outer = sums[ring] / counts[ring]
+        if outer < half { return .Some(2.0 * (ring.to_f64() - 1.0 + (inner - half) / (inner - outer))) }
+        inner = outer
+    }
+    .None
+}
+
 pub fn locate_star(file: [u8], frame: bfits_bg.Frame, coverage: bfits_bg.Coverage, predicted: Spot, config: Config) -> Located {
     let .Some(cut) = cutout(file, frame, coverage, predicted, config.probe_ring_outer_pixels) else { return .OffEdge }
     let light: Vec<f64> = Vec.with_capacity(cut.side * cut.side)

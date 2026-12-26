@@ -1,0 +1,105 @@
+namespace bfits_spcc
+
+const MIRROR_HEAD_BYTES: u64 = 128
+const MIRROR_LEVEL: u64 = 8
+const MIRROR_CHUNK_LEVEL: u64 = 1
+const MIRROR_CELLS: u64 = 16_384
+const MIRROR_ENTRY_BYTES: u64 = 4
+pub const MIRROR_START_BYTES: u64 = MIRROR_HEAD_BYTES + MIRROR_CELLS * MIRROR_ENTRY_BYTES
+pub const MIRROR_STAR_BYTES: u64 = 701
+const MIRROR_MARKS_AT: u64 = 48
+const MIRROR_MARKS: [u8; 5] = [3, 8, 2, 1, 1]
+const MIRROR_FLUX_AT: u64 = 15
+const MIRROR_FIRST_SAMPLE: u64 = 32
+const MIRROR_SAMPLE_STEP: u64 = 5
+const MIRROR_HALF_TURN: f64 = 2_147_483_647.0
+const DEGREES_IN_TURN: f64 = 360.0
+const DEGREES_IN_QUARTER: f64 = 90.0
+const MILLIMAGNITUDES: f64 = 1000.0
+
+pub struct MirrorChunk {
+    chunk: u64
+    start: Vec<u8>
+}
+
+@derive(Copy)
+pub struct MirrorSpan {
+    first: u64
+    stars: u64
+}
+
+pub fn chunk_of(tile: u64, level: u64) -> u64 { tile >> (2 * (level - MIRROR_CHUNK_LEVEL)) }
+
+priv fn little(bytes: [u8], at: u64, count: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..count { value |= bytes[at + i].to_u64() << (8 * i) }
+    value
+}
+
+priv fn signed(bytes: [u8], at: u64, count: u64) -> f64 {
+    let value = little(bytes, at, count)
+    let half = 1u64 << (8 * count - 1)
+    if value >= half { value.to_f64() - 2.0 * half.to_f64() } else { value.to_f64() }
+}
+
+pub fn read_chunk(start: [u8], chunk: u64) -> MirrorChunk fails { TableFault } {
+    if start.len() != MIRROR_START_BYTES { fail TableFault { reason: "its start has the wrong size" } }
+    if start[MIRROR_MARKS_AT..MIRROR_MARKS_AT + MIRROR_MARKS.len()] != MIRROR_MARKS { fail TableFault { reason: "it is another kind of catalogue" } }
+    if little(start, 53, 4) != chunk || little(start, 57, 4) != chunk * MIRROR_CELLS || little(start, 61, 4) != (chunk + 1) * MIRROR_CELLS - 1 { fail TableFault { reason: "it covers another part of the sky" } }
+    let last: u64 = 0
+    for i in 0..MIRROR_CELLS {
+        let count = little(start, MIRROR_HEAD_BYTES + i * MIRROR_ENTRY_BYTES, MIRROR_ENTRY_BYTES)
+        if count < last { fail TableFault { reason: "its index is out of order" } }
+        last = count
+    }
+    MirrorChunk { chunk, start: start.to_vec() }
+}
+
+pub fn MirrorChunk.stars_before(chunk: MirrorChunk, cell: u64) -> u64 {
+    if cell == 0 { 0 } else { little(chunk.start, MIRROR_HEAD_BYTES + (cell - 1) * MIRROR_ENTRY_BYTES, MIRROR_ENTRY_BYTES) }
+}
+
+pub fn MirrorChunk.span_of(chunk: MirrorChunk, tile: u64, level: u64) -> MirrorSpan {
+    let cells = 1u64 << (2 * (MIRROR_LEVEL - level))
+    let cell = tile * cells - chunk.chunk * MIRROR_CELLS
+    let first = chunk.stars_before(cell)
+    MirrorSpan { first, stars: chunk.stars_before(cell + cells) - first }
+}
+
+pub fn MirrorSpan.first_byte(span: MirrorSpan) -> u64 { MIRROR_START_BYTES + span.first * MIRROR_STAR_BYTES }
+
+pub fn rows_from_mirror(records: [u8], tile: u64, chunk: MirrorChunk, config: Config) -> Vec<Vec<u8>> fails { TableFault } {
+    let span = chunk.span_of(tile, config.tile_level)
+    if records.len() != span.stars * MIRROR_STAR_BYTES { fail TableFault { reason: "it ends before its last star" } }
+    let cells = 1u64 << (2 * (MIRROR_LEVEL - config.tile_level))
+    let outs: Vec<std.bytes.Bytes> = []
+    for _ in 0..config.band_edges_magnitude.len() { outs.push(std.bytes.Bytes.new()) }
+    for cell in tile * cells..(tile + 1) * cells {
+        let within = cell - chunk.chunk * MIRROR_CELLS
+        let first = chunk.stars_before(within)
+        for star in first..chunk.stars_before(within + 1) {
+            let at = (star - span.first) * MIRROR_STAR_BYTES
+            let ra = signed(records, at, 4) * DEGREES_IN_TURN / MIRROR_HALF_TURN
+            let dec = signed(records, at + 4, 4) * DEGREES_IN_TURN / MIRROR_HALF_TURN
+            if !(ra >= 0.0 && ra <= DEGREES_IN_TURN && dec.abs() <= DEGREES_IN_QUARTER) { fail TableFault { reason: "it holds a star outside the sky" } }
+            let magnitude = (signed(records, at + 12, 2) / MILLIMAGNITUDES).to_f32()
+            let scale = 10.0f64.pow(-signed(records, at + 14, 1))
+            for index in 0..config.band_edges_magnitude.len() {
+                let band = band_at(index, config)
+                if !(magnitude.to_f64() >= band.low && magnitude.to_f64() < band.high) { continue }
+                outs[index].push_u64_be(first_id_of(cell, MIRROR_LEVEL) + star - first + 1)
+                outs[index].push_u64_be(ra.to_bits())
+                outs[index].push_u64_be(dec.to_bits())
+                outs[index].push_u32_be(magnitude.to_bits())
+                for i in 0..SPECTRUM_POINTS {
+                    let half = f16.from_bits(little(records, at + MIRROR_FLUX_AT + 2 * (MIRROR_FIRST_SAMPLE + i * MIRROR_SAMPLE_STEP), 2).to_u16())
+                    outs[index].push_u32_be((half.to_f64() * scale).to_f32().to_bits())
+                }
+                for _ in 0..SPECTRUM_POINTS { outs[index].push_u32_be(std.f32.NAN.to_bits()) }
+            }
+        }
+    }
+    let bands: Vec<Vec<u8>> = []
+    for out in outs { bands.push(out.view_of().to_vec()) }
+    bands
+}

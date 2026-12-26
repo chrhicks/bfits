@@ -2,10 +2,12 @@ namespace bfits_spcc
 
 const STATUS_MARK: str = "bfits-status "
 const TYPE_MARK: str = "bfits-type "
+const RANGE_MARK: str = "bfits-range "
 const WAIT_MARK: str = "bfits-wait "
-const REPLY_NOTE: str = "%{stderr}\\nbfits-status %{http_code}\\nbfits-type %{content_type}\\nbfits-wait %header{retry-after}\\n"
+const REPLY_NOTE: str = "%{stderr}\\nbfits-status %{http_code}\\nbfits-type %{content_type}\\nbfits-wait %header{retry-after}\\nbfits-range %header{content-range}\\n"
 const TABLE_TYPE: str = "application/fits"
 const STATUS_DONE: u64 = 200
+const STATUS_PART: u64 = 206
 const STATUS_TOO_MANY: u64 = 429
 const STATUS_SERVER_FAULT: u64 = 500
 const CURL_TIMED_OUT: u8 = 28
@@ -14,8 +16,20 @@ const CURL_UNTRUSTED: [u8; 5] = [58, 60, 77, 83, 90]
 const CURL_PASSING: [u8; 11] = [5, 6, 7, 16, 18, 35, 52, 55, 56, 92, 95]
 const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000
 
+pub enum Wish {
+    Table { tiles: Vec<u64>, band: Band }
+    Piece { chunk: u64, first: u64, last: u64 }
+}
+
+pub fn Wish.provider(wish: Wish) -> Provider {
+    match wish {
+        .Table { .. } => .Gavo,
+        .Piece { .. } => .Zenodo,
+    }
+}
+
 pub enum Reply {
-    Table { file: Vec<u8> }
+    Arrived { file: Vec<u8> }
     Busy { reason: str, wait_seconds: Option<u64> }
     TimedOut
     Failed { reason: str }
@@ -28,30 +42,56 @@ pub fn query_text(tiles: [u64], band: Band, level: u64) -> str {
     "select s.source_id, g.ra, g.dec, g.phot_g_mean_mag, s.flux, s.flux_error from gdr3spec.spectra as s join gaia.dr3lite as g on s.source_id = g.source_id where (${std.text.join(ranges, " or ")}) and $limits"
 }
 
-pub fn curl_words(query: str, config: Config) -> Vec<str> {
+priv fn shared_words(seconds: u64, most_bytes: u64, config: Config) -> Vec<str> {
     [
         "-q", "--silent", "--globoff", "--proto", "=https", "--tlsv1.2", "--max-redirs", "0",
         "--user-agent", config.user_agent.clone(),
-        "--connect-timeout", "${config.connect_seconds}",
-        "--speed-limit", "1", "--speed-time", "${config.silent_seconds}",
-        "--max-time", "${config.total_seconds}",
-        "--max-filesize", "${config.max_reply_bytes}",
+        "--connect-timeout", "${std.num.min(config.connect_seconds, seconds)}",
+        "--speed-limit", "1", "--speed-time", "${std.num.min(config.silent_seconds, seconds)}",
+        "--max-time", "$seconds",
+        "--max-filesize", "$most_bytes",
         "--write-out", REPLY_NOTE,
-        "--data-urlencode", "REQUEST=doQuery",
-        "--data-urlencode", "LANG=ADQL",
-        "--data-urlencode", "FORMAT=fits",
-        "--data-urlencode", "MAXREC=${config.max_rows}",
-        "--data-urlencode", "QUERY=$query",
-        "--url", "https://${config.service_host}${config.service_path}",
     ]
 }
 
-pub fn ask_service(tiles: [u64], band: Band, config: Config) -> Reply needs { std.sys.Process } {
+pub fn curl_words(wish: Wish, seconds: u64, config: Config) -> Vec<str> {
+    let words = shared_words(seconds, most_bytes_for(wish, config), config)
+    let more: Vec<str> = match wish {
+        .Table { tiles, band } => [
+            "--data-urlencode", "REQUEST=doQuery",
+            "--data-urlencode", "LANG=ADQL",
+            "--data-urlencode", "FORMAT=fits",
+            "--data-urlencode", "MAXREC=${config.max_rows}",
+            "--data-urlencode", "QUERY=${query_text(tiles, band, config.tile_level)}",
+            "--url", "https://${config.service_host}${config.service_path}",
+        ],
+        .Piece { chunk, first, last } => ["--range", "$first-$last", "--url", "https://${config.mirror_host}${config.mirror_path}$chunk.dat"],
+    }
+    words.append_move(more)
+    words
+}
+
+priv fn most_bytes_for(wish: Wish, config: Config) -> u64 {
+    match wish {
+        .Table { .. } => config.max_reply_bytes,
+        .Piece { first, last, .. } => last - first + 1,
+    }
+}
+
+pub fn found_curl(config: Config) -> str needs { std.sys.Env, std.sys.Fs } {
+    if config.curl_program.contains("/") { return config.curl_program.clone() }
+    std.sys.which(config.curl_program, .BinaryOnly) ?? config.curl_fallback.clone()
+}
+
+pub fn ask_provider(wish: Wish, seconds_left: u64, config: Config) -> Reply needs { std.sys.Process } {
+    let host = wish.provider().host(config)
+    let seconds = std.num.min(config.total_seconds, seconds_left)
+    let most_bytes = most_bytes_for(wish, config)
     let command = std.sys.command(config.curl_program)
     for word in config.curl_first_words { std.sys.arg(mut command, word) }
-    for word in curl_words(query_text(tiles, band, config.tile_level), config) { std.sys.arg(mut command, word) }
-    std.sys.timeout(mut command, (config.total_seconds + config.curl_grace_seconds) * NANOSECONDS_PER_SECOND)
-    let ran = try std.sys.run_bytes(command, config.max_reply_bytes)
+    for word in curl_words(wish, seconds, config) { std.sys.arg(mut command, word) }
+    std.sys.timeout(mut command, (seconds + config.curl_grace_seconds) * NANOSECONDS_PER_SECOND)
+    let ran = try std.sys.run_bytes(command, most_bytes)
     let .Ok(output) = ran else { return .Failed("${config.curl_program} can't be started. Install curl, or use --offline with a filled cache") }
     if output.spawn.is_some() { return .Failed("${config.curl_program} can't be started. Install curl, or use --offline with a filled cache") }
     if output.timed_out { return .TimedOut }
@@ -59,27 +99,35 @@ pub fn ask_service(tiles: [u64], band: Band, config: Config) -> Reply needs { st
         .Code { code } => code,
         _ => return .Busy { reason: "the download was stopped", wait_seconds: .None },
     }
-    if code != 0 { return curl_fault(code, config) }
-    if output.truncated { return .Failed("the reply of ${config.service_host} is too large") }
+    if code != 0 { return curl_fault(code, host) }
+    if output.truncated { return .Failed("the reply of $host is too large") }
     let note = output.stderr.to_str() ?? ""
     let status = std.num.parse_u64(note_after(note, STATUS_MARK)) ?? 0
-    if status == STATUS_TOO_MANY || status >= STATUS_SERVER_FAULT { return .Busy { reason: "${config.service_host} answered with status $status", wait_seconds: (try std.num.parse_u64(note_after(note, WAIT_MARK))).ok() } }
-    if status != STATUS_DONE { return .Failed("${config.service_host} answered with status $status") }
-    let kind = std.text.ascii_lower_str(note_after(note, TYPE_MARK))
-    if kind != TABLE_TYPE && !kind.starts_with("$TABLE_TYPE;") { return .Failed("${config.service_host} did not answer with a table") }
-    .Table(output.stdout.clone())
+    if status == STATUS_TOO_MANY || status >= STATUS_SERVER_FAULT { return .Busy { reason: "$host answered with status $status", wait_seconds: (try std.num.parse_u64(note_after(note, WAIT_MARK))).ok() } }
+    match wish {
+        .Table { .. } => {
+            if status != STATUS_DONE { return .Failed("$host answered with status $status") }
+            let kind = std.text.ascii_lower_str(note_after(note, TYPE_MARK))
+            if kind != TABLE_TYPE && !kind.starts_with("$TABLE_TYPE;") { return .Failed("$host did not answer with a table") }
+        },
+        .Piece { first, last, .. } => {
+            if status != STATUS_PART { return .Failed("$host answered with status $status, not with a part of the file") }
+            if !std.text.ascii_lower_str(note_after(note, RANGE_MARK)).starts_with("bytes $first-$last/") || output.stdout.len() != most_bytes { return .Failed("$host answered with another part of the file") }
+        },
+    }
+    .Arrived(output.stdout.clone())
 }
 
-priv fn curl_fault(code: u8, config: Config) -> Reply {
+priv fn curl_fault(code: u8, host: str) -> Reply {
     if code == CURL_TIMED_OUT { return .TimedOut }
-    if code == CURL_TOO_LARGE { return .Failed("the reply of ${config.service_host} is too large") }
+    if code == CURL_TOO_LARGE { return .Failed("the reply of $host is too large") }
     for one in CURL_UNTRUSTED {
-        if one == code { return .Failed("the certificate of ${config.service_host} can't be checked (curl error $code)") }
+        if one == code { return .Failed("the certificate of $host can't be checked (curl error $code)") }
     }
     for one in CURL_PASSING {
-        if one == code { return .Busy { reason: "${config.service_host} can't be reached, or the connection broke (curl error $code)", wait_seconds: .None } }
+        if one == code { return .Busy { reason: "$host can't be reached, or the connection broke (curl error $code)", wait_seconds: .None } }
     }
-    .Failed("the request to ${config.service_host} failed (curl error $code)")
+    .Failed("the request to $host failed (curl error $code)")
 }
 
 priv fn note_after(note: str, mark: str) -> str {

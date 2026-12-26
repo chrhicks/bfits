@@ -1,0 +1,28 @@
+namespace bfits_spcc
+
+@derive(Copy, Eq)
+pub enum Provider {
+    Gavo
+    Zenodo
+}
+
+pub fn Provider.label(provider: Provider) -> str {
+    match provider {
+        .Gavo => "gavo-gdr3spec",
+        .Zenodo => "siril-xpsamp-zenodo",
+    }
+}
+
+pub fn Provider.folder(provider: Provider) -> str {
+    match provider {
+        .Gavo => "gavo",
+        .Zenodo => "zenodo",
+    }
+}
+
+pub fn Provider.host(provider: Provider, config: Config) -> str {
+    match provider {
+        .Gavo => config.service_host.clone(),
+        .Zenodo => config.mirror_host.clone(),
+    }
+}
