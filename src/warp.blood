@@ -366,3 +366,55 @@ priv fn Samples.at(s: Samples, wide: Weights, tall: Weights) -> simd<f32, 8> {
 @inline
 @overflow(wrap)
 priv fn Samples.between(s: Samples, right: simd<f32, 8>, down: simd<f32, 8>) -> simd<f32, 8> { mixed(s.b.b, s.b.c, s.c.b, s.c.c, right, down) }
+
+pub struct Veil {
+    priv area: bfits.cal.Area
+    priv covers: Vec<u8>
+}
+
+pub fn Veil.over(gaps: [u8], area: bfits.cal.Area, reach: u64) -> Veil {
+    let width = area.width()
+    let height = area.height()
+    let before = reach + KERNEL_AFTER.to_u64() + ROUNDING.to_u64()
+    let after = reach + KERNEL_BEFORE.to_u64() + ROUNDING.to_u64()
+    let wide = Vec.filled<u8>(width * height, 0)
+    let covers = Vec.filled<u8>(width * height, 0)
+    for y in 0..height {
+        let any = false
+        for x in 0..width {
+            if gaps[y * width + x] == bfits.cal.UNKNOWN {
+                std.slice.fill(mut wide[y * width + x - std.num.min(x, before)..y * width + std.num.min(x + after + 1, width)], 1)
+                any = true
+            }
+        }
+        if any {
+            for row in y - std.num.min(y, before)..std.num.min(y + after + 1, height) { join(wide[y * width..(y + 1) * width], mut covers[row * width..(row + 1) * width]) }
+        }
+    }
+    Veil { area, covers }
+}
+
+@overflow(wrap)
+priv fn join(more: [u8], mut all: [u8]) { for x in 0..all.len() { all[x] = all[x] | more[x] } }
+
+priv fn Veil.hides(veil: Veil, at: bfits.align.Point) -> bool {
+    let x = at.x.floor()
+    let y = at.y.floor()
+    if !(x >= veil.area.left.to_f64() && x < veil.area.right.to_f64() && y >= veil.area.top.to_f64() && y < veil.area.bottom.to_f64()) { return false }
+    veil.covers[(y.to_u64() - veil.area.top) * veil.area.width() + x.to_u64() - veil.area.left] != 0
+}
+
+pub fn Veil.draw(veil: Veil, map: bfits.align.Homography, tile: Tile, slot: Slot, span: Span, mut stacks: Vec<Vec<f32>>) -> u64 {
+    let hidden: u64 = 0
+    for y in tile.top..tile.bottom {
+        for x in tile.left..tile.right {
+            if veil.hides(map.apply(x.to_f64(), y.to_f64())) {
+                let block = (y - tile.top) * tile.blocks_across() + (x - tile.left) / bfits.winsor.LANES
+                let at = (block * slot.frames + slot.frame) * bfits.winsor.LANES + (x - tile.left) % bfits.winsor.LANES
+                if stacks[span.first][at] != bfits.winsor.ABSENT { hidden += 1 }
+                for colour in span.first..span.end { stacks[colour][at] = bfits.winsor.ABSENT }
+            }
+        }
+    }
+    hidden
+}

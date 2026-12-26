@@ -46,6 +46,7 @@ pub struct Session {
     pub canvas: bfits.live_accum.Canvas
     priv lead: Option<Lead>
     priv calibration: Calibration
+    priv calibrated: Vec<bfits.sets.Light>
     priv added: Set<str>
     priv excluded: Set<str>
     priv file: std.bytes.Bytes
@@ -129,6 +130,7 @@ pub fn Session.new(move settings: Settings, known: bfits.paths.Protected) -> Ses
         canvas: bfits.live_accum.Canvas { width: 0, height: 0, strips: [] },
         lead: .None,
         calibration: Calibration { opened: .None, library: bfits.sets.Library { darks: [], flats: [], offsets: [], offset: .None, notes: [] }, places: [], masters: uncalibrated(), dead: .None },
+        calibrated: [],
         added: Set.new(),
         excluded: Set.new(),
         file: std.bytes.Bytes.new(),
@@ -141,6 +143,7 @@ pub fn Session.reset(mut session: Session) needs { std.tasks.Tasks } {
     session.frames = 0
     session.left_out = 0
     session.exposures.clear()
+    session.calibrated.clear()
     session.added.clear()
     session.excluded.clear()
     session.view.forget()
@@ -210,6 +213,7 @@ priv fn Session.take(mut session: Session, path: str, mut added: Added) needs { 
         .Accepted => {
             session.frames += 1
             session.exposures.push(shot.labels.exposure)
+            if added.dark_group.is_some() { session.calibrated.push(bfits.sets.Light.of(shot, added.dark_group)) }
             session.added.insert(real)
             session.view.forget()
         }
@@ -221,6 +225,7 @@ priv fn Session.take(mut session: Session, path: str, mut added: Added) needs { 
 priv fn Session.mismatch(session: Session, shot: bfits.sets.Shot) -> Option<bfits.sets.Exclusion> {
     let .Some(lead) = session.lead else { return .None }
     if !bfits.sets.same_setup(lead.shot, shot) { return .Some(.DifferentSetup) }
+    if !bfits.sets.same_format(lead.shot, shot) { return .Some(.DifferentPixelFormat) }
     if lead.shot.labels.object != shot.labels.object { return .Some(.DifferentTarget) }
     if !session.settings.calibration.ignore_filter && lead.shot.labels.filter != shot.labels.filter { return .Some(.DifferentFilter) }
     .None
@@ -244,7 +249,7 @@ priv fn Session.measure(mut session: Session, shot: bfits.sets.Shot, mut added: 
     let before_sky = std.perf.now_ns()
     let tiles = session.calibration.ready(file, shot.header, dark, session.settings.hot, threads, mut added)
     let before_stars = std.perf.now_ns()
-    let catalogue = bfits.stars.find(file[shot.header.data_at..shot.header.data_at + shot.header.data_len], shot.header, session.settings.stars, threads)
+    let catalogue = bfits.floats.find(file[shot.header.data_at..shot.header.data_at + shot.header.data_len], shot.header, session.settings.stars, threads)
     let before_align = std.perf.now_ns()
     let stars = bfits.normal.without_vignetting(bfits.pose.brightest(catalogue), session.calibration.masters)
     let measured = bfits.transforms.Measured { stars: catalogue.stars.len(), hfd: catalogue.hfd, elongation: catalogue.elongation, votes: 0, pairs: 0, failure: .None, found: .None }
@@ -373,7 +378,12 @@ priv fn Calibration.ready(mut calibration: Calibration, file: [u8], header: bfit
 
 pub fn Session.is_empty(session: Session) -> bool { session.lead.is_none() }
 
-pub fn Session.notes(session: Session) -> Vec<str> { session.calibration.library.notes.clone() }
+pub fn Session.notes(session: Session) -> Vec<str> {
+    let library = session.calibration.library
+    let notes = bfits.sets.dark_notes(session.calibrated, library.darks, session.settings.calibration.temperature_tolerance)
+    for note in library.notes { notes.push(note.clone()) }
+    notes
+}
 
 pub fn Session.reference(session: Session) -> Option<bfits.sets.Shot> { if session.lead is .Some(lead) { .Some(lead.shot.clone()) } else { .None } }
 

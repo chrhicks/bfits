@@ -442,6 +442,8 @@ priv fn Top.saturation(top: Top, asked: f64) -> f64 {
     asked
 }
 
+pub fn clip_level(level: u16, count: u64, asked: f64) -> f64 { Top { level, count }.saturation(asked) }
+
 priv fn Top.gain(top: Top, bin: u64) -> u64 {
     if top.level > UNSCALED_TOPS[1] { return 1 }
     std.num.min(bin * bin, 65534 / std.num.max(top.level.to_u64(), 1u64))

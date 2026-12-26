@@ -47,10 +47,9 @@ priv fn mapped(path: str, job: Job) -> Product needs { std.sys.Fs, std.tasks.Tas
 
 pub fn process(file: [u8], job: Job, move watch: bfits.timing.Watch) -> Product needs { std.tasks.Tasks } fails { Failure } {
     let header = try { bfits.fits.parse(file)? } catch { refusal => fail Failure.Refused(refusal) }
-    let bin: Option<u64> = if job.preview is .Some(tone) { .Some(tone.bin) } else { .None }
-    let plan = bfits.sweep.Plan.of(header, bin, job.stats)
-    if plan.shrink && (plan.across() == 0 || plan.down() == 0) { fail Failure.TooSmall(plan.cell()) }
     let pixels = file[header.data_at..header.data_at + header.data_len]
+    if header.stored != .Integers { return process_floats(pixels, header, job, move watch)? }
+    let plan = plan_of(header, job, job.stats)?
     let bands = bfits.sweep.bands(plan, job.threads)
     bfits.sweep.run(pixels, plan, job.threads, mut bands)
     watch.lap("sweep")
@@ -71,11 +70,50 @@ pub fn process(file: [u8], job: Job, move watch: bfits.timing.Watch) -> Product 
         stats = .Some(bfits.report.Stats { catalogue, arcsec_per_pixel: header.arcsec_per_pixel, sky, noise })
     }
     let png: Option<Vec<u8>> = .None
+    if job.preview is .Some(tone) { png = .Some(draw(bands, plan, tone, header.bottom_up, job.threads, mut watch)?) }
+    Product { stats, png, watch }
+}
+
+priv fn plan_of(header: bfits.fits.Header, job: Job, count_levels: bool) -> bfits.sweep.Plan fails { Failure } {
+    let bin: Option<u64> = if job.preview is .Some(tone) { .Some(tone.bin) } else { .None }
+    let plan = bfits.sweep.Plan.of(header, bin, count_levels)
+    if plan.shrink && (plan.across() == 0 || plan.down() == 0) { fail Failure.TooSmall(plan.cell()) }
+    plan
+}
+
+priv fn draw(bands: [bfits.sweep.Band], plan: bfits.sweep.Plan, tone: bfits.preview.Tone, bottom_up: bool, threads: u64, mut watch: bfits.timing.Watch) -> Vec<u8> needs { std.tasks.Tasks } fails { Failure } {
+    let picture = bfits.preview.colour(bands, plan, tone, bottom_up, threads)
+    watch.lap("stretch")
+    let png = try { image.png_encode(picture)? } catch { _ => fail Failure.NotEncoded }
+    watch.lap("png")
+    png
+}
+
+priv fn process_floats(pixels: [u8], header: bfits.fits.Header, job: Job, move watch: bfits.timing.Watch) -> Product needs { std.tasks.Tasks } fails { Failure } {
+    let _ = plan_of(header, job, false)?
+    let view = bfits.floats.View.of(pixels, header, job.threads)
+    watch.lap("floats")
+    let stats: Option<bfits.report.Stats> = .None
+    if job.stats {
+        let ground = bfits.floats.ground(pixels, header, job.threads)
+        watch.lap("levels")
+        let catalogue: Option<bfits.stars.Catalogue> = .None
+        if job.stars is .Some(limits) {
+            if header.light {
+                catalogue = .Some(view.find(limits, job.threads))
+                watch.lap("stars")
+            }
+        }
+        let fine = bfits.report.Fine { sky: ground.sky, noise: ground.noise, unit: header.unit().to_f64(), decimals: bfits.floats.decimals(ground.noise) }
+        stats = .Some(bfits.report.Stats { catalogue, arcsec_per_pixel: header.arcsec_per_pixel, sky: ground.sky.to_u64(), noise: ground.noise, fine: .Some(fine) })
+    }
+    let png: Option<Vec<u8>> = .None
     if job.preview is .Some(tone) {
-        let picture = bfits.preview.colour(bands, plan, tone, header.bottom_up, job.threads)
-        watch.lap("stretch")
-        png = .Some(try { image.png_encode(picture)? } catch { _ => fail Failure.NotEncoded })
-        watch.lap("png")
+        let plan = plan_of(view.header, job, false)?
+        let bands = bfits.sweep.bands(plan, job.threads)
+        bfits.sweep.run(view.pixels, plan, job.threads, mut bands)
+        watch.lap("sweep")
+        png = .Some(draw(bands, plan, tone, header.bottom_up, job.threads, mut watch)?)
     }
     Product { stats, png, watch }
 }

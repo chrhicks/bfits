@@ -1,0 +1,289 @@
+namespace bfits.floats
+
+const TILE: u64 = 64
+const SITE_SAMPLES: u64 = 16384
+const FEWEST_LOCAL: u64 = 64
+const LOWEST_SHARE: u64 = 1000
+const ROOM_BELOW: f64 = 8.0
+const STEPS_PER_SIGMA: f64 = 4.0
+const FULL_SCALE: f64 = 65535.0
+const STAR_REACH: u64 = 5
+const FOUR_DIGITS: f64 = 1000.0
+const MOST_DECIMALS: u8 = 8
+const QUIET: [f32; 8] = [0.157, -0.887, 1.534, -0.157, 0.489, -1.534, 0.887, -0.489]
+
+@derive(Copy)
+struct Site { median: f32, noise: f32, low: f32 }
+
+@derive(Copy)
+pub struct Reading { pub gain: f64, pub lift: f64 }
+
+pub struct View {
+    pub pixels: Vec<u8>
+    pub header: bfits.fits.Header
+    pub reading: Reading
+    priv missing: bfits.plane.Mask
+    priv clipped: u64
+    priv largest: f64
+}
+
+pub fn View.of(pixels: [u8], header: bfits.fits.Header, threads: u64) -> View needs { std.tasks.Tasks } {
+    let sites: [Option<Site>; 4] = [.None; 4]
+    for site in 0u64..4 { sites[site] = sampled(pixels, header, site) }
+    let reading = Reading.of(sites, (header.largest * header.unit()).to_f64())
+    let missing = if !header.has_missing { bfits.plane.nothing_hidden() } else { gaps(pixels, header, threads) }
+    View {
+        pixels: levels(pixels, header, sites, reading, threads),
+        header: bfits.fits.Header { data_at: 0, data_len: header.data_len / 2, samples: .Unsigned, stored: .Integers, has_missing: false, ..header },
+        reading,
+        missing,
+        largest: (header.largest * header.unit()).to_f64(),
+        clipped: if reading.is_plain() { 0 } else { at_the_top(pixels, header, threads) },
+    }
+}
+
+@inline
+priv fn value(pixels: [u8], i: u64) -> f32 { std.f32.from_bits(bfits.fits.float_bits(pixels, i)) }
+
+priv fn has_common_factor(a: u64, b: u64) -> bool {
+    let large = a
+    let small = b
+    while small != 0 {
+        let left = large % small
+        large = small
+        small = left
+    }
+    large != 1
+}
+
+priv fn sampled(pixels: [u8], header: bfits.fits.Header, site: u64) -> Option<Site> {
+    let across = (header.width + 1 - site % 2) / 2
+    let down = (header.height + 1 - site / 2) / 2
+    if across == 0 || down == 0 { return .None }
+    let every = bfits.sweep.share(across * down, SITE_SAMPLES)
+    while every > 1 && has_common_factor(every, across) { every += 1 }
+    let unit = header.unit()
+    let values: Vec<f32> = []
+    let steps: Vec<f32> = []
+    let cell: u64 = 0
+    while cell < across * down {
+        let x = cell % across
+        let at = (cell / across * 2 + site / 2) * header.width + x * 2 + site % 2
+        let here = value(pixels, at) * unit
+        if here.is_finite() {
+            values.push(here)
+            if x + 1 < across {
+                let step = value(pixels, at + 2) * unit - here
+                if step.is_finite() { steps.push(step.abs()) }
+            }
+        }
+        cell += every
+    }
+    if values.is_empty() { return .None }
+    let count = values.len()
+    let low = bfits.normal.select(mut values, count / LOWEST_SHARE)
+    let median = bfits.normal.select(mut values, count / 2)
+    let pairs = steps.len()
+    let noise = if pairs == 0 { 0.0 } else { (bfits.levels.SIGMA_PER_MAD * bfits.normal.select(mut steps, pairs / 2).to_f64() / 2.0f64.sqrt()).to_f32() }
+    .Some(Site { median, noise, low })
+}
+
+priv fn Reading.of(sites: [Option<Site>; 4], largest: f64) -> Reading {
+    let lowest: f64 = 0.0
+    let quietest = std.f64.INFINITY
+    for site in sites {
+        if site is .Some(one) {
+            lowest = std.f64.min(lowest, one.low.to_f64() - ROOM_BELOW * one.noise.to_f64())
+            if one.noise > 0.0 { quietest = std.f64.min(quietest, one.noise.to_f64()) }
+        }
+    }
+    let span = std.f64.min(largest, FULL_SCALE) - lowest
+    let wanted = std.f64.max(STEPS_PER_SIGMA / quietest, 1.0)
+    let gain = if span <= 0.0 || wanted == 1.0 && span <= FULL_SCALE { 1.0 } else { std.f64.min(wanted, (FULL_SCALE - 1.0) / span) }
+    Reading { gain, lift: -lowest * gain }
+}
+
+priv fn Reading.is_plain(reading: Reading) -> bool { reading.gain == 1.0 && reading.lift == 0.0 }
+
+priv fn levels(pixels: [u8], header: bfits.fits.Header, sites: [Option<Site>; 4], reading: Reading, threads: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let width = header.width
+    let out = Vec.filled<u8>(width * header.height * 2, 0)
+    let gain = (header.unit().to_f64() * reading.gain).to_f32()
+    let lift = (reading.lift + 0.5).to_f32()
+    let rows = bfits.sweep.share(bfits.sweep.share(header.height, TILE), threads) * TILE
+    std.tasks.par_for_chunks_mut(mut out, rows * width * 2) { index, mut piece =>
+        let first = index * rows
+        read_levels(pixels[first * width * 4..first * width * 4 + piece.len() * 2], gain, lift, mut piece)
+        if header.has_missing {
+            let local: Vec<f32> = []
+            let top: u64 = 0
+            while top * width * 2 < piece.len() {
+                let bottom = std.num.min(top + TILE, piece.len() / (width * 2))
+                let left: u64 = 0
+                while left < width {
+                    let area = bfits.cal.Area { left, top: first + top, right: std.num.min(left + TILE, width), bottom: first + bottom }
+                    fill_tile(pixels, header, sites, area, reading, first, mut local, mut piece)
+                    left += TILE
+                }
+                top = bottom
+            }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn read_levels(pixels: [u8], gain: f32, lift: f32, mut out: [u8]) {
+    for i in 0..out.len() / 2 {
+        let level = std.f32.min(std.f32.max(value(pixels, i) * gain + lift, 0.0), 65535.0).to_i32().to_u16() ^ 0x8000
+        out[2 * i] = (level >> 8).to_u8()
+        out[2 * i + 1] = level.to_u8()
+    }
+}
+
+priv fn fill_tile(pixels: [u8], header: bfits.fits.Header, sites: [Option<Site>; 4], area: bfits.cal.Area, reading: Reading, first: u64, mut local: Vec<f32>, mut out: [u8]) {
+    for site in 0u64..4 {
+        local.clear()
+        let absent = false
+        let start_x = area.left + (site + area.left) % 2
+        let start_y = area.top + (site / 2 + area.top) % 2
+        let y = start_y
+        while y < area.bottom {
+            let x = start_x
+            while x < area.right {
+                let here = value(pixels, y * header.width + x)
+                if here.is_finite() { local.push(here * header.unit()) } else { absent = true }
+                x += 2
+            }
+            y += 2
+        }
+        if !absent { continue }
+        let usual = sites[site] ?? Site { median: 0.0, noise: 0.0, low: 0.0 }
+        let count = local.len()
+        let sky = if count >= FEWEST_LOCAL { bfits.normal.select(mut local, count / 2) } else { usual.median }
+        y = start_y
+        while y < area.bottom {
+            let x = start_x
+            while x < area.right {
+                if !value(pixels, y * header.width + x).is_finite() {
+                    let quiet = sky + usual.noise * QUIET[(x / 2 * 3 + y / 2 * 5) % 8]
+                    let level = std.f64.clamp(quiet.to_f64() * reading.gain + reading.lift + 0.5, 0.0, FULL_SCALE).to_u16() ^ 0x8000
+                    let at = ((y - first) * header.width + x) * 2
+                    out[at] = (level >> 8).to_u8()
+                    out[at + 1] = (level & 255).to_u8()
+                }
+                x += 2
+            }
+            y += 2
+        }
+    }
+}
+
+priv fn gaps(pixels: [u8], header: bfits.fits.Header, threads: u64) -> bfits.plane.Mask needs { std.tasks.Tasks } {
+    let mask = bfits.plane.Mask.new(header.width, header.height)
+    let words = mask.words
+    let rows = bfits.sweep.share(header.height, threads)
+    std.tasks.par_for_chunks_mut(mut mask.bits, rows * words) { index, mut piece =>
+        for row in 0..piece.len() / words {
+            let from = (index * rows + row) * header.width
+            for x in 0..header.width {
+                if !value(pixels, from + x).is_finite() { piece[row * words + x / 64] = piece[row * words + x / 64] | 1 << (x % 64) }
+            }
+        }
+    }
+    mask
+}
+
+priv fn at_the_top(pixels: [u8], header: bfits.fits.Header, threads: u64) -> u64 needs { std.tasks.Tasks } {
+    let pieces = std.num.min(threads, header.height)
+    let counts = std.tasks.for_n_bounded(pieces, pieces) { i =>
+        let count: u64 = 0
+        for at in header.height * i / pieces * header.width..header.height * (i + 1) / pieces * header.width {
+            if value(pixels, at) == header.largest { count += 1 }
+        }
+        count
+    }
+    let total: u64 = 0
+    for count in counts { total += count }
+    total
+}
+
+priv fn View.saturation(view: View, asked: f64) -> f64 {
+    if view.reading.is_plain() { return asked }
+    let largest = view.largest
+    let own = if largest >= 1.0 && largest == largest.floor() { bfits.stars.clip_level(std.f64.min(largest, FULL_SCALE).to_u16(), view.clipped, asked) } else { asked }
+    if largest < own { FULL_SCALE } else { std.f64.clamp(own * view.reading.gain + view.reading.lift, 1.0, FULL_SCALE) }
+}
+
+pub fn View.find(view: View, limits: bfits.stars.Limits, threads: u64) -> bfits.stars.Catalogue needs { std.tasks.Tasks } {
+    let found = bfits.stars.find(view.pixels, view.header, bfits.stars.Limits { saturation: view.saturation(limits.saturation), ..limits }, threads)
+    if view.reading.gain == 1.0 && view.missing.bits.is_empty() { return found }
+    let from = found.stars.view_of()
+    let kept = bfits.stars.Star.SoA.new()
+    for i in 0..found.stars.len() {
+        if !view.has_gap_near(from.x[i], from.y[i]) {
+            kept.push(bfits.stars.Star { snr: from.snr[i], x: from.x[i], y: from.y[i], flux: from.flux[i] / view.reading.gain, hfd: from.hfd[i], elongation: from.elongation[i] })
+        }
+    }
+    bfits.stars.catalogue(move kept, limits.max_shaped)
+}
+
+priv fn View.has_gap_near(view: View, x: f64, y: f64) -> bool {
+    if view.missing.bits.is_empty() { return false }
+    let column = (x + 0.5).to_u64()
+    let row = (y + 0.5).to_u64()
+    for near_y in row - std.num.min(row, STAR_REACH)..std.num.min(row + STAR_REACH + 1, view.header.height) {
+        for near_x in column - std.num.min(column, STAR_REACH)..std.num.min(column + STAR_REACH + 1, view.header.width) {
+            if view.missing.has(near_x, near_y) { return true }
+        }
+    }
+    false
+}
+
+pub fn find(pixels: [u8], header: bfits.fits.Header, limits: bfits.stars.Limits, threads: u64) -> bfits.stars.Catalogue needs { std.tasks.Tasks } {
+    if header.stored == .Integers { return bfits.stars.find(pixels, header, limits, threads) }
+    View.of(pixels, header, threads).find(limits, threads)
+}
+
+pub fn bytes(header: bfits.fits.Header) -> u64 {
+    if header.stored == .Integers { return 0 }
+    header.width * header.height * 2 + ((header.width - 1) / 64 + 1) * header.height * 8
+}
+
+@derive(Copy)
+pub struct Ground { pub sky: f64, pub noise: f64 }
+
+pub fn ground(pixels: [u8], header: bfits.fits.Header, threads: u64) -> Ground needs { std.tasks.Tasks } {
+    let plane = bfits.plane.Plane { width: header.width, height: header.height, parts: std.tasks.for_n_bounded(bfits.plane.part_count(header.height), threads) { part =>
+        let from = part * bfits.plane.PART_ROWS * header.width
+        [present(value(pixels, from + i)) for i in 0..bfits.plane.part_rows(header.height, part) * header.width]
+    } }
+    let hidden = if !header.has_missing { bfits.plane.nothing_hidden() } else { gaps(pixels, header, threads) }
+    let sky = plane.median(hidden, bfits.plane.Pick { sites: bfits.plane.EVERY_SITE, about: .None }, threads) ?? 0.0
+    if header.sensor == .Mono { return Ground { sky, noise: plane.level(hidden, bfits.plane.EVERY_SITE, threads).sigma } }
+    let spreads = [plane.level(if !header.has_missing { bfits.plane.nothing_hidden() } else { all_but(hidden, site) }, 1 << site, threads).sigma for site in 0u64..4]
+    std.slice.sort_f64(mut spreads)
+    Ground { sky, noise: (spreads[1] + spreads[2]) / 2.0 }
+}
+
+@inline
+priv fn present(value: f32) -> f32 { if value.is_finite() { value } else { 0.0 } }
+
+priv fn all_but(hidden: bfits.plane.Mask, site: u64) -> bfits.plane.Mask {
+    let mask = hidden.clone()
+    let others: u64 = if site % 2 == 0 { 0xaaaaaaaaaaaaaaaa } else { 0x5555555555555555 }
+    for i in 0..mask.bits.len() {
+        mask.bits[i] = if i / mask.words % 2 == site / 2 { mask.bits[i] | others } else { 0xffffffffffffffff }
+    }
+    mask
+}
+
+pub fn decimals(noise: f64) -> u8 {
+    let places: u8 = 1
+    let scaled = noise * 10.0
+    while places < MOST_DECIMALS && scaled < FOUR_DIGITS {
+        places += 1
+        scaled *= 10.0
+    }
+    places
+}

@@ -67,7 +67,7 @@ priv fn Need.finding(need: Need, files: u64, threads: u64) -> u64 {
     let mesh = HISTOGRAM + 2 * bfits.mesh.TILE * need.header.width
     let window = FINDER_ROWS * need.header.width * 4
     let kept = bfits.pose.KEPT_STARS * STAR + bfits.normal.tile_count(need.header.width, need.header.height) * SKY_TILE
-    with_retained(need.masters() + threads * std.num.max(mesh, window) + files * STARS_IN_FLIGHT + need.lights * kept + (threads + 1) * TRIANGLES)
+    with_retained(need.masters() + threads * std.num.max(mesh, window) + files * STARS_IN_FLIGHT + need.lights * kept + (threads + 1) * TRIANGLES + files * bfits.floats.bytes(need.header))
 }
 
 priv fn Need.stacking(need: Need, tile_rows: u64, workers: u64) -> u64 {

@@ -5,6 +5,15 @@ pub struct Stats {
     pub arcsec_per_pixel: Option<f64>
     pub sky: u64
     pub noise: f64
+    pub fine: Option<Fine> = .None
+}
+
+@derive(Copy)
+pub struct Fine {
+    pub sky: f64
+    pub noise: f64
+    pub unit: f64
+    pub decimals: u8
 }
 
 pub fn number(x: f64, decimals: u8) -> str {
@@ -41,11 +50,19 @@ pub fn json(stats: Stats, list_stars: bool) -> str fails { std.json.Bad } {
             w.field_u64("shapedStars", 0)
         }
     }
-    w.field_u64("sky", stats.sky)
-    w.field_raw("noise", number(stats.noise, 1))?
+    match stats.fine {
+        .Some(fine) => {
+            w.field_raw("sky", number(fine.sky, fine.decimals))?
+            w.field_raw("noise", number(fine.noise, fine.decimals))?
+        }
+        .None => {
+            w.field_u64("sky", stats.sky)
+            w.field_raw("noise", number(stats.noise, 1))?
+        }
+    }
     if list_stars {
         match stats.catalogue {
-            .Some(found) => star_list(mut w, found)?,
+            .Some(found) => star_list(mut w, found, stats.fine)?,
             .None => w.field_null("starList"),
         }
     }
@@ -53,7 +70,7 @@ pub fn json(stats: Stats, list_stars: bool) -> str fails { std.json.Bad } {
     std.json.Writer.finish(move w)
 }
 
-priv fn star_list(mut w: std.json.Writer, found: bfits.stars.Catalogue) fails { std.json.Bad } {
+priv fn star_list(mut w: std.json.Writer, found: bfits.stars.Catalogue, fine: Option<Fine>) fails { std.json.Bad } {
     let stars = found.stars.view_of()
     w.key("starList")
     w.begin_array()
@@ -61,7 +78,7 @@ priv fn star_list(mut w: std.json.Writer, found: bfits.stars.Catalogue) fails { 
         w.begin_object()
         w.field_raw("x", number(stars.x[i], 2))?
         w.field_raw("y", number(stars.y[i], 2))?
-        w.field_raw("flux", number(stars.flux[i], 0))?
+        w.field_raw("flux", if fine is .Some(own) { number(stars.flux[i] / own.unit, own.decimals) } else { number(stars.flux[i], 0) })?
         w.field_raw("snr", number(stars.snr[i], 1))?
         w.field_raw("hfd", number(stars.hfd[i], 2))?
         field_number(mut w, "elongation", stars.elongation[i], 2)?
