@@ -76,9 +76,10 @@ priv fn pedestal_level(cards: [bfits_bg.Card]) -> f64 {
     if level.is_finite() { level } else { 0.0 }
 }
 
-priv fn calibrate(options: Spcc, config: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Refusal, bfits_bg.Refusal, NoAnswer, NoPosition, NetworkFault, bfits_solve.CatalogueError, std.sys.IoError, std.os.Errno } {
+priv fn calibrate(options: Spcc, base: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Refusal, bfits_bg.Refusal, NoAnswer, NoPosition, NetworkFault, bfits_solve.CatalogueError, std.sys.IoError, std.os.Errno } {
     let started = std.sys.Clock.now()
     let job = job_from(options)?
+    let config = Config { network_seconds: network_seconds(options, base)?, curl_program: found_curl(base), ..base.clone() }
     let map = std.sys.Fs.mmap_ro_os(job.input)?
     defer std.ReadMap.close(move map)?
     let file = map.view_of()
@@ -89,9 +90,9 @@ priv fn calibrate(options: Spcc, config: Config) -> u8 needs { std.sys.Fs, std.s
     let cache = cache_folder(options)?
     let catalogue = catalogue_folder(options)?
     let folders: Vec<ProtectedFolder> = [ProtectedFolder { label: "curve folder", path: curves }]
-    for path in cache_folders(cache, config.tile_level) { folders.push(ProtectedFolder { label: "star cache", path: path.clone() }) }
+    for path in cache_folders(cache, config) { folders.push(ProtectedFolder { label: "star cache", path: path.clone() }) }
     if catalogue is .Some(folder) { folders.push(ProtectedFolder { label: "catalogue folder", path: folder.clone() }) }
-    let places = guard_paths(job, options, folders, tile_folder(cache, config.tile_level))?
+    let places = guard_paths(job, options, folders, tile_folders(cache, config))?
     let warnings: Vec<Warning> = optics.warnings.clone()
     if filter_card_warning(options, header.cards) is .Some(warning) { warnings.push(warning) }
     if file.len() - (frame.data_at + frame.data_bytes()) >= bfits_bg.BLOCK_BYTES { say("only the first image of the file is read") }
@@ -104,6 +105,7 @@ priv fn calibrate(options: Spcc, config: Config) -> u8 needs { std.sys.Fs, std.s
     let placed = std.sys.Clock.now()
     let haul = gather_stars(sky_map, StarSource { cache, is_offline: options.offline, kept: places.kept.clone() }, config)?
     if !haul.is_cache_writable { warnings.push(Warning { code: .CacheNotWritable, text: "the star cache can't be written, so the next run has to download the spectra again" }) }
+    if haul.fallback_reason is .Some(reason) { warnings.push(Warning { code: .StarSourceFallback, text: "the star spectra came from ${haul.provider.host(config)}, because $reason" }) }
     let gathered = std.sys.Clock.now()
     let coverage = bfits_bg.find_coverage(file, frame, bfits_bg.Config {}, workers.effective)
     let scene = Scene { frame, coverage, full_scale: largest_value(file, frame, config, workers.effective) }
@@ -136,7 +138,7 @@ priv fn calibrate(options: Spcc, config: Config) -> u8 needs { std.sys.Fs, std.s
         is_solved: options.solve,
         projection: sky_map.projection.clone(),
         arcseconds_per_pixel: sky_map.arcseconds_per_pixel(),
-        gaia: GaiaSummary { tiles: haul.tiles, from_cache: haul.from_cache, fetched: haul.fetched, bytes_fetched: haul.bytes_fetched, magnitude_limit: haul.magnitude_limit, stars: haul.list.stars.len(), stars_dropped: haul.list.dropped },
+        gaia: GaiaSummary { provider: haul.provider, fallback_reason: haul.fallback_reason.clone(), tiles: haul.tiles, bands: haul.bands, requests: haul.requests, from_cache: haul.from_cache, fetched: haul.fetched, bytes_fetched: haul.bytes_fetched, magnitude_limit: haul.magnitude_limit, stars: haul.list.stars.len(), stars_dropped: haul.list.dropped },
         selection,
         red,
         blue,
@@ -171,6 +173,7 @@ priv fn print_summary(finding: Finding) needs { std.sys.Stdio } fails { std.sys.
     let sky = if finding.is_neutralized { "moved red ${signed_level(finding.recipe.offset(0))}, blue ${signed_level(finding.recipe.offset(2))}" } else { "left alone" }
     let text = "white      ${finding.optics.white}\n"
     text.push("stars      ${finding.selection.used.len()} used of ${finding.selection.in_picture} in the picture\n")
+    text.push("spectra    ${finding.gaia.provider.host(finding.config)}${if finding.gaia.requests == 0 { ", from the star cache" } else { "" }}\n")
     text.push("gains      red ${gain_text(finding.recipe.gains[0])}   green 1   blue ${gain_text(finding.recipe.gains[2])}\n")
     text.push("sky        $sky\n")
     text.push("scatter    red/green ${std.text.fmt_f64_fixed(finding.red.scatter_magnitudes, SCATTER_DECIMALS)} mag, blue/green ${std.text.fmt_f64_fixed(finding.blue.scatter_magnitudes, SCATTER_DECIMALS)} mag\n")

@@ -14,7 +14,7 @@ priv fn setting(base: str, shot: Shot) -> Setting needs { std.sys.Fs } fails { R
 
 priv fn few() -> Config { Config { target_stars: 10 } }
 
-priv fn gathered(base: str, map: SkyMap, config: Config) -> Haul needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { NetworkFault } {
+priv fn gathered(base: str, map: SkyMap, config: Config) -> Haul needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { NetworkFault } {
     provide { std.sys.Stdio.Null } {
         gather_stars(map, StarSource { cache: "$base/cache", is_offline: false, kept: [] }, config) catch {
             NetworkFault { reason } => fail NetworkFault { reason },
@@ -31,7 +31,7 @@ priv fn asked_words(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoErr
 }
 
 test "a second run asks nobody" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -42,8 +42,8 @@ test "a second run asks nobody" {
         let second = gathered(base, made.map, config)?
         assert second.fetched == 0 && second.from_cache == 1 && second.list.stars.len() == 150 && calls_to(base) == 1
         for i in 0..150 { assert first.list.stars[i].id == second.list.stars[i].id && first.list.stars[i].flux == second.list.stars[i].flux }
-        let file = std.sys.Fs.read("${tile_folder("$base/cache", 5)}/${tile_name(tiles_of(made.map, config)[0], band_at(0, config))}")?
-        assert tile_rows(file, tiles_of(made.map, config)[0], band_at(0, config), config)? == made.rows
+        let file = std.sys.Fs.read("${tile_folder("$base/cache", .Gavo, 5)}/${tile_name(tiles_of(made.map, config)[0], band_at(0, config))}")?
+        assert tile_rows(file, .Gavo, tiles_of(made.map, config)[0], band_at(0, config), config)? == made.rows
     }
 }
 
@@ -60,7 +60,7 @@ test "the request holds one plain name, no settings file, no redirects and nothi
         assert answer.code == 0
         let words = asked_words(base)?
         assert words.starts_with("-q\n")
-        assert words.contains("\n--user-agent\nbfits/0.7\n") && words.split("--user-agent").len() == 2
+        assert words.contains("\n--user-agent\nbfits/0.8\n") && words.split("--user-agent").len() == 2
         assert words.contains("\n--proto\n=https\n") && words.contains("\n--max-redirs\n0\n") && words.contains("\n--url\nhttps://dc.g-vo.org/tap/sync\n")
         for banned in ["\n-L\n", "\n--location", "\n-k\n", "\n--insecure", "\n-H\n", "\n--header", "\n--referer", "\n--cookie", "\n--user\n", "\n-x\n", "Planted", "33.45", "in.fits", "149.1", "20.7", base.clone()] { assert !words.contains(banned) }
         let tile = tiles_of(shot_map(Shot {})?, config)[0]
@@ -69,7 +69,7 @@ test "the request holds one plain name, no settings file, no redirects and nothi
 }
 
 test "a 429 is waited out as long as the service asks, and then the run goes on" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -93,7 +93,7 @@ test "a 429 is waited out as long as the service asks, and then the run goes on"
 }
 
 test "a 429 without a time to wait uses growing pauses of its own" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -130,7 +130,7 @@ test "a service that keeps refusing ends the run with a clear message and no fil
 }
 
 test "a download that breaks off leaves the cache clean and is tried again" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -144,7 +144,7 @@ test "a download that breaks off leaves the cache clean and is tried again" {
         std.sys.Fs.remove("$base/calls")?
         let healed = Config { target_stars: 10, ..fake_service(base, "if [ $$call -lt 2 ]; then head -c 9000 \"$$base/table.fits\"; exit 18; fi; table \"$$base/table.fits\"")? }
         assert gathered(base, made.map, healed)?.list.stars.len() == 150
-        assert files_in(tile_folder("$base/cache", 5)).len() == 1
+        assert files_in(tile_folder("$base/cache", .Gavo, 5)).len() == 1
     }
 }
 
@@ -166,13 +166,13 @@ test "runs that overlap on an empty cache all finish and leave one whole tile" {
         for count in counts { assert count == 150 }
         assert calls_to(base) == 4
         let tile = tiles_of(made.map, config)[0]
-        assert files_in(tile_folder("$base/cache", 5)) == [tile_name(tile, band_at(0, config))]
-        assert read_tile("$base/cache", tile, band_at(0, config), config) == Option.Some(made.rows.clone())
+        assert files_in(tile_folder("$base/cache", .Gavo, 5)) == [tile_name(tile, band_at(0, config))]
+        assert read_tile("$base/cache", .Gavo, tile, band_at(0, config), config) == Option.Some(made.rows.clone())
     }
 }
 
 test "after two timeouts, or a full table, the sky tiles are asked for in halves" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -215,7 +215,7 @@ test "offline never starts curl" {
 }
 
 test "damaged tiles count as missing and are replaced" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -223,22 +223,22 @@ test "damaged tiles count as missing and are replaced" {
         let config = Config { target_stars: 10, ..fake_service(base, "table \"$$base/table.fits\"")? }
         let band = band_at(0, config)
         let tile = tiles_of(made.map, config)[0]
-        let path = "${tile_folder("$base/cache", 5)}/${tile_name(tile, band)}"
-        assert store_tile("$base/cache", tile, band, made.rows, [], config)?
+        let path = "${tile_folder("$base/cache", .Gavo, 5)}/${tile_name(tile, band)}"
+        assert store_tile("$base/cache", .Gavo, tile, band, made.rows, [], config)?
         let good = std.sys.Fs.read(path)?
         let flipped = good.clone()
         flipped[good.len() / 2] = flipped[good.len() / 2] ^ 1
-        let other = tile_file(tile + 1, band, [], config).view_of().to_vec()
+        let other = tile_file(.Gavo, tile + 1, band, [], config).view_of().to_vec()
         for bad in [good[0..good.len() - 2880].to_vec(), flipped, other, Vec.new<u8>()] {
             std.sys.Fs.write(path, bad)?
-            assert read_tile("$base/cache", tile, band, config).is_none()
+            assert read_tile("$base/cache", .Gavo, tile, band, config).is_none()
             assert gathered(base, made.map, config)?.fetched == 1
             assert std.sys.Fs.read(path)? == good
         }
         std.sys.Fs.write("$base/elsewhere.fits", good)?
         std.sys.Fs.remove(path)?
         std.sys.Fs.symlink("$base/elsewhere.fits", path)?
-        assert read_tile("$base/cache", tile, band, config).is_none()
+        assert read_tile("$base/cache", .Gavo, tile, band, config).is_none()
     }
 }
 
@@ -259,21 +259,21 @@ test "a cache that can't be written gives a warning, not a failure" {
 }
 
 test "old leftovers are removed and young ones stay" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
         let config = few()
         let band = band_at(0, config)
-        let place = tile_folder("$base/cache", 5)
+        let place = tile_folder("$base/cache", .Gavo, 5)
         std.sys.Fs.make_dir_all(place)?
         let name = tile_name(42, band)
         for one in [".$name.blood-tmp-1-2", "notes.txt"] { std.sys.Fs.write("$place/$one", std.bytes.of_str("x"))? }
-        assert store_tile("$base/cache", 42, band, [], [], config)?
+        assert store_tile("$base/cache", .Gavo, 42, band, [], [], config)?
         assert files_in(place) == [".$name.blood-tmp-1-2", name.clone(), "notes.txt"]
-        assert store_tile("$base/cache", 42, band, [], [], Config { stale_temporary_hours: -1 })?
+        assert store_tile("$base/cache", .Gavo, 42, band, [], [], Config { stale_temporary_hours: -1 })?
         assert files_in(place) == [name.clone(), "notes.txt"]
-        assert read_tile("$base/cache", 42, band, config) == Option.Some(Vec.new<u8>())
+        assert read_tile("$base/cache", .Gavo, 42, band, config) == Option.Some(Vec.new<u8>())
     }
 }
 
@@ -301,4 +301,178 @@ test "tables with wrong stars or columns are refused" {
     let broken = star_row(id, 1.0, 2.0, 12.0, Vec.filled<f64>(41, std.f64.NAN))
     for rows in [good, dark, broken] { read_stars(rows, mut list) }
     assert list.stars.len() == 1 && list.dropped == 2
+}
+
+priv fn mirror_case(base: str, gavo: str) -> Config needs { std.sys.Fs } fails { Refusal, bfits_bg.Refusal, std.sys.IoError } {
+    let stars = made_stars(Shot {})?
+    std.sys.Fs.write("$base/mirror.dat", mirror_file(stars, chunk_of(tiles_of(shot_map(Shot {})?, Config {})[0], 5)))?
+    Config { target_stars: 10, providers: [.Gavo, .Zenodo], ..fake_service(base, "case \"$$*\" in *zenodo.org*) piece \"$$@\";; *) $gavo;; esac")? }
+}
+
+test "when GAVO fails the spectra come from Zenodo, are named, and are kept in the same kind of tiles" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot {})?
+        std.sys.Fs.remove_tree("$base/cache")?
+        let config = mirror_case(base, "exit 7")?
+        let answer = answer_with(made_words(base, ["-o", "$base/out.fits", "--json", "$base/out.json"]), config)?
+        assert answer.code == 0 && calls_to(base) == 5
+        assert answer.err.contains("Getting the star spectra from zenodo.org instead") && answer.err.contains("got star spectra from zenodo.org: 1 sky tiles, 1 brightness bands, 5 requests, 0.2 MB")
+        assert answer.out.contains("spectra    zenodo.org\n")
+        let report = report_in(std.sys.Fs.read_text("$base/out.json")?)?
+        let gaia = report.get("gaia")?
+        assert gaia.get("source")?.as_str() == Option.Some("siril-xpsamp-zenodo") && (gaia.get("fallbackReason")?.as_str() ?? "").contains("curl error 7")
+        assert number_at(gaia, "tiles")? == 1.0 && number_at(gaia, "bands")? == 1.0 && number_at(gaia, "requests")? == 5.0 && number_at(gaia, "tileFilesFetched")? == 1.0 && number_at(gaia, "tileFilesFromCache")? == 0.0 && number_at(gaia, "bytesFetched")? == 170_814.0
+        assert has_warning(report, "starSourceFallback")?
+        let gains = numbers_at(report, "gains")?
+        assert (gains[0] / MADE_GAINS[0] - 1.0).abs() < 0.01 && (gains[2] / MADE_GAINS[2] - 1.0).abs() < 0.01
+        let tile = tiles_of(shot_map(Shot {})?, config)[0]
+        assert files_in("$base/cache/v1") == ["zenodo"] && files_in(tile_folder("$base/cache", .Zenodo, 5)) == [tile_name(tile, band_at(0, config)), tile_name(tile, band_at(1, config)), tile_name(tile, band_at(2, config))]
+        let kept = std.sys.Fs.read("${tile_folder("$base/cache", .Zenodo, 5)}/${tile_name(tile, band_at(0, config))}")?
+        assert tile_rows(kept, .Zenodo, tile, band_at(0, config), config)?.len() == 150 * STAR_BYTES && (try tile_rows(kept, .Gavo, tile, band_at(0, config), config)) is .Err(_)
+        let again = answer_with(made_words(base, ["-o", "$base/again.fits", "--json", "-", "--offline"]), config)?
+        assert again.code == 0 && calls_to(base) == 5 && std.sys.Fs.read("$base/again.fits")? == std.sys.Fs.read("$base/out.fits")?
+        let later = report_in(again.out)?.get("gaia")?
+        assert later.get("source")?.as_str() == Option.Some("siril-xpsamp-zenodo") && later.get("fallbackReason")?.as_str() == Option<str>.None && number_at(later, "requests")? == 0.0
+    }
+}
+
+test "Zenodo is not asked while GAVO answers, and its requests hold only a file name and a byte range" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let made = setting(base, Shot {})?
+        let haul = gathered(base, made.map, mirror_case(base, "table \"$$base/table.fits\"")?)?
+        assert haul.provider == .Gavo && haul.fallback_reason.is_none() && haul.requests == 1 && calls_to(base) == 1
+        assert asked_words(base)?.contains("\n--max-time\n60\n")
+        let words = curl_words(.Piece { chunk: 7, first: 128, last: 255 }, 33, Config {})
+        assert words[words.len() - 4..] == ["--range", "128-255", "--url", "https://zenodo.org/records/17988559/files/siril_cat1_healpix8_xpsamp_7.dat"]
+        let text = std.text.join(words, " ")
+        assert text.contains("--user-agent bfits/0.8 ") && text.contains("--max-time 33 ") && text.contains("--max-filesize 128 ") && text.contains("--max-redirs 0 ") && text.contains("--proto =https ")
+    }
+}
+
+test "a cache that can't be written still works with Zenodo over several brightness bands" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let made = setting(base, Shot {})?
+        std.sys.Fs.write("$base/cache", std.bytes.of_str("a file"))?
+        let haul = gathered(base, made.map, Config { target_stars: 1000, ..mirror_case(base, "reply 400 text/xml ''")? })?
+        assert haul.provider == .Zenodo && !haul.is_cache_writable && haul.list.stars.len() == 150 && haul.bands == 3 && haul.fetched == 3 && haul.from_cache == 0 && haul.requests == 3
+    }
+}
+
+test "the time limit is shared: GAVO gets half, a long wait switches to Zenodo, and nothing runs past the end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let made = setting(base, Shot {})?
+        provide { std.sys.Clock.Test } {
+            let before = std.sys.Clock.now()
+            let haul = gathered(base, made.map, Config { network_seconds: 20, ..mirror_case(base, "reply 503 text/xml 10")? })?
+            assert haul.provider == .Zenodo && std.sys.Clock.now() == before && calls_to(base) == 3
+            assert haul.fallback_reason is .Some(reason) && reason.contains("status 503, and there is no time left")
+            std.sys.Fs.remove_tree("$base/cache")?
+            let dead = Config { network_seconds: 20, retry_pause_ms: 6000, ..mirror_case(base, "exit 28")? }
+            std.sys.Fs.remove("$base/mirror.dat")?
+            std.sys.Fs.remove("$base/calls")?
+            assert (try gathered(base, made.map, dead)) is .Err(NetworkFault { reason }) && reason.contains("dc.g-vo.org took too long") && reason.contains("zenodo.org answered with another part") && reason.contains("1 sky tiles are still missing")
+            assert std.sys.Clock.now() - before <= 20_000_000_000 && calls_to(base) == 3
+        }
+    }
+}
+
+test "--network-timeout sets the limit and refuses nonsense" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot {})?
+        let _ = setting(base, Shot {})?
+        std.sys.Fs.remove_tree("$base/cache")?
+        let config = mirror_case(base, "table \"$$base/table.fits\"")?
+        for bad in ["0", "86401"] {
+            let answer = answer_with(made_words(base, ["-o", "$base/out.fits", "--network-timeout", bad.clone()]), config)?
+            assert answer.code == 2 && answer.err.contains("--network-timeout must be between 1 and 86400") && calls_to(base) == 0
+        }
+        let answer = answer_with(made_words(base, ["-o", "$base/out.fits", "--network-timeout", "14", "--json", "-"]), config)?
+        assert answer.code == 0 && asked_words(base)?.contains("\n--max-time\n7\n") && number_at(report_in(answer.out)?.get("settings")?, "networkTimeoutSeconds")? == 14.0
+    }
+}
+
+test "damaged Zenodo files are refused" {
+    let config = Config {}
+    let stars = made_stars(Shot {})?
+    let tile = tiles_of(shot_map(Shot {})?, config)[0]
+    let chunk = chunk_of(tile, 5)
+    let file = mirror_file(stars, chunk)
+    let start = file[0..MIRROR_START_BYTES]
+    let good = read_chunk(start, chunk)?
+    let span = good.span_of(tile, 5)
+    assert span.stars == 150 && span.first_byte() == MIRROR_START_BYTES
+    let records = file[span.first_byte()..span.first_byte() + span.stars * MIRROR_STAR_BYTES]
+    let bands = rows_from_mirror(records, tile, good, config)?
+    assert bands.len() == 3 && bands[0].len() == 150 * STAR_BYTES && bands[1].is_empty() && bands[2].is_empty()
+    assert rows_by_tile(bands[0], [tile], band_at(0, config), 5)?[0].rows == bands[0]
+    let list = StarList { stars: [], dropped: 0 }
+    read_stars(bands[0], mut list)
+    assert list.stars.len() == 150 && list.dropped == 0
+    for star in list.stars {
+        let at = stars.find_index({ one => (one.ra * bfits_solve.DEGREE - star.place.ra).abs() < 0.000_000_01 && (one.dec * bfits_solve.DEGREE - star.place.dec).abs() < 0.000_000_01 }) ?? stars.len()
+        assert at < stars.len()
+        assert (stars[at].magnitude - star.magnitude).abs() < 0.0006
+        for i in 0..SPECTRUM_POINTS { assert (star.flux[i] / stars[at].flux[i] - 1.0).abs() < 0.001 }
+    }
+    assert (try rows_from_mirror(records[0..records.len() - 1], tile, good, config)) is .Err(_)
+    assert (try read_chunk(start, chunk + 1)) is .Err(_) && (try read_chunk(start[0..100], chunk)) is .Err(_)
+    for at in [48u64, 49, 50, 51, 52, 57, 61, 131] {
+        let bad = start.to_vec()
+        bad[at] = 77
+        assert (try read_chunk(bad, chunk)) is .Err(_)
+    }
+    let lost = records.to_vec()
+    lost[7] = 127
+    assert (try rows_from_mirror(lost, tile, good, config)) is .Err(TableFault { reason }) && reason.contains("outside the sky")
+}
+
+test "curl is found on the search path, with a fixed place as the last resort" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        std.sys.Fs.make_dir_all("$base/bin")?
+        std.sys.Fs.symlink("/bin/sh", "$base/bin/curl")?
+        let map = std.sys.EnvMap.from([("PATH", "$base/none:$base/bin")])?
+        provide { std.sys.Env.Fixed(move map) } {
+            assert found_curl(Config {}) == "$base/bin/curl"
+            assert found_curl(Config { curl_program: "/opt/own/curl" }) == "/opt/own/curl"
+        }
+        provide { std.sys.Env.Empty } { assert found_curl(Config {}) == "/usr/bin/curl" }
+    }
+}
+
+test "when one part of Zenodo fails the others are kept, and the next run asks only for the rest" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let wide = Shot { width: 5000, height: 700 }
+        let map = shot_map(wide)?
+        let tiles = tiles_of(map, Config {})
+        let chunk = chunk_of(tiles[0], 5)
+        assert tiles.len() > 1 && chunk_of(tiles[tiles.len() - 1], 5) == chunk
+        std.sys.Fs.write("$base/mirror.dat", mirror_file(made_stars(wide)?, chunk))?
+        let only = Config { target_stars: 10, mirror_requests_at_once: 8, providers: [.Zenodo], ..fake_service(base, "case \"$$*\" in *'--range 65664-'*) exit 60;; esac; piece \"$$@\"")? }
+        assert (try gathered(base, map, only)) is .Err(NetworkFault { reason }) && reason.contains("certificate of zenodo.org") && reason.contains("1 sky tiles are still missing")
+        assert files_in(tile_folder("$base/cache", .Zenodo, 5)).len() == 3 * (tiles.len() - 1)
+        let healed = Config { target_stars: 10, providers: [.Zenodo], ..fake_service(base, "piece \"$$@\"")? }
+        let haul = gathered(base, map, healed)?
+        assert haul.list.stars.len() == 150 && haul.requests == 2 && haul.fetched == 1 && haul.from_cache == tiles.len() - 1
+    }
 }

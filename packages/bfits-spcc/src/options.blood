@@ -34,7 +34,7 @@ pub struct Spcc {
     green_filter: Option<str>,
     @cli.Command(help: "Mono sensor: filter of the blue plane", value_name: "NAME", section: "Filter options")
     blue_filter: Option<str>,
-    @cli.Command(help: "Narrow filter as 2 or 3 bands in nm, NM/WIDTH,NM/WIDTH, such as 656.3/3,500.7/3. hoo is short for that one", value_name: "BANDS", section: "Filter options")
+    @cli.Command(help: "Narrow filter as 2 or 3 bands in nm, NM/WIDTH,NM/WIDTH, such as 656.3/3,500.7/3, or the name of a dual-band filter: hoo (3 nm), l-extreme, l-ultimate, alp-t, sv220 or nbz", value_name: "BANDS", section: "Filter options")
     narrowband: Option<str>,
     @cli.Command(help: "Folder with the curve files. BFITS_SPCC_DB is used if absent, then siril/siril-spcc-database in the user's data folder", value_name: "DIR", section: "Data options")
     spcc_db: Option<std.path.OsPath>,
@@ -42,6 +42,8 @@ pub struct Spcc {
     gaia_cache: Option<std.path.OsPath>,
     @cli.Command(help: "Never use the network. Star spectra that are not in the cache are an error", section: "Data options")
     offline: bool,
+    @cli.Command(help: "Longest time for all downloads together. Star spectra come from dc.g-vo.org, and from zenodo.org when that fails or takes more than half of this, or 60 seconds [default: 120]", value_name: "SECONDS", section: "Data options")
+    network_timeout: Option<u64>,
     @cli.Command(help: "Find the sky position first, and ignore one in the file", section: "Position options")
     solve: bool,
     @cli.Command(help: "With --solve: folder with the 1476 star catalogue files d05_*.1476. BFITS_CATALOG is used if absent", value_name: "DIR", section: "Position options")
@@ -58,13 +60,20 @@ pub const CURVES_VARIABLE: str = "BFITS_SPCC_DB"
 pub const CACHE_VARIABLE: str = "BFITS_GAIA_CACHE"
 const CURVES_IN_DATA_FOLDER: str = "siril/siril-spcc-database"
 const CACHE_IN_CACHE_FOLDER: str = "bfits/gaia-xp"
-const HOO_NAME: str = "hoo"
-const HOO_BANDS: str = "656.3/3,500.7/3"
+const NARROW_EXAMPLE: str = "656.3/3,500.7/3"
+const NARROW_PRESETS: [(str, str); 6] = [("hoo", NARROW_EXAMPLE), ("l-extreme", "656.3/7,500.7/7"), ("l-ultimate", "656.3/3,500.7/3"), ("alp-t", "656.3/5,500.7/5"), ("sv220", "656.3/7,500.7/7"), ("nbz", "656.3/12,500.7/12")]
 const FILTER_KINDS: [CurveKind; 3] = [.ColourFilter, .BlockingFilter, .MonoFilter]
 const COLOUR_NAMES: [str; 3] = ["red", "green", "blue"]
-const NARROW_WORDS: [str; 3] = ["dual", "duo", "narrow"]
+const NAME_MARKS: [str; 6] = [" ", "-", "_", "+", "/", "&"]
+const NARROW_WORDS: [str; 5] = ["dual", "duo", "narrow", "haoiii", "lenhance"]
 
 pub struct Refusal { reason: str }
+
+pub fn network_seconds(options: Spcc, config: Config) -> u64 fails { Refusal } {
+    let .Some(seconds) = options.network_timeout else { return config.network_seconds }
+    if seconds == 0 || seconds > config.network_most_seconds { fail Refusal { reason: "--network-timeout must be between 1 and ${config.network_most_seconds} seconds" } }
+    seconds
+}
 
 @derive(Copy, Eq)
 pub enum ListKind {
@@ -127,16 +136,39 @@ priv fn colour_filters(options: Spcc) -> Vec<str> {
     given
 }
 
+priv fn bare_name(text: str) -> str {
+    let bare = std.text.ascii_lower_str(text)
+    for mark in NAME_MARKS { bare = bare.replace(mark, "") }
+    bare
+}
+
+priv fn preset_names() -> str {
+    let names: Vec<str> = []
+    for preset in NARROW_PRESETS { names.push(preset.0.clone()) }
+    std.text.join(names, ", ")
+}
+
+pub fn preset_in(text: str) -> Option<str> {
+    let bare = bare_name(text)
+    for preset in NARROW_PRESETS {
+        if bare.contains(bare_name(preset.0)) { return .Some(preset.0.clone()) }
+    }
+    .None
+}
+
 pub fn narrow_bells(text: str, config: Config) -> Vec<Bell> fails { Refusal } {
-    let asked = if std.text.eq_ignore_ascii_case(std.text.trim(text), HOO_NAME) { HOO_BANDS } else { text }
+    let asked = text.clone()
+    for preset in NARROW_PRESETS {
+        if bare_name(text) == bare_name(preset.0) { asked = preset.1.clone() }
+    }
     let bells: Vec<Bell> = []
     for part in asked.split(",") {
         let numbers: Vec<f64> = []
         for word in part.split("/") {
-            let .Some(number) = bfits_bg.number_value(std.text.trim(word)) else { fail Refusal { reason: "--narrowband \"$text\" is not a list like $HOO_BANDS, or $HOO_NAME" } }
+            let .Some(number) = bfits_bg.number_value(std.text.trim(word)) else { fail Refusal { reason: "--narrowband \"$text\" is not a list like $NARROW_EXAMPLE, or one of ${preset_names()}" } }
             numbers.push(number)
         }
-        if numbers.len() != 2 { fail Refusal { reason: "--narrowband \"$text\" is not a list like $HOO_BANDS, or $HOO_NAME" } }
+        if numbers.len() != 2 { fail Refusal { reason: "--narrowband \"$text\" is not a list like $NARROW_EXAMPLE, or one of ${preset_names()}" } }
         if !(numbers[0] >= SPECTRUM_FIRST_NM && numbers[0] <= SPECTRUM_LAST_NM) { fail Refusal { reason: "--narrowband needs bands between ${bfits_bg.number_text(SPECTRUM_FIRST_NM)} and ${bfits_bg.number_text(SPECTRUM_LAST_NM)} nm" } }
         if !(numbers[1] >= config.narrowband_width_least_nm && numbers[1] <= config.narrowband_width_most_nm) { fail Refusal { reason: "--narrowband needs widths between ${bfits_bg.number_text(config.narrowband_width_least_nm)} and ${bfits_bg.number_text(config.narrowband_width_most_nm)} nm" } }
         bells.push(Bell { centre_nm: numbers[0], width_nm: numbers[1] })
@@ -155,6 +187,7 @@ pub enum WarningCode {
     LightOutsideSpectra
     BlockingFilterMissing
     CacheNotWritable
+    StarSourceFallback
 }
 
 pub fn WarningCode.name(code: WarningCode) -> str {
@@ -167,6 +200,7 @@ pub fn WarningCode.name(code: WarningCode) -> str {
         .LightOutsideSpectra => "lightOutsideSpectra",
         .BlockingFilterMissing => "blockingFilterMissing",
         .CacheNotWritable => "cacheNotWritable",
+        .StarSourceFallback => "starSourceFallback",
     }
 }
 
@@ -211,7 +245,7 @@ pub fn optics_from(options: Spcc, sensor_name: str, folder: CurveFolder, config:
     let filters: Vec<str> = []
     let has_blocking = false
     for name in options.filter {
-        let entry = find_entry(folder, FILTER_KINDS, "--filter", name)?
+        let entry = find_entry(folder, FILTER_KINDS, "--filter", name) catch { Refusal { reason } => fail Refusal { reason: if preset_in(name) is .Some(preset) { "$reason. For this dual-band filter use --narrowband $preset" } else { reason } } }
         if entry.kind is .BlockingFilter { has_blocking = true }
         curves.push(UsedCurve { role: "filter", name: entry.name.clone(), quality: entry.quality })
         filters.push(entry.name.clone())
@@ -255,9 +289,10 @@ priv fn channel_bells(bells: [Bell], is_mono: bool, colour: u64) -> Vec<Bell> {
 
 pub fn filter_card_warning(options: Spcc, cards: [bfits_bg.Card]) -> Option<Warning> {
     if options.narrowband.is_some() || !options.filter.is_empty() || options.red_filter.is_some() { return .None }
-    let text = std.text.ascii_lower_str(bfits_bg.card_text(cards, "FILTER") ?? "")
+    let text = bfits_bg.card_text(cards, "FILTER") ?? ""
+    if preset_in(text) is .Some(preset) { return .Some(Warning { code: .FilterCardLooksNarrow, text: "the FILTER card looks like a dual-band filter, but none was given. Add --narrowband $preset" }) }
     for word in NARROW_WORDS {
-        if text.contains(word) { return .Some(Warning { code: .FilterCardLooksNarrow, text: "the FILTER card looks like a narrow or dual-band filter, but none was given. For one with hydrogen and oxygen lines add --narrowband hoo" }) }
+        if bare_name(text).contains(word) { return .Some(Warning { code: .FilterCardLooksNarrow, text: "the FILTER card looks like a narrow or dual-band filter, but none was given. For one with hydrogen and oxygen lines add --narrowband hoo" }) }
     }
     .None
 }

@@ -41,6 +41,41 @@ test "the known gains of a made-up field come back and green stays the same" {
     }
 }
 
+test "a stack with a strong TPV distortion gives its gains back, and without its factors the stars are lost" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let shot = bent_shot()
+        let bent = shot_map(shot)?
+        let straight = shot_map(Shot { has_curl_in_sky: false })?
+        let .Some(middle) = straight.pixel_of(bent.sky_at(449.5, 349.5), Config {}) else { assert false }
+        for edge in [(0.0f64, 0.0f64), (899.0, 699.0)] {
+            let flat = straight.tangent.flat(bent.sky_at(edge.0, edge.1).vector())
+            let x = (straight.inverse[0] * flat.x + straight.inverse[1] * flat.y) / bfits_solve.DEGREE + straight.reference.x
+            let y = (straight.inverse[2] * flat.x + straight.inverse[3] * flat.y) / bfits_solve.DEGREE + straight.reference.y
+            assert std.f64.hypot(x - edge.0 - (middle.x - 449.5), y - edge.1 - (middle.y - 349.5)) > 5.0
+        }
+        let _ = write_scene(base, shot)?
+        let answer = answer_to(base, ["-o", "$base/out.fits", "--json", "-"])?
+        assert answer.code == 0
+        let report = report_in(answer.out)?
+        assert report.get("position")?.get("projection")?.as_str() == Option.Some("TPV")
+        assert number_at(report.get("stars")?, "used")? > 100.0 && number_at(report.get("stars")?, "moved")? == 0.0
+        let gains = numbers_at(report, "gains")?
+        for plane in 0..COLOURS { assert (gains[plane] / MADE_GAINS[plane] - 1.0).abs() < 0.005 }
+        let cards = bfits_bg.read_header(std.sys.Fs.read("$base/out.fits")?)?.cards
+        assert bfits_bg.card_text(cards, "CTYPE1") == Option.Some("RA---TPV") && bfits_bg.card_number(cards, "PV2_7") == Option.Some(-0.17)
+        let picture = std.sys.Fs.read("$base/in.fits")?
+        let head = shot_cards(shot).len()
+        let lost = shot_cards(Shot { has_curl_in_sky: false }).view_of().to_vec()
+        lost.append_move(picture[head..].to_vec())
+        std.sys.Fs.write("$base/in.fits", lost)?
+        let missed = answer_to(base, ["-o", "$base/lost.fits"])?
+        assert missed.code == 3 && missed.err.contains("not at their place")
+    }
+}
+
 test "the same bytes come out for 1, 4 and 8 threads" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
@@ -102,6 +137,24 @@ test "hoo and its written-out bands give the same picture" {
     }
 }
 
+test "a dual-band filter is known by its name, on the command line and in the FILTER card" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        for one in [("Optolong L-eXtreme", "l-extreme"), ("L-Ultimate 2in", "l-ultimate"), ("ALP-T", "alp-t"), ("SV220", "sv220"), ("IDAS NBZ", "nbz"), ("Dual", "hoo"), ("HaOIII", "hoo"), ("Ha/OIII", "hoo")] {
+            let _ = write_scene(base, Shot { texts: [("FILTER", one.0.clone())] })?
+            let answer = answer_to(base, ["-o", "$base/out.fits", "--overwrite", "--json", "-"])?
+            assert answer.code == 0 && has_warning(report_in(answer.out)?, "filterCardLooksNarrow")?
+            assert answer.err.contains("--narrowband ${one.1}\n")
+            let told = answer_to(base, ["-o", "$base/out.fits", "--overwrite", "--json", "-", "--narrowband", one.1.clone()])?
+            assert !has_warning(report_in(told.out)?, "filterCardLooksNarrow")?
+        }
+        let named = answer_to(base, ["-o", "$base/out.fits", "--overwrite", "--filter", "Optolong L-eXtreme"])?
+        assert named.code == 2 && named.err.contains("use --narrowband l-extreme")
+    }
+}
+
 test "a mono sensor needs its three filters or a narrowband list" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
@@ -156,6 +209,36 @@ test "a name that is both a colour and a mono sensor follows the filters, or --s
         }
         assert std.sys.Fs.read("$base/out.fits")? == before
         assert (try cli.parse<Spcc>(["$base/in.fits", "--sensor-type", "rgb"])) is .Err(_)
+    }
+}
+
+test "a mono filter wheel finds the mono curve of a sensor family that also has a colour curve" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot {})?
+        let wide = [(400.0f64, 0.6f64), (550.0, 0.9), (790.0, 0.3)]
+        let entries: Vec<str> = []
+        for name in ["Made IMX411/455/571", "Made MN34230ALJ"] { entries.push(curve_json("MONO_SENSOR", name, "Made IMX", "", wide, "")) }
+        for model in ["Made IMX571", "Made MN34230", "Made IMX4"] {
+            for channel in ["RED", "GREEN", "BLUE"] { entries.push(curve_json("OSC_SENSOR", "$model $channel", model, channel, wide, "")) }
+        }
+        std.sys.Fs.write("$base/curves/family.json", std.bytes.of_str("[${std.text.join(entries, ", ")}]"))?
+        let wheel: Vec<str> = ["--red-filter", "Made R", "--green-filter", "Made G", "--blue-filter", "Made B"]
+        for one in [("made imx571", "Made IMX411/455/571", true), ("Made IMX455", "Made IMX411/455/571", true), ("Made MN34230", "Made MN34230ALJ", true), ("Made IMX571", "Made IMX571", false), ("Made MN34230", "Made MN34230", false)] {
+            let words: Vec<str> = ["$base/in.fits", "--spcc-db", "$base/curves", "--gaia-cache", "$base/cache", "--offline", "--sensor", one.0.clone(), "-o", "$base/out.fits", "--overwrite", "--json", "-"]
+            if one.2 { for word in wheel { words.push(word.clone()) } }
+            let answer = answer_with(words, Config {})?
+            assert answer.code == 0
+            let report = report_in(answer.out)?
+            assert report.get("settings")?.get("sensor")?.as_str() == Option.Some(one.1.clone())
+            assert answer.out.contains("\"redSensor\"") != one.2
+        }
+        let words: Vec<str> = ["$base/in.fits", "--spcc-db", "$base/curves", "--gaia-cache", "$base/cache", "--offline", "--sensor", "Made IMX4", "-o", "$base/no.fits"]
+        for word in wheel { words.push(word.clone()) }
+        let other = answer_with(words, Config {})?
+        assert other.code == 2 && other.err.contains("is a colour sensor")
     }
 }
 
@@ -264,4 +347,33 @@ test "names are listed without an input" {
         assert answer_with(["--list-sensors", "--list-filters", "--spcc-db", "$base/curves"], Config {})?.code == 2
         assert answer_with(["--list-sensors"], Config {})?.code == 2
     }
+}
+
+test "wide stars of a long telescope give the same colours as sharp ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        for case in [(5.0f64, 14.0f64), (7.0, 20.0)] {
+            let _ = write_scene(base, Shot { width: 1800, height: 1400, blur: case.0, levels: [0.0002, 0.0003, 0.00022] })?
+            let answer = answer_to(base, ["-o", "$base/out.fits", "--json", "-", "--overwrite"])?
+            assert answer.code == 0
+            let report = report_in(answer.out)?
+            let stars = report.get("stars")?
+            assert (number_at(stars, "widthPixels")? - case.1).abs() < 1.5 && number_at(stars, "used")? >= 100.0
+            let gains = numbers_at(report, "gains")?
+            assert (gains[0] / MADE_GAINS[0] - 1.0).abs() < 0.01 && (gains[2] / MADE_GAINS[2] - 1.0).abs() < 0.01
+        }
+    }
+}
+
+test "stars of usual width keep the sizes they always had" {
+    let config = Config {}
+    for half in [0.5f64, 1.3, 2.0, 3.0] {
+        let sizes = sizes_for(half, config)
+        assert sizes.circle == std.f64.max(4.0 * half, 3.0) && sizes.wide == std.f64.max(10.0 * half, 3.0) && sizes.ring_inner == std.f64.max(12.0 * half, 3.0) && sizes.ring_outer == std.f64.max(17.0 * half, 3.0 * 17.0 / 12.0)
+    }
+    assert sizes_for(7.0, config).circle == 14.0 && sizes_for(7.0, config).ring_outer == 67.0
+    let spots: Vec<Spot> = [Spot { x: 0.0, y: 0.0 }, Spot { x: 3.0, y: 0.0 }]
+    assert nearest_rivals(spots, [8.0, 14.0], 50.0, 2.5) == [std.f64.INFINITY, 3.0] && nearest_neighbours(spots, 50.0) == [3.0, 3.0]
 }

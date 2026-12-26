@@ -11,7 +11,7 @@ priv fn trap_in(base: str) -> Trap needs { std.sys.Fs } fails { Refusal, bfits_b
     let stars = write_scene(base, Shot {})?
     std.sys.Fs.write("$base/table.fits", table_reply(made_rows(stars)))?
     let config = Config { target_stars: 10, ..fake_service(base, "table \"$$base/table.fits\"")? }
-    Trap { base: base.clone(), folder: tile_folder("$base/cache", config.tile_level), tile: tiles_of(shot_map(Shot {})?, config)[0], config }
+    Trap { base: base.clone(), folder: tile_folder("$base/cache", .Gavo, config.tile_level), tile: tiles_of(shot_map(Shot {})?, config)[0], config }
 }
 
 priv fn asked_for(trap: Trap, input: str, cache: str, more: [str]) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.Malformed, cli.Usage } {
@@ -65,7 +65,7 @@ test "an input in the place of a tile is refused before any request, also throug
             for input_cache in ["$base/cache", "$base/linked"] {
                 for cache in ["$base/cache", "$base/linked", "$base/curves/../linked"] {
                     for more in with_and_without_overwrite(base) {
-                        assert is_refused(trap, asked_for(trap, "${tile_folder(input_cache, trap.config.tile_level)}/$name", cache, more)?, "the input file")
+                        assert is_refused(trap, asked_for(trap, "${tile_folder(input_cache, .Gavo, trap.config.tile_level)}/$name", cache, more)?, "the input file")
                         assert std.crypto.sha256(std.sys.Fs.read("${trap.folder}/$name")?) == sum
                         assert files_in(trap.folder) == before && !files_in(base).contains("out.fits")
                     }
@@ -161,7 +161,7 @@ test "a kept file that turns up after the first check is still not replaced" {
         let place = "${trap.folder}/${tile_name(trap.tile, band)}"
         std.sys.Fs.write(place, std.bytes.of_str("mine"))?
         for file in [KeptFile { label: "the input file", path: std.path.resolve(place)?, file: .None }, KeptFile { label: "the input file", path: "elsewhere", file: std.sys.Fs.lstat(place)?.file_id() }] {
-            assert (try store_tile("$base/cache", trap.tile, band, [], [file.clone()], trap.config)) is .Err(Refusal { .. })
+            assert (try store_tile("$base/cache", .Gavo, trap.tile, band, [], [file.clone()], trap.config)) is .Err(Refusal { .. })
             assert std.sys.Fs.read_text(place)? == "mine"
         }
     }

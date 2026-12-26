@@ -3,7 +3,6 @@ namespace bfits_spcc
 pub const REPORT_SCHEMA_VERSION: u64 = 1
 const NANOSECONDS_PER_MILLISECOND: f64 = 1_000_000.0
 const MILLISECOND_DECIMALS: u64 = 3
-const GAIA_SOURCE: str = "gavo-gdr3spec"
 
 @derive(Copy)
 pub struct StageTimes {
@@ -16,9 +15,12 @@ pub struct StageTimes {
     total_ns: u64
 }
 
-@derive(Copy)
 pub struct GaiaSummary {
+    provider: Provider
+    fallback_reason: Option<str>
     tiles: u64
+    bands: u64
+    requests: u64
     from_cache: u64
     fetched: u64
     bytes_fetched: u64
@@ -87,10 +89,14 @@ pub fn report_text(finding: Finding) -> str fails { std.json.Bad } {
     w.end_object()
     w.key("gaia")
     w.begin_object()
-    w.field_str("source", GAIA_SOURCE)
+    w.field_str("source", finding.gaia.provider.label())
+    match finding.gaia.fallback_reason {
+        .Some(reason) => w.field_str("fallbackReason", reason),
+        .None => w.field_null("fallbackReason"),
+    }
     w.field_u64("level", finding.config.tile_level)
     number_field(mut w, "magnitudeLimit", finding.gaia.magnitude_limit)?
-    for one in [("tiles", finding.gaia.tiles), ("tilesFromCache", finding.gaia.from_cache), ("tilesFetched", finding.gaia.fetched), ("bytesFetched", finding.gaia.bytes_fetched), ("stars", finding.gaia.stars), ("starsInPicture", finding.selection.in_picture), ("starsDropped", finding.gaia.stars_dropped)] { w.field_u64(one.0, one.1) }
+    for one in [("tiles", finding.gaia.tiles), ("bands", finding.gaia.bands), ("requests", finding.gaia.requests), ("tileFilesFromCache", finding.gaia.from_cache), ("tileFilesFetched", finding.gaia.fetched), ("tilesFromCache", finding.gaia.from_cache), ("tilesFetched", finding.gaia.fetched), ("bytesFetched", finding.gaia.bytes_fetched), ("stars", finding.gaia.stars), ("starsInPicture", finding.selection.in_picture), ("starsDropped", finding.gaia.stars_dropped)] { w.field_u64(one.0, one.1) }
     w.end_object()
     star_fields(mut w, finding.selection)?
     w.key("fits")
@@ -157,6 +163,7 @@ priv fn settings_fields(mut w: std.json.Writer, finding: Finding) fails { std.js
     w.field_str("whiteReference", finding.optics.white)
     w.field_bool("backgroundNeutralized", finding.is_neutralized)
     w.field_bool("offline", finding.is_offline)
+    w.field_u64("networkTimeoutSeconds", config.network_seconds)
     w.field_u64("targetStars", config.target_stars)
     w.field_u64("minStars", config.min_stars)
     w.field_u64("skyTilePixels", config.sky_tile_pixels)
@@ -189,6 +196,10 @@ priv fn star_fields(mut w: std.json.Writer, selection: Selection) fails { std.js
     w.key("stars")
     w.begin_object()
     for one in [("offEdge", dropped.off_edge), ("moved", dropped.moved), ("tooBright", dropped.too_bright), ("tooFaint", dropped.too_faint), ("crowded", dropped.crowded), ("oddProfile", dropped.odd_profile), ("noExpectedLight", dropped.no_expected_light), ("used", selection.used.len()), ("sizeCorrectionStars", selection.correction_stars)] { w.field_u64(one.0, one.1) }
+    match selection.star_width {
+        .Some(width) => number_field(mut w, "widthPixels", width)?,
+        .None => w.field_null("widthPixels"),
+    }
     number_field(mut w, "circlePixels", selection.sizes.circle)?
     three_or_null(mut w, "halfLightRadius", selection.half_light_radius)?
     three_or_null(mut w, "sizeCorrection", selection.size_correction)?

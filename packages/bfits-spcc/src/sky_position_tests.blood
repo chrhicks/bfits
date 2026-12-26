@@ -65,6 +65,100 @@ test "a scale with rotation, a PC matrix and swapped axes mean the same as a CD 
     assert (old.matrix[0] + step * turn.cos()).abs() < 0.000_000_001 && (old.matrix[1] + step * turn.sin()).abs() < 0.000_000_001 && (old.matrix[2] + step * turn.sin()).abs() < 0.000_000_001
 }
 
+const PLANE_VALUES_OF_XI: [f64; 40] = [1.0, 0.75, -0.5, 0.901387818866, 0.5625, -0.375, 0.25, 0.421875, -0.28125, 0.1875, -0.125, 0.732377602829, 0.31640625, -0.2109375, 0.140625, -0.09375, 0.0625, 0.2373046875, -0.158203125, 0.10546875, -0.0703125, 0.046875, -0.03125, 0.595056802298, 0.177978515625, -0.11865234375, 0.0791015625, -0.052734375, 0.03515625, -0.0234375, 0.015625, 0.133483886719, -0.0889892578125, 0.059326171875, -0.03955078125, 0.0263671875, -0.017578125, 0.01171875, -0.0078125, 0.483483651867]
+const PLANE_VALUES_OF_ETA: [f64; 40] = [1.0, -0.5, 0.75, 0.901387818866, 0.25, -0.375, 0.5625, -0.125, 0.1875, -0.28125, 0.421875, 0.732377602829, 0.0625, -0.09375, 0.140625, -0.2109375, 0.31640625, -0.03125, 0.046875, -0.0703125, 0.10546875, -0.158203125, 0.2373046875, 0.595056802298, 0.015625, -0.0234375, 0.03515625, -0.052734375, 0.0791015625, -0.11865234375, 0.177978515625, -0.0078125, 0.01171875, -0.017578125, 0.0263671875, -0.03955078125, 0.059326171875, -0.0889892578125, 0.133483886719, 0.483483651867]
+
+priv fn plane_cards(ra: f64, dec: f64, step: f64) -> Vec<bfits_bg.Card> {
+    [
+        words("CTYPE1", "RA---TPV"), words("CTYPE2", "DEC--TPV"), number("CRPIX1", 1500.5), number("CRPIX2", 1000.5), number("CRVAL1", ra), number("CRVAL2", dec),
+        number("CD1_1", -step), number("CD1_2", 0.2 * step), number("CD2_1", 0.2 * step), number("CD2_2", step),
+    ]
+}
+
+priv fn with_every_plane_term(move cards: Vec<bfits_bg.Card>) -> Vec<bfits_bg.Card> {
+    for i in 0u64..40 {
+        let sign = if i % 2 == 0 { 1.0 } else { -1.0 }
+        cards.push(number("PV1_$i", if i == 1 { 1.003 } else { sign * (0.001_6 + 0.000_04 * i.to_f64()) }))
+        cards.push(number("PV2_$i", if i == 1 { 0.998 } else { sign * (0.003_6 - 0.000_048 * i.to_f64()) }))
+    }
+    cards
+}
+
+test "each of the 80 TPV factors moves the sky by its own power, on its own axis" {
+    let config = Config {}
+    let start = [
+        words("CTYPE1", "RA---TPV"), words("CTYPE2", "DEC--TPV"), number("CRPIX1", 1500.5), number("CRPIX2", 1000.5), number("CRVAL1", 150.0), number("CRVAL2", 20.0),
+        number("CD1_1", 0.25), number("CD1_2", 0.0), number("CD2_1", 0.0), number("CD2_2", 0.25),
+    ]
+    for i in 0u64..40 {
+        for axis in [1u64, 2] {
+            let cards: Vec<bfits_bg.Card> = start.to_vec()
+            cards.push(number("PV${axis}_$i", if i == 1 { 1.01 } else { 0.01 }))
+            let map = read_position(cards, plain_frame(), config)?
+            assert map.projection == "TPV"
+            let flat = map.tangent.flat(map.sky_at(1499.5 + 3.0, 999.5 - 2.0).vector())
+            let xi = 0.75 + (if axis == 1 { 0.01 * PLANE_VALUES_OF_XI[i] } else { 0.0 })
+            let eta = -0.5 + (if axis == 2 { 0.01 * PLANE_VALUES_OF_ETA[i] } else { 0.0 })
+            assert (flat.x / bfits_solve.DEGREE - xi).abs() < 0.000_000_000_1 && (flat.y / bfits_solve.DEGREE - eta).abs() < 0.000_000_000_1
+        }
+    }
+}
+
+test "a strong TPV distortion of all 80 factors goes to the sky and back, also with swapped axes" {
+    let config = Config {}
+    for place in [(150.0f64, 20.0f64), (0.01, -5.0), (359.99, 60.0), (80.0, 88.0)] {
+        let cards = with_every_plane_term(plane_cards(place.0, place.1, 0.0005))
+        let map = read_position(cards, plain_frame(), config)?
+        let straight = read_position(plane_cards(place.0, place.1, 0.0005), plain_frame(), config)?
+        let swapped: Vec<bfits_bg.Card> = []
+        for card in cards {
+            let name = card.name.clone()
+            for pair in [("CTYPE1", "CTYPE2"), ("CRVAL1", "CRVAL2"), ("CD1_1", "CD2_1"), ("CD1_2", "CD2_2")] { if card.name == pair.0 { name = pair.1.clone() } else if card.name == pair.1 { name = pair.0.clone() } }
+            if card.name.starts_with("PV1_") { name = "PV2_${card.name[4..]}" }
+            if card.name.starts_with("PV2_") { name = "PV1_${card.name[4..]}" }
+            swapped.push(bfits_bg.Card { name, value: card.value.clone() })
+        }
+        let turned = read_position(swapped, plain_frame(), config)?
+        for pixel in [(0.0f64, 0.0f64), (2999.0, 1999.0), (0.0, 1999.0), (2999.0, 0.0), (1499.5, 999.5), (12.5, 1900.25)] {
+            let sky = map.sky_at(pixel.0, pixel.1)
+            let back = map.pixel_of(sky, config)
+            assert back is .Some(at) && (at.x - pixel.0).abs() < 0.000_001 && (at.y - pixel.1).abs() < 0.000_001
+            let same = turned.sky_at(pixel.0, pixel.1)
+            assert (same.ra - sky.ra).abs() < 0.000_000_000_001 && (same.dec - sky.dec).abs() < 0.000_000_000_001
+            if pixel.0 != 1499.5 && pixel.0 != 12.5 {
+                let plain = straight.sky_at(pixel.0, pixel.1).vector()
+                let flat = map.tangent.flat(sky.vector())
+                let unbent = map.tangent.flat(plain)
+                assert std.f64.hypot(flat.x - unbent.x, flat.y - unbent.y) / bfits_solve.DEGREE / 0.0005 > 5.0
+            }
+        }
+        assert map.pixel_of(point(place.0 + 180.0, -place.1), config).is_none()
+    }
+}
+
+test "TPV without factors is a plain projection, and factors it does not know are refused" {
+    let config = Config {}
+    let plain = read_position(plane_cards(150.0, 20.0, 0.0005), plain_frame(), config)?
+    let named = plane_cards(150.0, 20.0, 0.0005)
+    for one in [("PV1_1", 1.0f64), ("PV2_1", 1.0), ("PV1_4", 0.0)] { named.push(number(one.0, one.1)) }
+    let same = read_position(named, plain_frame(), config)?
+    let tangent = plane_cards(150.0, 20.0, 0.0005)
+    tangent[0] = words("CTYPE1", "RA---TAN")
+    tangent[1] = words("CTYPE2", "DEC--TAN")
+    let wanted = read_position(tangent, plain_frame(), config)?.sky_at(10.0, 1900.0)
+    for map in [plain, same] {
+        assert map.projection == "TPV" && map.margin == 0.0
+        assert map.sky_at(10.0, 1900.0).ra == wanted.ra && map.sky_at(10.0, 1900.0).dec == wanted.dec
+    }
+    for bad in [(number("PV1_40", 0.1), "PV1_40"), (words("PV2_3", "many"), "PV2_3"), (number("A_ORDER", 2.0), "both TPV and SIP")] {
+        let cards = plane_cards(150.0, 20.0, 0.0005)
+        cards.push(bad.0.clone())
+        assert (try read_position(cards, plain_frame(), config)) is .Err(Refusal { reason }) && reason.contains(bad.1)
+    }
+    tangent.push(number("PV1_7", 0.1))
+    assert (try read_position(tangent, plain_frame(), config)) is .Err(Refusal { reason }) && reason.contains("RA---TPV")
+}
+
 test "positions that can't be read are refused" {
     let config = Config {}
     let good = with_matrix(cards_at(150.0, 20.0, ""))

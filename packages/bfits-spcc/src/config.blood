@@ -7,17 +7,26 @@ pub struct Config {
     band_edges_magnitude: [f64; 3] = [13.0, 14.0, 15.0]
     target_stars: u64 = 1000
 
-    curl_program: str = "/usr/bin/curl"
+    curl_program: str = "curl"
+    curl_fallback: str = "/usr/bin/curl"
     curl_first_words: Vec<str> = []
     service_host: str = "dc.g-vo.org"
     service_path: str = "/tap/sync"
-    user_agent: str = "bfits/0.7"
+    mirror_host: str = "zenodo.org"
+    mirror_path: str = "/records/17988559/files/siril_cat1_healpix8_xpsamp_"
+    mirror_requests_at_once: u64 = 4
+    providers: Vec<Provider> = [.Gavo, .Zenodo]
+    network_seconds: u64 = 120
+    network_most_seconds: u64 = 86_400
+    first_provider_seconds: u64 = 60
+    first_provider_share: u64 = 2
+    user_agent: str = "bfits/0.8"
     max_rows: u64 = 100_000
     max_reply_bytes: u64 = 40_000_000
     connect_seconds: u64 = 10
     silent_seconds: u64 = 180
     total_seconds: u64 = 240
-    curl_grace_seconds: u64 = 10
+    curl_grace_seconds: u64 = 2
     tries: u64 = 3
     timeouts_before_split: u64 = 2
     timeouts_in_a_row: u64 = 4
@@ -47,11 +56,19 @@ pub struct Config {
     centre_settled_pixels: f64 = 0.001
     max_shift_pixels: f64 = 1.0
 
+    width_stars: u64 = 60
+    width_stars_least: u64 = 5
+    width_neighbour_pixels: f64 = 20.0
+    width_search_pixels: f64 = 5.0
+    usual_width_pixels: f64 = 6.0
+    rival_magnitudes: f64 = 2.5
+
     probe_circle_pixels: f64 = 16.0
     probe_ring_inner_pixels: f64 = 20.0
     probe_ring_outer_pixels: f64 = 28.0
     probe_neighbour_pixels: f64 = 40.0
     probe_rounds: u64 = 3
+    probe_stars_least: u64 = 1
     probe_growth: f64 = 1.25
     probe_bin_pixels: f64 = 0.1
 
@@ -60,6 +77,11 @@ pub struct Config {
     wide_circle: f64 = 10.0
     ring_inner: f64 = 12.0
     ring_outer: f64 = 17.0
+    usual_half_light_pixels: f64 = 3.0
+    circle_beyond: f64 = 0.5
+    wide_circle_beyond: f64 = 2.5
+    ring_inner_beyond: f64 = 2.5
+    ring_outer_beyond: f64 = 4.0
     subpixels: u64 = 5
     ring_clip_sigmas: f64 = 2.5
     ring_clip_rounds: u64 = 5
@@ -73,6 +95,7 @@ pub struct Config {
     correction_stars: u64 = 20
     correction_snr: f64 = 100.0
     correction_neighbour: f64 = 25.0
+    correction_neighbour_when_wide: f64 = 15.0
 
     tukey: f64 = 4.685
     fit_rounds: u64 = 50

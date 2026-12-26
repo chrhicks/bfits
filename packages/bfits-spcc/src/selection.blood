@@ -25,6 +25,7 @@ pub struct Selection {
     in_picture: u64
     dropped: Dropped
     used: Vec<UsedStar>
+    star_width: Option<f64>
     half_light_radius: Option<[f64; 3]>
     sizes: Sizes
     size_correction: Option<[f64; 3]>
@@ -36,6 +37,7 @@ struct Candidate {
     star: u64
     predicted: Spot
     neighbour: f64
+    rival: f64
 }
 
 pub struct Scene {
@@ -66,7 +68,9 @@ priv fn band_top(file: [u8], frame: bfits_bg.Frame, plane: u64, band: u64, band_
     top
 }
 
-pub fn nearest_neighbours(spots: [Spot], reach: f64) -> Vec<f64> {
+pub fn nearest_neighbours(spots: [Spot], reach: f64) -> Vec<f64> { nearest_rivals(spots, Vec.filled<f64>(spots.len(), 0.0), reach, std.f64.INFINITY) }
+
+pub fn nearest_rivals(spots: [Spot], magnitudes: [f64], reach: f64, depth: f64) -> Vec<f64> {
     let order: Vec<u64> = Vec.from_fn(spots.len()) { i => i }
     order.sort_by { a, b => if spots[a].x == spots[b].x { a.cmp(b) } else { spots[a].x.cmp(spots[b].x) } }
     let nearest = Vec.filled<f64>(spots.len(), std.f64.INFINITY)
@@ -77,8 +81,8 @@ pub fn nearest_neighbours(spots: [Spot], reach: f64) -> Vec<f64> {
             if spots[there].x - spots[here].x > reach { break }
             let away = std.f64.hypot(spots[there].x - spots[here].x, spots[there].y - spots[here].y)
             if away > reach { continue }
-            nearest[here] = std.f64.min(nearest[here], away)
-            nearest[there] = std.f64.min(nearest[there], away)
+            if magnitudes[there] < magnitudes[here] + depth { nearest[here] = std.f64.min(nearest[here], away) }
+            if magnitudes[here] < magnitudes[there] + depth { nearest[there] = std.f64.min(nearest[there], away) }
         }
     }
     nearest
@@ -87,30 +91,33 @@ pub fn nearest_neighbours(spots: [Spot], reach: f64) -> Vec<f64> {
 priv fn candidates_in(map: SkyMap, stars: [SpectrumStar], config: Config) -> Vec<Candidate> {
     let places: Vec<(u64, Spot)> = []
     let spots: Vec<Spot> = []
+    let magnitudes: Vec<f64> = []
     for i in 0..stars.len() {
         if map.pixel_of(stars[i].place, config) is .Some(at) {
             places.push((i, Spot { x: at.x, y: at.y }))
             spots.push(Spot { x: at.x, y: at.y })
+            magnitudes.push(stars[i].magnitude)
         }
     }
     let reach = std.f64.max(config.probe_neighbour_pixels, config.correction_neighbour * config.probe_circle_pixels)
     let nearest = nearest_neighbours(spots, reach)
+    let rivals = nearest_rivals(spots, magnitudes, reach, config.rival_magnitudes)
     let candidates: Vec<Candidate> = []
     for i in 0..places.len() {
         let (star, predicted) = places[i]
-        if map.is_inside(predicted.x, predicted.y, 0.0) { candidates.push(Candidate { star, predicted, neighbour: nearest[i] }) }
+        if map.is_inside(predicted.x, predicted.y, 0.0) { candidates.push(Candidate { star, predicted, neighbour: nearest[i], rival: rivals[i] }) }
     }
     candidates
 }
 
-priv fn middle_radii(profiles: [Option<Profile>], limit: f64) -> Option<[f64; 3]> {
+priv fn middle_radii(profiles: [Option<Profile>], limit: f64, least: u64) -> Option<[f64; 3]> {
     let lists: Vec<Vec<f64>> = [[], [], []]
     for one in profiles {
         let .Some(profile) = one else { continue }
         if !profile.is_bright || !(profile.peak < limit) { continue }
         for plane in 0..COLOURS { lists[plane].push(profile.radii[plane]) }
     }
-    if lists[0].is_empty() { return .None }
+    if lists[0].len() < least { return .None }
     .Some([bfits_bg.median(lists[0].clone()) ?? 0.0, bfits_bg.median(lists[1].clone()) ?? 0.0, bfits_bg.median(lists[2].clone()) ?? 0.0])
 }
 
@@ -121,6 +128,30 @@ priv fn probe_sizes(circle: f64, config: Config) -> Sizes {
     Sizes { circle, wide: circle, ring_inner: config.probe_ring_inner_pixels * growth, ring_outer: config.probe_ring_outer_pixels * growth }
 }
 
+priv fn usual_width(file: [u8], scene: Scene, candidates: [Candidate], stars: [SpectrumStar], limit: f64, config: Config, workers: u64) -> Option<f64> needs { std.tasks.Tasks } {
+    let lonely: Vec<u64> = []
+    for i in 0..candidates.len() {
+        if candidates[i].neighbour >= config.width_neighbour_pixels { lonely.push(i) }
+    }
+    lonely.sort_by { a, b => if stars[candidates[a].star].magnitude == stars[candidates[b].star].magnitude { a.cmp(b) } else { stars[candidates[a].star].magnitude.cmp(stars[candidates[b].star].magnitude) } }
+    let widths: Vec<f64> = []
+    let start: u64 = 0
+    while start < lonely.len() && widths.len() < config.width_stars {
+        let batch = std.num.min(config.width_stars, lonely.len() - start)
+        let measured = std.tasks.for_n_bounded(batch, workers) { i => half_height_width(file, scene.frame, scene.coverage, candidates[lonely[start + i]].predicted, limit, config) }
+        for one in measured {
+            if one is .Some(width) && widths.len() < config.width_stars { widths.push(width) }
+        }
+        start += batch
+    }
+    if widths.len() < config.width_stars_least { .None } else { bfits_bg.median(move widths) }
+}
+
+priv fn grown_for(width: f64, config: Config) -> Config {
+    let growth = width / config.usual_width_pixels
+    Config { centre_sigma_pixels: config.centre_sigma_pixels * growth, centre_reach_pixels: config.centre_reach_pixels * growth, max_shift_pixels: config.max_shift_pixels * growth, probe_stars_least: config.width_stars_least, correction_neighbour: config.correction_neighbour_when_wide, probe_circle_pixels: sizes_for(width / 2.0, config).wide, ..config.clone() }
+}
+
 priv fn half_light(file: [u8], scene: Scene, found: [(Candidate, Spot)], limit: f64, config: Config, workers: u64) -> Option<[f64; 3]> needs { std.tasks.Tasks } {
     let circle = config.probe_circle_pixels
     let radii: Option<[f64; 3]> = .None
@@ -128,9 +159,9 @@ priv fn half_light(file: [u8], scene: Scene, found: [(Candidate, Spot)], limit: 
         let sizes = probe_sizes(circle, config)
         let apart = config.probe_neighbour_pixels * circle / config.probe_circle_pixels
         let profiles = std.tasks.for_n_bounded(found.len(), workers) { i => if found[i].0.neighbour >= apart { star_profile(file, scene.frame, scene.coverage, found[i].1, sizes, config) } else { Option<Profile>.None } }
-        let .Some(middle) = middle_radii(profiles, limit) else { return radii }
+        let .Some(middle) = middle_radii(profiles, limit, config.probe_stars_least) else { return radii }
         radii = .Some(middle)
-        let wanted = config.wide_circle * largest_of(middle)
+        let wanted = sizes_for(largest_of(middle), config).wide
         if wanted <= circle * config.probe_growth { break }
         circle = wanted
     }
@@ -138,11 +169,13 @@ priv fn half_light(file: [u8], scene: Scene, found: [(Candidate, Spot)], limit: 
 }
 
 pub fn sizes_for(half_light_pixels: f64, config: Config) -> Sizes {
+    let usual = std.f64.min(half_light_pixels, config.usual_half_light_pixels)
+    let beyond = half_light_pixels - usual
     Sizes {
-        circle: std.f64.max(config.circle * half_light_pixels, config.circle_least_pixels),
-        wide: std.f64.max(config.wide_circle * half_light_pixels, config.circle_least_pixels),
-        ring_inner: std.f64.max(config.ring_inner * half_light_pixels, config.circle_least_pixels),
-        ring_outer: std.f64.max(config.ring_outer * half_light_pixels, config.circle_least_pixels * config.ring_outer / config.ring_inner),
+        circle: std.f64.max(config.circle * usual + config.circle_beyond * beyond, config.circle_least_pixels),
+        wide: std.f64.max(config.wide_circle * usual + config.wide_circle_beyond * beyond, config.circle_least_pixels),
+        ring_inner: std.f64.max(config.ring_inner * usual + config.ring_inner_beyond * beyond, config.circle_least_pixels),
+        ring_outer: std.f64.max(config.ring_outer * usual + config.ring_outer_beyond * beyond, config.circle_least_pixels * config.ring_outer / config.ring_inner),
     }
 }
 
@@ -165,10 +198,16 @@ priv fn is_clear_in_wide(measured: Measured, least: f64) -> bool {
     true
 }
 
-pub fn select_stars(file: [u8], scene: Scene, map: SkyMap, stars: [SpectrumStar], responses: [Response], config: Config, workers: u64) -> Selection needs { std.tasks.Tasks } {
-    let candidates = candidates_in(map, stars, config)
+pub fn select_stars(file: [u8], scene: Scene, map: SkyMap, stars: [SpectrumStar], responses: [Response], base: Config, workers: u64) -> Selection needs { std.tasks.Tasks } {
+    let candidates = candidates_in(map, stars, base)
+    let limit = base.saturation_share * (base.saturation ?? scene.full_scale)
+    let star_width = usual_width(file, scene, candidates, stars, limit, base, workers)
+    let is_wide = star_width is .Some(found_width) && found_width > base.usual_width_pixels
+    let config = if is_wide { grown_for(star_width ?? 0.0, base) } else { base.clone() }
+    if is_wide {
+        for candidate in mut candidates { candidate.neighbour = candidate.rival }
+    }
     let located = std.tasks.for_n_bounded(candidates.len(), workers) { i => locate_star(file, scene.frame, scene.coverage, candidates[i].predicted, config) }
-    let limit = config.saturation_share * (config.saturation ?? scene.full_scale)
     let dropped = Dropped {}
     let found: Vec<(Candidate, Spot)> = []
     for i in 0..candidates.len() {
@@ -179,7 +218,7 @@ pub fn select_stars(file: [u8], scene: Scene, map: SkyMap, stars: [SpectrumStar]
         }
     }
     let radii = half_light(file, scene, found, limit, config, workers)
-    let sizes = sizes_for(if radii is .Some(three) { largest_of(three) } else { config.probe_circle_pixels / config.wide_circle }, config)
+    let sizes = sizes_for(if radii is .Some(three) { largest_of(three) } else if is_wide { (star_width ?? 0.0) / 2.0 } else { config.probe_circle_pixels / config.wide_circle }, config)
     let measures = std.tasks.for_n_bounded(found.len(), workers) { i => measure_star(file, scene.frame, scene.coverage, found[i].1, sizes, config) }
     let kept: Vec<Star> = []
     for i in 0..found.len() {
@@ -205,7 +244,7 @@ pub fn select_stars(file: [u8], scene: Scene, map: SkyMap, stars: [SpectrumStar]
         }
         used.push(UsedStar { expected, flux: [star.measured.colours[0].flux * factors[0], star.measured.colours[1].flux * factors[1], star.measured.colours[2].flux * factors[2]] })
     }
-    Selection { in_picture: candidates.len(), dropped, used, half_light_radius: radii, sizes, size_correction, correction_stars: correction_list[0].len() }
+    Selection { in_picture: candidates.len(), dropped, used, star_width, half_light_radius: radii, sizes, size_correction, correction_stars: correction_list[0].len() }
 }
 
 priv fn usual_profiles(kept: [Star], config: Config) -> Vec<Star> {

@@ -28,7 +28,7 @@ pub struct ProtectedFolder {
     path: str
 }
 
-pub fn guard_paths(job: Job, options: Spcc, folders: [ProtectedFolder], tiles: str) -> OutputPlaces needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+pub fn guard_paths(job: Job, options: Spcc, folders: [ProtectedFolder], tiles: [str]) -> OutputPlaces needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
     let input = path_text("the input", job.input)?
     let input_path = std.path.resolve(input)?
     let input_file = std.sys.Fs.stat_follow_os(job.input)?.file_id()
@@ -51,7 +51,9 @@ pub fn guard_paths(job: Job, options: Spcc, folders: [ProtectedFolder], tiles: s
         for folder in folders {
             if is_within(place, folder.path) { fail Refusal { reason: "${place.label} is inside the ${folder.label}. Results are never written there" } }
         }
-        if is_file_of(place, tiles) { fail Refusal { reason: "${place.label} is a file of the star cache. Those are never replaced" } }
+        for folder in tiles {
+            if is_file_of(place, folder) { fail Refusal { reason: "${place.label} is a file of the star cache. Those are never replaced" } }
+        }
         for j in 0..i {
             if places[j].path == place.path || same_file(places[j].file, place.file) { fail Refusal { reason: "${places[j].label} and ${place.label} are the same file" } }
         }

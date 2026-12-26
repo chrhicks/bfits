@@ -267,6 +267,50 @@ pub struct SensorChoice {
     channels: Vec<CurveEntry>
 }
 
+priv fn without_last_digits(name: str) -> str {
+    let bytes = std.bytes.of_str(name)
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] >= '0' && bytes[end - 1] <= '9' { end -= 1 }
+    name[..end]
+}
+
+priv fn is_all(text: str, low: u8, high: u8) -> bool {
+    for byte in std.bytes.of_str(std.text.ascii_upper_str(text)) {
+        if byte < low || byte > high { return false }
+    }
+    !text.is_empty()
+}
+
+pub fn family_names(name: str) -> Vec<str> {
+    let parts = std.text.trim(name).split("/")
+    let first = std.text.trim(parts[0])
+    let names: Vec<str> = [first.clone()]
+    let stem = without_last_digits(first)
+    for i in 1..parts.len() {
+        let part = std.text.trim(parts[i])
+        names.push(if is_all(part, '0', '9') { "$stem$part" } else { part.clone() })
+    }
+    names
+}
+
+priv fn is_variant(member: str, asked: str) -> bool {
+    let wanted = std.text.trim(asked)
+    if wanted.is_empty() || without_last_digits(wanted) == wanted || member.len() <= wanted.len() { return false }
+    std.text.ascii_lower_str(member).starts_with(std.text.ascii_lower_str(wanted)) && is_all(member[wanted.len()..], 'A', 'Z')
+}
+
+priv fn family_monos(folder: CurveFolder, asked: str) -> Vec<u64> {
+    let named: Vec<u64> = []
+    let variants: Vec<u64> = []
+    for i in 0..folder.entries.len() {
+        let entry = folder.entries[i]
+        if !(entry.kind is .MonoSensor) { continue }
+        let members = family_names(entry.name)
+        if members.any({ member => is_same_name(member, asked) }) { named.push(i) } else if members.any({ member => is_variant(member, asked) }) { variants.push(i) }
+    }
+    if named.is_empty() { variants } else { named }
+}
+
 pub fn find_sensor(folder: CurveFolder, asked: str, wish: SensorWish) -> SensorChoice fails { Refusal } {
     let models: Vec<u64> = []
     let monos: Vec<u64> = []
@@ -275,12 +319,13 @@ pub fn find_sensor(folder: CurveFolder, asked: str, wish: SensorWish) -> SensorC
         if entry.kind is .ColourSensor && is_same_name(entry.model, asked) { models.push(i) }
         if entry.kind is .MonoSensor && is_same_name(entry.name, asked) { monos.push(i) }
     }
+    if monos.is_empty() { monos = family_monos(folder, asked) }
     if models.is_empty() && monos.is_empty() { fail Refusal { reason: unknown_name(folder, [.ColourSensor, .MonoSensor], "--sensor", asked) } }
     let only: SensorType = if monos.is_empty() { .Osc } else { .Mono }
     let chosen = wish.required ?? (if monos.is_empty() || models.is_empty() { only } else { wish.preferred })
     if (if chosen is .Mono { monos.is_empty() } else { models.is_empty() }) { fail Refusal { reason: "--sensor \"$asked\" is not in the curve folder as ${chosen.label()}, only as ${only.label()}" } }
     if chosen is .Mono {
-        if monos.len() > 1 { fail Refusal { reason: "--sensor \"$asked\" is unclear: the curve folder has ${monos.len()} mono sensors with that name" } }
+        if monos.len() > 1 { fail Refusal { reason: "--sensor \"$asked\" is unclear: the curve folder has ${monos.len()} mono sensors for that name" } }
         let entry = usable(folder.entries[monos[0]])?
         return SensorChoice { label: entry.name.clone(), is_mono: true, channels: [entry.clone(), entry.clone(), entry] }
     }

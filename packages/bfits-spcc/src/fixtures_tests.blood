@@ -19,7 +19,9 @@ pub struct Shot {
     numbers: Vec<(str, str)> = []
     has_position: bool = true
     has_curl_in_sky: bool = true
+    plane_factors: Vec<(str, str)> = []
     stars: u64 = 150
+    blur: f64 = 1.0
     hole: Option<u64> = Option.None
 }
 
@@ -34,9 +36,9 @@ pub fn shot_cards(shot: Shot) -> std.bytes.Bytes {
     for card in shot.texts { out.text(card.0, card.1) }
     for card in shot.numbers { out.number(card.0, card.1) }
     if shot.has_position {
-        let ending = if shot.has_curl_in_sky { "-SIP" } else { "" }
-        out.text("CTYPE1", "RA---TAN$ending")
-        out.text("CTYPE2", "DEC--TAN$ending")
+        let projection = if !shot.plane_factors.is_empty() { "TPV" } else if shot.has_curl_in_sky { "TAN-SIP" } else { "TAN" }
+        out.text("CTYPE1", "RA---$projection")
+        out.text("CTYPE2", "DEC--$projection")
         out.number("CRPIX1", "${bfits_bg.number_text(shot.width.to_f64() / 2.0 + 0.5)}")
         out.number("CRPIX2", "${bfits_bg.number_text(shot.height.to_f64() / 2.0 + 0.5)}")
         out.number("CRVAL1", bfits_bg.number_text(MADE_RA_DEGREES))
@@ -45,12 +47,17 @@ pub fn shot_cards(shot: Shot) -> std.bytes.Bytes {
         out.number("CD1_2", "0.00001")
         out.number("CD2_1", "0.00001")
         out.number("CD2_2", bfits_bg.number_text(MADE_PIXEL_DEGREES))
-        if shot.has_curl_in_sky {
+        for factor in shot.plane_factors { out.number(factor.0, factor.1) }
+        if projection == "TAN-SIP" {
             for order in ["A_ORDER", "B_ORDER"] { out.whole(order, 2) }
             for term in [("A_2_0", "1.0E-5"), ("A_1_1", "0.0"), ("A_0_2", "-4.0E-6"), ("B_2_0", "3.0E-6"), ("B_1_1", "0.0"), ("B_0_2", "8.0E-6")] { out.number(term.0, term.1) }
         }
     }
     bfits_bg.HeaderWriter.finish(move out)
+}
+
+pub fn bent_shot() -> Shot {
+    Shot { plane_factors: [("PV1_0", "0.003"), ("PV1_1", "1.004"), ("PV1_2", "-0.003"), ("PV1_4", "0.012"), ("PV1_7", "0.22"), ("PV1_9", "0.12"), ("PV1_11", "0.09"), ("PV1_39", "0.2"), ("PV2_0", "-0.002"), ("PV2_1", "0.997"), ("PV2_5", "-0.015"), ("PV2_7", "-0.17"), ("PV2_10", "-0.11"), ("PV2_23", "0.3")] }
 }
 
 pub fn shot_map(shot: Shot) -> SkyMap fails { Refusal, bfits_bg.Refusal } {
@@ -177,7 +184,7 @@ pub fn made_picture(shot: Shot, stars: [MadeStar], responses: [Response], white:
     for star in stars {
         for plane in 0..COLOURS {
             let light = 10_000_000_000_000_000.0f64 * responses[plane].signal(star.flux) / white[plane] / MADE_GAINS[plane]
-            stamp(mut planes[plane], shot, star, light, MADE_WIDTHS[plane])
+            stamp(mut planes[plane], shot, star, light, MADE_WIDTHS[plane] * shot.blur)
         }
     }
     let bytes = shot_cards(shot)
@@ -193,11 +200,13 @@ pub fn made_picture(shot: Shot, stars: [MadeStar], responses: [Response], white:
 }
 
 priv fn stamp(mut plane: Vec<f64>, shot: Shot, star: MadeStar, light: f64, sigma: f64) {
-    let left = std.f64.max(star.x - MADE_REACH_PIXELS, 0.0).ceil().to_u64()
-    let top = std.f64.max(star.y - MADE_REACH_PIXELS, 0.0).ceil().to_u64()
+    let reach = MADE_REACH_PIXELS * std.f64.max(shot.blur * 0.7, 1.0)
+    let side = 2 * reach.to_u64() + 1
+    let left = std.f64.max(star.x - reach, 0.0).ceil().to_u64()
+    let top = std.f64.max(star.y - reach, 0.0).ceil().to_u64()
     let peak = light / (std.f64.TAU * sigma * sigma)
-    for y in top..std.num.min(top + 19, shot.height) {
-        for x in left..std.num.min(left + 19, shot.width) {
+    for y in top..std.num.min(top + side, shot.height) {
+        for x in left..std.num.min(left + side, shot.width) {
             let dx = x.to_f64() - star.x
             let dy = y.to_f64() - star.y
             plane[y * shot.width + x] += peak * (-(dx * dx + dy * dy) / (2.0 * sigma * sigma)).exp()
@@ -218,7 +227,7 @@ pub fn write_scene(base: str, shot: Shot) -> Vec<MadeStar> needs { std.sys.Fs } 
     std.sys.Fs.write("$base/in.fits", made_picture(shot, stars, optics.responses, optics.white_signal))?
     let map = shot_map(shot)?
     let config = Config {}
-    std.sys.Fs.make_dir_all(tile_folder("$base/cache", config.tile_level))?
+    std.sys.Fs.make_dir_all(tile_folder("$base/cache", .Gavo, config.tile_level))?
     for tile in tiles_of(map, config) {
         for index in 0u64..3 {
             let band = band_at(index, config)
@@ -226,7 +235,7 @@ pub fn write_scene(base: str, shot: Shot) -> Vec<MadeStar> needs { std.sys.Fs } 
             for star in stars {
                 if index == 0 && tile_of_id(star.id, config.tile_level) == tile { mine.push(star.clone()) }
             }
-            std.sys.Fs.write("${tile_folder("$base/cache", config.tile_level)}/${tile_name(tile, band)}", tile_file(tile, band, made_rows(mine), config).view_of().to_vec())?
+            std.sys.Fs.write("${tile_folder("$base/cache", .Gavo, config.tile_level)}/${tile_name(tile, band)}", tile_file(.Gavo, tile, band, made_rows(mine), config).view_of().to_vec())?
         }
     }
     stars
@@ -292,12 +301,51 @@ pub fn fake_service(base: str, script: str) -> Config needs { std.sys.Fs } fails
         "printf '%s\\n' \"$$@\" > \"$$base/asked-$$$$\"",
         "printf x >> \"$$base/calls\"",
         "call=$$(wc -c < \"$$base/calls\" | tr -d ' ')",
-        "reply() { printf '\\nbfits-status %s\\nbfits-type %s\\nbfits-wait %s\\n' \"$$1\" \"$$2\" \"$$3\" >&2; }",
+        "reply() { printf '\\nbfits-status %s\\nbfits-type %s\\nbfits-wait %s\\nbfits-range %s\\n' \"$$1\" \"$$2\" \"$$3\" \"$$4\" >&2; }",
+        "piece() { while [ \"$$1\" != --range ]; do shift; done; a=$${2%-*}; b=$${2#*-}; tail -c +$$((a + 1)) \"$$base/mirror.dat\" | head -c $$((b - a + 1)); reply 206 application/octet-stream '' \"bytes $$a-$$b/999\"; }",
         "table() { cat \"$$1\"; reply 200 application/fits ''; }",
         script.clone(),
     ]
     std.sys.Fs.write("$base/curl.sh", std.bytes.of_str("${std.text.join(lines, "\n")}\n"))?
-    Config { curl_program: "/bin/sh", curl_first_words: ["$base/curl.sh"], retry_pause_ms: 10 }
+    Config { curl_program: "/bin/sh", curl_first_words: ["$base/curl.sh"], retry_pause_ms: 10, providers: [.Gavo] }
+}
+
+pub fn mirror_file(stars: [MadeStar], chunk: u64) -> Vec<u8> {
+    let first_cell = chunk << 14
+    let sorted: Vec<(u64, u64)> = []
+    for i in 0..stars.len() {
+        let cell = tile_of(bfits_solve.SkyPoint { ra: stars[i].ra * bfits_solve.DEGREE, dec: stars[i].dec * bfits_solve.DEGREE }, 8)
+        if chunk_of(cell >> 6, 5) == chunk { sorted.push((cell - first_cell, i)) }
+    }
+    sorted.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let out = std.bytes.Bytes.new()
+    out.resize(48, 0)
+    out.push_bytes([3u8, 8, 2, 1, 1])
+    out.push_u32_le(chunk.to_u32())
+    out.push_u32_le(first_cell.to_u32())
+    out.push_u32_le((first_cell + 16_383).to_u32())
+    out.resize(128, 0)
+    let count: u64 = 0
+    for cell in 0u64..16_384 {
+        while count < sorted.len() && sorted[count].0 == cell { count += 1 }
+        out.push_u32_le(count.to_u32())
+    }
+    for one in sorted { push_mirror_star(mut out, stars[one.1]) }
+    out.view_of().to_vec()
+}
+
+pub fn push_mirror_star(mut out: std.bytes.Bytes, star: MadeStar) {
+    for angle in [star.ra, star.dec] {
+        let raw = (angle * 2_147_483_647.0 / 360.0).round()
+        out.push_u32_le((if raw < 0.0 { raw + 4_294_967_296.0 } else { raw }).to_u32())
+    }
+    out.push_u32_le(0)
+    out.push_u16_le((star.magnitude * 1000.0).round().to_u16())
+    out.push_bytes([16u8])
+    for sample in 0u64..343 {
+        let is_ours = sample >= 32 && sample % 5 == 2 && sample <= 232
+        out.push_u16_le(if is_ours { (star.flux[(sample - 32) / 5] * 10_000_000_000_000_000.0).to_f16().to_bits() } else { 0 })
+    }
 }
 
 pub fn calls_to(base: str) -> u64 needs { std.sys.Fs } {
