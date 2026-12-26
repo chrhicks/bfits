@@ -24,6 +24,8 @@ pub struct Spcc {
     preview: Option<std.path.OsPath>,
     @cli.Command(help: "Most parallel workers. The result is the same for any number", default: "8")
     threads: u64,
+    @cli.Command(help: "Fewest usable stars, from 8 to 1000. Below 20 their colours must agree closely [default: 20, or 8 for a picture smaller than 0.25 square degrees]", value_name: "N")
+    min_stars: Option<u64>,
     @cli.Command(help: "Give the sky the same level in all colours. This is the default", section: "Sky options")
     bg_neutralize: bool,
     @cli.Command(help: "Leave the sky level alone, for a stack whose background is handled elsewhere", section: "Sky options")
@@ -73,6 +75,20 @@ pub fn network_seconds(options: Spcc, config: Config) -> u64 fails { Refusal } {
     let .Some(seconds) = options.network_timeout else { return config.network_seconds }
     if seconds == 0 || seconds > config.network_most_seconds { fail Refusal { reason: "--network-timeout must be between 1 and ${config.network_most_seconds} seconds" } }
     seconds
+}
+
+@derive(Copy)
+pub struct StarNeed {
+    wanted: u64
+    least: u64
+    least_snr: f64
+}
+
+pub fn star_need(options: Spcc, square_degrees: f64, config: Config) -> StarNeed fails { Refusal } {
+    let is_narrow = square_degrees < config.narrow_square_degrees
+    let given = options.min_stars ?? config.min_stars
+    if given < config.min_stars_when_narrow || given > config.min_stars_most { fail Refusal { reason: "--min-stars must be between ${config.min_stars_when_narrow} and ${config.min_stars_most}" } }
+    StarNeed { wanted: if is_narrow { std.num.max(given, config.few_stars) } else { given }, least: if is_narrow && options.min_stars.is_none() { config.min_stars_when_narrow } else { given }, least_snr: if is_narrow { config.min_snr_when_narrow } else { config.min_snr } }
 }
 
 @derive(Copy, Eq)
@@ -183,6 +199,8 @@ pub enum WarningCode {
     SlopeUnusual
     WhiteOutsideSpan
     FewStars
+    FewCalibrationStars
+    FaintStarsMissing
     NoSizeCorrection
     LightOutsideSpectra
     BlockingFilterMissing
@@ -196,6 +214,8 @@ pub fn WarningCode.name(code: WarningCode) -> str {
         .SlopeUnusual => "slopeUnusual",
         .WhiteOutsideSpan => "whiteOutsideSpan",
         .FewStars => "fewStars",
+        .FewCalibrationStars => "fewCalibrationStars",
+        .FaintStarsMissing => "faintStarsMissing",
         .NoSizeCorrection => "noSizeCorrection",
         .LightOutsideSpectra => "lightOutsideSpectra",
         .BlockingFilterMissing => "blockingFilterMissing",

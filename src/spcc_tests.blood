@@ -21,7 +21,7 @@ test "spcc is listed with its options" {
         }
         let help = say("", "--help")?
         assert help.code == 0
-        for option in ["--sensor", "--sensor-type", "--filter", "--red-filter", "--green-filter", "--blue-filter", "--narrowband", "--wb-ref", "--bg-neutralize", "--no-bg-neutralize", "--spcc-db", "--gaia-cache", "--offline", "--network-timeout", "--solve", "--catalog", "--json", "--preview", "--overwrite", "--threads", "--list-sensors", "--list-filters", "--list-wb-refs", "--out"] { assert help.out.contains(option) }
+        for option in ["--sensor", "--sensor-type", "--filter", "--red-filter", "--green-filter", "--blue-filter", "--narrowband", "--wb-ref", "--bg-neutralize", "--no-bg-neutralize", "--spcc-db", "--gaia-cache", "--offline", "--network-timeout", "--min-stars", "--solve", "--catalog", "--json", "--preview", "--overwrite", "--threads", "--list-sensors", "--list-filters", "--list-wb-refs", "--out"] { assert help.out.contains(option) }
     }
 }
 
@@ -67,5 +67,20 @@ test "the input and its side files are never replaced" {
         assert std.sys.Fs.read("$root/in.fits")? == before
         assert bfits_spcc.files_in(root) == ["cache", "curves", "in.fits"]
         assert say(root, "@in.fits --out @out.fits")?.code == 2 && say(root, "--threads x")?.code == 2
+    }
+}
+
+test "a narrow stack with few stars is calibrated with a warning, unless more stars are asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("bfits-spcc")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        let _ = bfits_spcc.write_scene(root, bfits_spcc.Shot { stars: 20, cached_bands: 6 })?
+        let few = say(root, "$ASKED --out @few.fits --json -")?
+        assert few.code == 0 && few.out.contains("\"fewCalibrationStars\"") && few.err.contains("stars could be used. Their colours agree")
+        let asked = say(root, "$ASKED --out @asked.fits --min-stars 20")?
+        assert asked.code == 3 && asked.err.contains("20 are needed")
+        assert say(root, "$ASKED --out @bad.fits --min-stars 3")?.code == 2
+        assert bfits_spcc.files_in(root) == ["cache", "curves", "few.fits", "in.fits"]
     }
 }

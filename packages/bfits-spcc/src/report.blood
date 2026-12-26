@@ -25,6 +25,7 @@ pub struct GaiaSummary {
     fetched: u64
     bytes_fetched: u64
     magnitude_limit: f64
+    faint_bands: u64
     stars: u64
     stars_dropped: u64
 }
@@ -46,6 +47,7 @@ pub struct Finding {
     uncovered: u64
     tallies: Vec<PlaneTally>
     warnings: Vec<Warning>
+    need: StarNeed
     config: Config
     workers: bfits_bg.Workers
     times: StageTimes
@@ -96,7 +98,8 @@ pub fn report_text(finding: Finding) -> str fails { std.json.Bad } {
     }
     w.field_u64("level", finding.config.tile_level)
     number_field(mut w, "magnitudeLimit", finding.gaia.magnitude_limit)?
-    for one in [("tiles", finding.gaia.tiles), ("bands", finding.gaia.bands), ("requests", finding.gaia.requests), ("tileFilesFromCache", finding.gaia.from_cache), ("tileFilesFetched", finding.gaia.fetched), ("tilesFromCache", finding.gaia.from_cache), ("tilesFetched", finding.gaia.fetched), ("bytesFetched", finding.gaia.bytes_fetched), ("stars", finding.gaia.stars), ("starsInPicture", finding.selection.in_picture), ("starsDropped", finding.gaia.stars_dropped)] { w.field_u64(one.0, one.1) }
+    if finding.gaia.faint_bands > 0 { w.field_str("faintSource", finding.config.faint_provider.label()) } else { w.field_null("faintSource") }
+    for one in [("tiles", finding.gaia.tiles), ("bands", finding.gaia.bands), ("faintBands", finding.gaia.faint_bands), ("requests", finding.gaia.requests), ("tileFilesFromCache", finding.gaia.from_cache), ("tileFilesFetched", finding.gaia.fetched), ("tilesFromCache", finding.gaia.from_cache), ("tilesFetched", finding.gaia.fetched), ("bytesFetched", finding.gaia.bytes_fetched), ("stars", finding.gaia.stars), ("starsInPicture", finding.selection.in_picture), ("starsDropped", finding.gaia.stars_dropped)] { w.field_u64(one.0, one.1) }
     w.end_object()
     star_fields(mut w, finding.selection)?
     w.key("fits")
@@ -165,10 +168,10 @@ priv fn settings_fields(mut w: std.json.Writer, finding: Finding) fails { std.js
     w.field_bool("offline", finding.is_offline)
     w.field_u64("networkTimeoutSeconds", config.network_seconds)
     w.field_u64("targetStars", config.target_stars)
-    w.field_u64("minStars", config.min_stars)
+    w.field_u64("minStars", finding.need.least)
     w.field_u64("skyTilePixels", config.sky_tile_pixels)
     for one in [
-        ("saturationShare", config.saturation_share), ("minSnr", config.min_snr), ("maxShiftPixels", config.max_shift_pixels), ("neighbourRadii", config.neighbour_radii),
+        ("saturationShare", config.saturation_share), ("minSnr", finding.selection.min_snr), ("maxShiftPixels", config.max_shift_pixels), ("neighbourRadii", config.neighbour_radii),
         ("profileSigmas", config.profile_sigmas), ("tukey", config.tukey), ("freeSlopeSpan", config.free_slope_span), ("skyShare", config.sky_share),
     ] { number_field(mut w, one.0, one.1)? }
     w.end_object()

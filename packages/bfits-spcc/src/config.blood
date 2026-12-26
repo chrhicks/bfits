@@ -5,6 +5,8 @@ pub struct Config {
     cover_points: u64 = 129
     band_floor_magnitude: f64 = -5.0
     band_edges_magnitude: [f64; 3] = [13.0, 14.0, 15.0]
+    faint_edges_magnitude: [f64; 3] = [16.0, 17.0, 17.65]
+    faint_provider: Provider = Provider.Gavo
     target_stars: u64 = 1000
 
     curl_program: str = "curl"
@@ -20,7 +22,7 @@ pub struct Config {
     network_most_seconds: u64 = 86_400
     first_provider_seconds: u64 = 60
     first_provider_share: u64 = 2
-    user_agent: str = "bfits/0.8"
+    user_agent: str = "bfits/0.9"
     max_rows: u64 = 100_000
     max_reply_bytes: u64 = 40_000_000
     connect_seconds: u64 = 10
@@ -106,6 +108,11 @@ pub struct Config {
     slope_high: f64 = 1.5
     min_stars: u64 = 20
     few_stars: u64 = 100
+    narrow_square_degrees: f64 = 0.25
+    min_stars_when_narrow: u64 = 8
+    min_snr_when_narrow: f64 = 20.0
+    min_stars_most: u64 = 1000
+    tight_scatter_magnitudes: f64 = 0.1
 
     sky_tile_pixels: u64 = 64
     sky_covered_share: f64 = 0.9

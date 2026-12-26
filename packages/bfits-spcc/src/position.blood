@@ -343,4 +343,6 @@ pub fn SkyMap.pixel_of(map: SkyMap, point: bfits_solve.SkyPoint, config: Config)
     .None
 }
 
+pub fn SkyMap.square_degrees(map: SkyMap) -> f64 { (map.matrix[0] * map.matrix[3] - map.matrix[1] * map.matrix[2]).abs() * map.width.to_f64() * map.height.to_f64() }
+
 pub fn SkyMap.arcseconds_per_pixel(map: SkyMap) -> f64 { (map.matrix[0] * map.matrix[3] - map.matrix[1] * map.matrix[2]).abs().sqrt() * 3600.0 }

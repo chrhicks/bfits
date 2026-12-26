@@ -9,6 +9,7 @@ const MADE_STARS: u64 = 150
 const MADE_EDGE_PIXELS: f64 = 34.0
 const MADE_WIDTHS: [f64; 3] = [1.35, 1.2, 1.25]
 const MADE_REACH_PIXELS: f64 = 9.0
+const MADE_FAINT_MAGNITUDE: f64 = 15.2
 
 pub struct Shot {
     width: u64 = 900
@@ -21,6 +22,10 @@ pub struct Shot {
     has_curl_in_sky: bool = true
     plane_factors: Vec<(str, str)> = []
     stars: u64 = 150
+    bright_stars: u64 = 150
+    faint_step: f64 = 0.001
+    colour_spread: f64 = 0.0
+    cached_bands: u64 = 3
     blur: f64 = 1.0
     hole: Option<u64> = Option.None
 }
@@ -166,7 +171,7 @@ pub fn made_stars(shot: Shot) -> Vec<MadeStar> fails { Refusal, bfits_bg.Refusal
         let place = map.sky_at(x, y)
         let light = 0.2 + 1.6 * dice.unit()
         let tilt = -0.9 + 1.8 * dice.unit()
-        stars.push(MadeStar { x, y, id: first_id_of(tile_of(place, 5), 5) + 1000 * i + 7, ra: place.ra / bfits_solve.DEGREE, dec: place.dec / bfits_solve.DEGREE, magnitude: 11.0 + 0.001 * i.to_f64(), flux: made_flux(tilt, light), light })
+        stars.push(MadeStar { x, y, id: first_id_of(tile_of(place, 5), 5) + 1000 * i + 7, ra: place.ra / bfits_solve.DEGREE, dec: place.dec / bfits_solve.DEGREE, magnitude: if i < shot.bright_stars { 11.0 + 0.001 * i.to_f64() } else { MADE_FAINT_MAGNITUDE + shot.faint_step * (i - shot.bright_stars).to_f64() }, flux: made_flux(tilt, light), light })
     }
     stars
 }
@@ -183,7 +188,7 @@ pub fn made_picture(shot: Shot, stars: [MadeStar], responses: [Response], white:
     for plane in 0..COLOURS { planes.push(Vec.from_fn(shot.width * shot.height) { _ => shot.levels[plane] + shot.noise * (dice.unit() + dice.unit() + dice.unit() - 1.5) * 2.0 }) }
     for star in stars {
         for plane in 0..COLOURS {
-            let light = 10_000_000_000_000_000.0f64 * responses[plane].signal(star.flux) / white[plane] / MADE_GAINS[plane]
+            let light = 10_000_000_000_000_000.0f64 * responses[plane].signal(star.flux) / white[plane] / MADE_GAINS[plane] * (shot.colour_spread * (dice.unit() - 0.5)).exp()
             stamp(mut planes[plane], shot, star, light, MADE_WIDTHS[plane] * shot.blur)
         }
     }
@@ -229,11 +234,11 @@ pub fn write_scene(base: str, shot: Shot) -> Vec<MadeStar> needs { std.sys.Fs } 
     let config = Config {}
     std.sys.Fs.make_dir_all(tile_folder("$base/cache", .Gavo, config.tile_level))?
     for tile in tiles_of(map, config) {
-        for index in 0u64..3 {
+        for index in 0..shot.cached_bands {
             let band = band_at(index, config)
             let mine: Vec<MadeStar> = []
             for star in stars {
-                if index == 0 && tile_of_id(star.id, config.tile_level) == tile { mine.push(star.clone()) }
+                if star.magnitude >= band.low && star.magnitude < band.high && tile_of_id(star.id, config.tile_level) == tile { mine.push(star.clone()) }
             }
             std.sys.Fs.write("${tile_folder("$base/cache", .Gavo, config.tile_level)}/${tile_name(tile, band)}", tile_file(.Gavo, tile, band, made_rows(mine), config).view_of().to_vec())?
         }

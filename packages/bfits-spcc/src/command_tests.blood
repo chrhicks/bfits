@@ -72,7 +72,7 @@ test "a stack with a strong TPV distortion gives its gains back, and without its
         lost.append_move(picture[head..].to_vec())
         std.sys.Fs.write("$base/in.fits", lost)?
         let missed = answer_to(base, ["-o", "$base/lost.fits"])?
-        assert missed.code == 3 && missed.err.contains("not at their place")
+        assert missed.code == 3 && missed.err.contains("not at their place") && missed.err.contains("The sky position may be wrong")
     }
 }
 
@@ -317,7 +317,7 @@ test "bad words, missing positions and too few stars leave nothing behind" {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
-        let _ = write_scene(base, Shot { stars: 19 })?
+        let _ = write_scene(base, Shot { width: 1200, height: 900, stars: 19 })?
         let few = answer_to(base, ["-o", "$base/out.fits"])?
         assert few.code == 3 && few.err.contains("are needed")
         for bad in [["--threads", "0"], ["--wb-ref", "Made Twin"], ["--wb-ref", "nothing"], ["--filter", "Made Broken"], ["--red-filter", "Made R"], ["--narrowband", "656.3"], ["--narrowband", "656.3/3"], ["--narrowband", "300/3,500/3"], ["--narrowband", "656.3/3,500.7/0"], ["--catalog", "$base/none"]] {

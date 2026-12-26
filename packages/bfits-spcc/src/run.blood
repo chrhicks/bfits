@@ -100,19 +100,40 @@ priv fn calibrate(options: Spcc, base: Config) -> u8 needs { std.sys.Fs, std.sys
     let opened = std.sys.Clock.now()
     let cards = if catalogue is .Some(folder) { solved_cards(file, folder, workers.effective)? } else { header.cards.clone() }
     let sky_map = read_position(cards, frame, config)?
+    let need = star_need(options, sky_map.square_degrees(), config)?
     let metadata = bfits_bg.kept_metadata(cards)
     for note in metadata.notes { say(note) }
     let placed = std.sys.Clock.now()
-    let haul = gather_stars(sky_map, StarSource { cache, is_offline: options.offline, kept: places.kept.clone() }, config)?
-    if !haul.is_cache_writable { warnings.push(Warning { code: .CacheNotWritable, text: "the star cache can't be written, so the next run has to download the spectra again" }) }
+    let source = StarSource { cache, is_offline: options.offline, kept: places.kept.clone() }
+    let haul = gather_stars(sky_map, source, config)?
     if haul.fallback_reason is .Some(reason) { warnings.push(Warning { code: .StarSourceFallback, text: "the star spectra came from ${haul.provider.host(config)}, because $reason" }) }
     let gathered = std.sys.Clock.now()
     let coverage = bfits_bg.find_coverage(file, frame, bfits_bg.Config {}, workers.effective)
     let scene = Scene { frame, coverage, full_scale: largest_value(file, frame, config, workers.effective) }
     let selection = select_stars(file, scene, sky_map, haul.list.stars, optics.responses, config, workers.effective)
-    if selection.used.len() < config.min_stars { fail NoAnswer { reason: "only ${selection.used.len()} of ${selection.in_picture} Gaia stars in the picture can be used, and ${config.min_stars} are needed. Dropped: ${selection.dropped.text()}" } }
+    let faint_fault: Option<str> = .None
+    let faint_ns: u64 = 0
+    let is_in_place = selection.shows_its_stars()
+    while is_in_place && selection.used.len() < need.wanted && haul.can_go_fainter(config) {
+        let asked = std.sys.Clock.now()
+        faint_fault = gather_fainter(sky_map, source, mut haul, selection.used.len() < need.least, config)?
+        faint_ns += std.sys.Clock.now() - asked
+        if faint_fault.is_some() { break }
+        let deeper = select_stars(file, scene, sky_map, haul.list.stars, optics.responses, config, workers.effective)
+        if deeper.used.len() > selection.used.len() { selection = deeper }
+    }
+    if is_in_place && selection.used.len() < need.least && need.least_snr < config.min_snr {
+        let dimmer = select_stars(file, scene, sky_map, haul.list.stars, optics.responses, Config { min_snr: need.least_snr, ..config.clone() }, workers.effective)
+        if dimmer.used.len() > selection.used.len() { selection = dimmer }
+    }
+    if !haul.is_cache_writable { warnings.push(Warning { code: .CacheNotWritable, text: "the star cache can't be written, so the next run has to download the spectra again" }) }
+    let faint_note = if faint_fault is .Some(reason) { "the spectra of stars fainter than magnitude ${bfits_bg.number_text(haul.magnitude_limit)} are missing, because $reason" } else { "" }
+    if selection.used.len() < need.least { fail NoAnswer { reason: "only ${selection.used.len()} of ${selection.in_picture} Gaia stars in the picture can be used, and ${need.least} are needed. Dropped: ${selection.dropped.text()}${if faint_note.is_empty() { "" } else { ". Also, $faint_note" }}" } }
+    if !faint_note.is_empty() { warnings.push(Warning { code: .FaintStarsMissing, text: faint_note }) }
     let red = fit_gain(colour_points(selection.used, optics.white_signal, 0), config)
     let blue = fit_gain(colour_points(selection.used, optics.white_signal, 2), config)
+    if selection.used.len() < config.min_stars && !is_in_place { fail NoAnswer { reason: "only ${selection.used.len()} of ${selection.in_picture} Gaia stars in the picture can be used, and most are not at their place (${selection.dropped.moved}). The sky position may be wrong" } }
+    if selection.used.len() < config.min_stars && loose_fit(red, blue, config) is .Some(fault) { fail NoAnswer { reason: "only ${selection.used.len()} of ${selection.in_picture} Gaia stars in the picture can be used, and $fault" } }
     for warning in fit_warnings(selection, red, blue, config) { warnings.push(warning.clone()) }
     let gains: [f64; 3] = [red.gain, 1.0, blue.gain]
     let measured = std.sys.Clock.now()
@@ -138,7 +159,7 @@ priv fn calibrate(options: Spcc, base: Config) -> u8 needs { std.sys.Fs, std.sys
         is_solved: options.solve,
         projection: sky_map.projection.clone(),
         arcseconds_per_pixel: sky_map.arcseconds_per_pixel(),
-        gaia: GaiaSummary { provider: haul.provider, fallback_reason: haul.fallback_reason.clone(), tiles: haul.tiles, bands: haul.bands, requests: haul.requests, from_cache: haul.from_cache, fetched: haul.fetched, bytes_fetched: haul.bytes_fetched, magnitude_limit: haul.magnitude_limit, stars: haul.list.stars.len(), stars_dropped: haul.list.dropped },
+        gaia: GaiaSummary { provider: haul.provider, fallback_reason: haul.fallback_reason.clone(), tiles: haul.tiles, bands: haul.bands, requests: haul.requests, from_cache: haul.from_cache, fetched: haul.fetched, bytes_fetched: haul.bytes_fetched, magnitude_limit: haul.magnitude_limit, faint_bands: haul.faint_bands, stars: haul.list.stars.len(), stars_dropped: haul.list.dropped },
         selection,
         red,
         blue,
@@ -147,18 +168,29 @@ priv fn calibrate(options: Spcc, base: Config) -> u8 needs { std.sys.Fs, std.sys
         uncovered: scene.coverage.uncovered_pixels,
         tallies: written.tallies,
         warnings,
+        need,
         config: config.clone(),
         workers,
-        times: StageTimes { open_ns: opened - started, position_ns: placed - opened, gaia_ns: gathered - placed, measure_ns: measured - gathered, sky_ns: levelled - measured, write_ns: ended - levelled, total_ns: ended - started },
+        times: StageTimes { open_ns: opened - started, position_ns: placed - opened, gaia_ns: gathered - placed + faint_ns, measure_ns: measured - gathered - faint_ns, sky_ns: levelled - measured, write_ns: ended - levelled, total_ns: ended - started },
     }
     if !(options.json is .Some(path) && path.is_dash()) { print_summary(finding)? }
     if options.json.is_some() { is_complete = extra_written("--json", try write_report(places.report, finding)) && is_complete }
     if is_complete { EXIT_DONE } else { EXIT_FAILED }
 }
 
+pub fn loose_fit(red: GainFit, blue: GainFit, config: Config) -> Option<str> {
+    for one in [("red", red), ("blue", blue)] {
+        let fit = one.1
+        if !(fit.scatter_magnitudes <= config.tight_scatter_magnitudes) { return .Some("their ${one.0} colours scatter by ${std.text.fmt_f64_fixed(fit.scatter_magnitudes, SCATTER_DECIMALS)} mag. With fewer than ${config.min_stars} stars at most ${bfits_bg.number_text(config.tight_scatter_magnitudes)} mag is accepted") }
+        if fit.kept < config.min_stars_when_narrow { return .Some("only ${fit.kept} of them agree on the ${one.0} gain, and ${config.min_stars_when_narrow} are needed") }
+        if !(fit.slope >= config.slope_low && fit.slope <= config.slope_high) { return .Some("their ${one.0} colours don't fit this sensor and filter (slope ${std.text.fmt_f64_fixed(fit.slope, 2)}, 1 is ideal)") }
+    }
+    .None
+}
+
 pub fn fit_warnings(selection: Selection, red: GainFit, blue: GainFit, config: Config) -> Vec<Warning> {
     let warnings: Vec<Warning> = []
-    if selection.used.len() < config.few_stars { warnings.push(Warning { code: .FewStars, text: "only ${selection.used.len()} stars could be used, so the gains are less certain" }) }
+    if selection.used.len() < config.min_stars { warnings.push(Warning { code: .FewCalibrationStars, text: "only ${selection.used.len()} stars could be used. Their colours agree, but compare the gains with another picture from the same camera and filter" }) } else if selection.used.len() < config.few_stars { warnings.push(Warning { code: .FewStars, text: "only ${selection.used.len()} stars could be used, so the gains are less certain" }) }
     if selection.size_correction.is_none() { warnings.push(Warning { code: .NoSizeCorrection, text: "too few bright, lonely stars to correct for different star sizes in the colours" }) }
     for one in [("red", red.is_slope_fixed, red.slope, red.is_white_inside()), ("blue", blue.is_slope_fixed, blue.slope, blue.is_white_inside())] {
         if !one.1 && !(one.2 >= config.slope_low && one.2 <= config.slope_high) { warnings.push(Warning { code: .SlopeUnusual, text: "the ${one.0} colours of the stars don't fit this sensor and filter (slope ${std.text.fmt_f64_fixed(one.2, 2)}, 1 is ideal). Check --sensor, --filter and --narrowband" }) }

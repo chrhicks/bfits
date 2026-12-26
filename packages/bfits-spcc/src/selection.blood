@@ -23,6 +23,8 @@ pub struct UsedStar {
 
 pub struct Selection {
     in_picture: u64
+    min_snr: f64
+    visible: u64
     dropped: Dropped
     used: Vec<UsedStar>
     star_width: Option<f64>
@@ -30,6 +32,11 @@ pub struct Selection {
     sizes: Sizes
     size_correction: Option<[f64; 3]>
     correction_stars: u64
+}
+
+pub fn Selection.shows_its_stars(selection: Selection) -> bool {
+    let inside = selection.in_picture - selection.dropped.off_edge
+    inside == 0 || (selection.visible > 0 && 2 * selection.dropped.moved <= inside)
 }
 
 @derive(Copy)
@@ -221,12 +228,14 @@ pub fn select_stars(file: [u8], scene: Scene, map: SkyMap, stars: [SpectrumStar]
     let sizes = sizes_for(if radii is .Some(three) { largest_of(three) } else if is_wide { (star_width ?? 0.0) / 2.0 } else { config.probe_circle_pixels / config.wide_circle }, config)
     let measures = std.tasks.for_n_bounded(found.len(), workers) { i => measure_star(file, scene.frame, scene.coverage, found[i].1, sizes, config) }
     let kept: Vec<Star> = []
+    let visible: u64 = 0
     for i in 0..found.len() {
         let candidate = found[i].0
         let .Some(measured) = measures[i].clone() else {
             dropped.off_edge += 1
             continue
         }
+        if is_clear(measured, config.min_snr) { visible += 1 }
         if !(measured.peak < limit) { dropped.too_bright += 1 } else if !is_clear(measured, config.min_snr) { dropped.too_faint += 1 } else if candidate.neighbour < config.neighbour_radii * sizes.circle { dropped.crowded += 1 } else { kept.push(Star { candidate, measured }) }
     }
     let shaped = usual_profiles(kept, config)
@@ -244,7 +253,7 @@ pub fn select_stars(file: [u8], scene: Scene, map: SkyMap, stars: [SpectrumStar]
         }
         used.push(UsedStar { expected, flux: [star.measured.colours[0].flux * factors[0], star.measured.colours[1].flux * factors[1], star.measured.colours[2].flux * factors[2]] })
     }
-    Selection { in_picture: candidates.len(), dropped, used, star_width, half_light_radius: radii, sizes, size_correction, correction_stars: correction_list[0].len() }
+    Selection { in_picture: candidates.len(), min_snr: config.min_snr, visible, dropped, used, star_width, half_light_radius: radii, sizes, size_correction, correction_stars: correction_list[0].len() }
 }
 
 priv fn usual_profiles(kept: [Star], config: Config) -> Vec<Star> {
