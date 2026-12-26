@@ -2,7 +2,7 @@ namespace bfits_solve
 
 /// Find where in the sky a picture points, from its stars alone.
 @derive(cli.Command)
-@cli.Command(name: "bfits-solve", version: "0.7.0")
+@cli.Command(name: "bfits-solve", version: "0.8.0")
 pub struct Solve {
     @cli.Command(positional: true, help: "FITS picture: 16-bit or 32-bit float, 1 or 3 planes")
     input: std.path.OsPath,
