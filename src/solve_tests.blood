@@ -91,7 +91,7 @@ test "bad options and unsafe paths end with code 2 and leave every file alone" {
         std.sys.Fs.write("$root/taken.fits", std.bytes.of_str("old"))?
         let entries = std.sys.Fs.list(root)?.len()
         for line in [
-            "@in.fits", "@in.fits --catalog @missing", "@in.fits --catalog @sky --fov 0.1", "@in.fits --catalog @sky --fov 2 --fov-min 1", "@in.fits --catalog @sky --fov-min 3 --fov-max 2", "@in.fits --catalog @sky --ra 10",
+            "@in.fits", "@in.fits --catalog @missing", "@in.fits --catalog @sky --fov 0.05", "@in.fits --catalog @sky --fov 2 --fov-min 1", "@in.fits --catalog @sky --fov-min 3 --fov-max 2", "@in.fits --catalog @sky --ra 10",
             "@in.fits --catalog @sky --ra 400 --dec 0", "@in.fits --catalog @sky --ra 10 --dec 95", "@in.fits --catalog @sky --radius 5", "@in.fits --catalog @sky --projection zea", "@in.fits --catalog @sky --threads 0", "@in.fits --catalog @sky --unknown",
             "@in.fits --catalog @sky -o @a.fits --out @b.fits", "@in.fits --catalog @sky --out @in.fits --overwrite", "@in.fits --catalog @sky --out @taken.fits", "@in.fits --catalog @sky --out @a.fits --wcs @a.fits", "@in.fits --catalog @sky --json @sky/a.json",
         ] {

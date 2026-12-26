@@ -6,7 +6,7 @@ namespace bfits_solve
 pub struct Solve {
     @cli.Command(positional: true, help: "FITS picture: 16-bit or 32-bit float, 1 or 3 planes")
     input: std.path.OsPath,
-    @cli.Command(help: "Folder with the 1476 star catalogue files d05_*.1476. BFITS_CATALOG is used if absent", value_name: "DIR")
+    @cli.Command(help: "Folder with the 1476 star catalogue files d05_*.1476, d50_*.1476 or d80_*.1476. The deepest set is used. BFITS_CATALOG is used if absent", value_name: "DIR")
     catalog: Option<std.path.OsPath>,
     @cli.Command(short: "o", alias: "output", help: "Write a copy of the picture with its position here", value_name: "PATH")
     out: Option<std.path.OsPath>,
@@ -26,11 +26,11 @@ pub struct Solve {
     dec: Option<f64>,
     @cli.Command(help: "The picture's centre must lie this close to the search centre. If absent, 15 degrees are tried first and then the whole sky", value_name: "DEG", section: "Search options")
     radius: Option<f64>,
-    @cli.Command(help: "Height of the picture in degrees, 0.3 to 15, right within 5 %. 0 for unknown. From the header if absent", value_name: "DEG", section: "Search options")
+    @cli.Command(help: "Height of the picture in degrees, 0.1 to 60, right within 5 %. 0 for unknown. From the header if absent, and any height if that fits no place", value_name: "DEG", section: "Search options")
     fov: Option<f64>,
-    @cli.Command(help: "Least height of the picture in degrees, if not known [default: 0.3]", value_name: "DEG", section: "Search options")
+    @cli.Command(help: "Least height of the picture in degrees, if not known, 0.1 to 60 [default: 0.3, or 0.1 if --fov-max is below 0.3]", value_name: "DEG", section: "Search options")
     fov_min: Option<f64>,
-    @cli.Command(help: "Most height of the picture in degrees, if not known [default: 15]", value_name: "DEG", section: "Search options")
+    @cli.Command(help: "Most height of the picture in degrees, if not known, 0.1 to 60 [default: 15, or 60 if --fov-min is above 15]", value_name: "DEG", section: "Search options")
     fov_max: Option<f64>,
 }
 
@@ -58,6 +58,8 @@ pub fn asked_from(options: Solve, config: Config) -> Asked fails { Refusal } {
     Asked { centre, radius_degrees: options.radius, heights: asked_heights(options, config)?, is_height_open: options.fov == Option.Some(0.0) }
 }
 
+priv fn near_height(height: f64, config: Config) -> Heights { Heights { least_degrees: height * (1.0 - config.fov_hint_share), most_degrees: height * (1.0 + config.fov_hint_share) } }
+
 priv fn asked_heights(options: Solve, config: Config) -> Option<Heights> fails { Refusal } {
     let least = config.fov_least_degrees
     let most = config.fov_most_degrees
@@ -65,10 +67,13 @@ priv fn asked_heights(options: Solve, config: Config) -> Option<Heights> fails {
     if options.fov is .Some(height) && height != 0.0 {
         if !(height >= least && height <= most) { fail Refusal { reason: "--fov must be 0, or $least to $most" } }
         if has_range { fail Refusal { reason: "--fov-min and --fov-max can't be used with --fov" } }
-        return .Some(Heights { least_degrees: height * (1.0 - config.fov_hint_share), most_degrees: height * (1.0 + config.fov_hint_share) })
+        return .Some(near_height(height, config))
     }
     if !has_range { return .None }
-    let range = Heights { least_degrees: options.fov_min ?? least, most_degrees: options.fov_max ?? most }
+    let range = Heights {
+        least_degrees: options.fov_min ?? (if (options.fov_max ?? most) < config.fov_narrow_degrees { least } else { config.fov_narrow_degrees }),
+        most_degrees: options.fov_max ?? (if (options.fov_min ?? least) > config.fov_wide_degrees { most } else { config.fov_wide_degrees }),
+    }
     if !(range.least_degrees >= least && range.least_degrees <= most) { fail Refusal { reason: "--fov-min must be $least to $most" } }
     if !(range.most_degrees >= least && range.most_degrees <= most) { fail Refusal { reason: "--fov-max must be $least to $most" } }
     if range.least_degrees > range.most_degrees { fail Refusal { reason: "--fov-min is above --fov-max" } }
@@ -87,12 +92,10 @@ pub fn search_plan(asked: Asked, cards: [Card], frame: Frame, config: Config) ->
     let hints = header_hints(cards, frame, Wanted { centre: asked.centre.is_none(), height: asked.heights.is_none() && !asked.is_height_open }, config)
     let centre = if asked.centre.is_some() { asked.centre } else { hints.centre }
     if centre.is_none() && asked.radius_degrees is .Some(radius) && radius < RADIUS_MOST { fail Refusal { reason: "--radius needs a search centre: give --ra and --dec, the header has none" } }
-    let heights = if asked.heights is .Some(range) { range } else if hints.height_degrees is .Some(height) {
-        Heights { least_degrees: height * (1.0 - config.fov_hint_share), most_degrees: height * (1.0 + config.fov_hint_share) }
-    } else { Heights { least_degrees: config.fov_least_degrees, most_degrees: config.fov_most_degrees } }
+    let hinted_heights = if hints.height_degrees is .Some(height) { Option.Some(near_height(height, config)) } else { Option<Heights>.None }
     let radius = asked.radius_degrees ?? (if centre.is_some() { config.radius_hint_degrees } else { RADIUS_MOST })
     Plan {
-        limits: Limits { centre, radius: radius * DEGREE, is_radius_strict: asked.radius_degrees.is_some(), heights, strict_heights: asked.heights },
+        limits: Limits { centre, radius: radius * DEGREE, is_radius_strict: asked.radius_degrees.is_some(), hinted_heights, strict_heights: asked.heights },
         radius_degrees: radius,
         centre_from: if asked.centre.is_some() { .Option } else if hints.centre.is_some() { .Header } else { .Absent },
         height_from: if asked.heights.is_some() { .Option } else if hints.height_degrees.is_some() { .Header } else { .Absent },

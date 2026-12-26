@@ -93,7 +93,7 @@ test "the final check refuses unsound solutions" {
 test "the final check holds a solution to the limits that were asked for" {
     let centre = SkyPoint { ra: 0.0, dec: 89.5 * DEGREE }
     let shot = Shot { ra_degrees: 180.0, dec_degrees: 89.5, height_degrees: 2.238 }
-    let open = Limits { centre: .Some(centre), radius: 0.9 * DEGREE, is_radius_strict: false, heights: Heights { least_degrees: 0.3, most_degrees: 15.0 }, strict_heights: .None }
+    let open = Limits { centre: .Some(centre), radius: 0.9 * DEGREE, is_radius_strict: false, hinted_heights: .None, strict_heights: .None }
     assert is_within(shot_wcs(shot), shot.height, open)
     assert !is_within(shot_wcs(shot), shot.height, Limits { is_radius_strict: true, ..open.clone() })
     assert is_within(shot_wcs(shot), shot.height, Limits { is_radius_strict: true, radius: 1.1 * DEGREE, ..open.clone() })

@@ -137,8 +137,9 @@ priv fn search_field(mut w: std.json.Writer, plan: Plan, progress: Progress) fai
     w.field_str("fovFrom", plan.height_from.name())
     number_field(mut w, "radiusDeg", .Some(plan.radius_degrees))?
     w.field_bool("wholeSky", progress.is_whole_sky)
-    number_field(mut w, "fovMinDeg", .Some(plan.limits.heights.least_degrees))?
-    number_field(mut w, "fovMaxDeg", .Some(plan.limits.heights.most_degrees))?
+    number_field(mut w, "fovMinDeg", .Some(progress.heights.least_degrees))?
+    number_field(mut w, "fovMaxDeg", .Some(progress.heights.most_degrees))?
+    w.field_bool("fovHintDropped", progress.is_hint_dropped)
     match progress.split {
         .Some(split) => w.field_u64("split", split),
         .None => w.field_null("split"),

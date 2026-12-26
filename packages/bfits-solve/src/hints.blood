@@ -48,13 +48,20 @@ pub fn point_from_degrees(ra: f64, dec: f64) -> Option<SkyPoint> {
     if ra >= 0.0 && ra <= 360.0 && dec.abs() <= 90.0 { .Some(SkyPoint { ra: normal_ra(ra * DEGREE), dec: dec * DEGREE }) } else { .None }
 }
 
+priv fn sexagesimal_pair(cards: [Card], ra_name: str, dec_name: str) -> Option<SkyPoint> {
+    let .Some(hours) = sexagesimal(card_text(cards, ra_name) ?? "") else { return .None }
+    let .Some(dec) = sexagesimal(card_text(cards, dec_name) ?? "") else { return .None }
+    point_from_degrees(hours * DEGREES_PER_HOUR, dec)
+}
+
 priv fn centre_from(cards: [Card], mut notes: Vec<str>) -> Option<SkyPoint> {
     if find_card(cards, "RA").is_some() || find_card(cards, "DEC").is_some() {
         if card_number(cards, "RA") is .Some(ra) && card_number(cards, "DEC") is .Some(dec) && point_from_degrees(ra, dec) is .Some(point) { return .Some(point) }
+        if sexagesimal_pair(cards, "RA", "DEC") is .Some(point) { return .Some(point) }
         notes.push("RA and DEC in the header are not a usable pair and were ignored")
     }
     if find_card(cards, "OBJCTRA").is_some() || find_card(cards, "OBJCTDEC").is_some() {
-        if sexagesimal(card_text(cards, "OBJCTRA") ?? "") is .Some(hours) && sexagesimal(card_text(cards, "OBJCTDEC") ?? "") is .Some(dec) && point_from_degrees(hours * DEGREES_PER_HOUR, dec) is .Some(point) { return .Some(point) }
+        if sexagesimal_pair(cards, "OBJCTRA", "OBJCTDEC") is .Some(point) { return .Some(point) }
         notes.push("OBJCTRA and OBJCTDEC in the header are not a usable pair and were ignored")
     }
     .None

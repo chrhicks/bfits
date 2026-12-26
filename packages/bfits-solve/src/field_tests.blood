@@ -1,8 +1,10 @@
 namespace bfits_solve
 
-priv fn solved_miss(folder: str, shot: Shot, storage: Storage, words: [str]) -> f64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, cli.Usage, std.json.Bad, NotFound, CatalogueError } {
+priv fn solved_miss(folder: str, shot: Shot, storage: Storage, words: [str]) -> f64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, cli.Usage, std.json.Bad, NotFound, CatalogueError } { miss_in(folder, .D05, shot, storage, words)? }
+
+priv fn miss_in(folder: str, depth: Depth, shot: Shot, storage: Storage, words: [str]) -> f64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, cli.Usage, std.json.Bad, NotFound, CatalogueError } {
     let path = "$folder/shot.fits"
-    std.sys.Fs.write(path, stored(made_field("$folder/sky", shot)?, storage, ExtraCards {}))?
+    std.sys.Fs.write(path, stored(field_of(Catalogue { folder: "$folder/sky", depth }, shot)?, storage, ExtraCards {}))?
     let line: Vec<str> = [path, "--catalog", "$folder/sky"]
     for word in words { line.push(word.clone()) }
     let answer = answer_to(line)?
@@ -55,6 +57,37 @@ test "portrait, square, distorted, wide and narrow fields are found" {
     }
 }
 
+test "fields 20 to 55 degrees high are found, bent, mirrored and on a pole too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_sky_of("$base/sky", .D05, 0.6)?
+        for shot in [
+            Shot { ra_degrees: 305.0, dec_degrees: 40.0, height_degrees: 20.0 },
+            Shot { ra_degrees: 84.0, dec_degrees: -1.0, height_degrees: 30.0, is_mirrored: true, turn_degrees: 100.0 },
+            Shot { ra_degrees: 0.0, dec_degrees: 89.0, height_degrees: 35.0, distortion: 0.01 },
+            Shot { ra_degrees: 200.0, dec_degrees: -50.0, height_degrees: 55.0, width: 600, height: 900 },
+        ] { assert solved_miss(base, shot, .Unsigned, ["--fov", "${shot.height_degrees}"])? < 60.0 }
+        let blind = Shot { ra_degrees: 120.0, dec_degrees: 25.0, height_degrees: 28.0 }
+        assert solved_miss(base, blind, .Unsigned, [])? < 60.0
+    }
+}
+
+test "fields 0.1 to 0.25 degrees high are found with a deep catalogue" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_sky_of("$base/sky", .D80, MADE_STARS_PER_SQUARE_DEGREE)?
+        let shot = Shot { ra_degrees: 183.0, dec_degrees: 26.0, height_degrees: 0.25 }
+        for tile in tiles_near(SkyPoint { ra: shot.ra_degrees * DEGREE, dec: shot.dec_degrees * DEGREE }, 0.01) { write_tile_of("$base/sky", .D80, tile, 4000.0)? }
+        assert miss_in(base, .D80, shot, .Unsigned, [])? < 1.0
+        assert miss_in(base, .D80, Shot { height_degrees: 0.12, is_mirrored: true, ..shot }, .Unsigned, ["--fov", "0.12"])? < 1.0
+        assert miss_in(base, .D80, Shot { height_degrees: 0.18, ..shot }, .Unsigned, ["--fov-max", "0.2", "--ra", "183.2", "--dec", "26.1"])? < 1.0
+    }
+}
+
 test "every way of storing pixels gives the same place" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-solve")?
@@ -73,7 +106,7 @@ test "a field on the corner of four tiles is found by the coarsest split alone" 
         let sky = "${std.test.TempDir.path(folder)}/sky"
         write_made_sky(sky)?
         let config = Config {}
-        let limits = Limits { centre: .None, radius: HALF_TURN, is_radius_strict: false, heights: Heights { least_degrees: 0.3, most_degrees: 15.0 }, strict_heights: .None }
+        let limits = Limits { centre: .None, radius: HALF_TURN, is_radius_strict: false, hinted_heights: .None, strict_heights: .None }
         for corner in [(10.0f64, 0.0f64), (10.5, 0.0), (0.0, 0.0), (33.0, 1.0)] {
             for split in [1u64, 2] {
                 let shot = Shot { ra_degrees: corner.0 * 360.0 / 69.0, dec_degrees: corner.1 * 180.0 / 35.0, height_degrees: 8.0, width: 1200, height: 900 }
@@ -96,12 +129,13 @@ test "the border pass counts stars of neighbouring tiles" {
         let sky = "${std.test.TempDir.path(folder)}/sky"
         write_made_sky(sky)?
         let config = Config {}
+        let catalogue = find_catalogue(sky)?
         let shot = Shot { ra_degrees: 3600.0 / 69.0, dec_degrees: 0.0, height_degrees: 8.0, width: 1200, height: 900 }
         let frame = Frame { width: shot.width, height: shot.height, planes: 1, axes: 2, data_at: 0, samples: .Whole, zero: 0.0, scale: 1.0, blank: .None, row_order: .None }
         let wcs = shot_wcs(shot)
         let tangent = Tangent.at(wcs.middle)
         let few: Vec<Flat> = []
-        for star in catalogue_cone(sky, wcs.middle, 0.12, 100000, 4)? {
+        for star in catalogue_cone(catalogue, wcs.middle, 0.12, 100000, 4)? {
             let p = wcs.pixel(tangent.flat(star.direction))
             if p.x.abs() < 599.0 && p.y.abs() < 449.0 && few.len() < config.few_stars { few.push(p) }
         }
@@ -110,7 +144,7 @@ test "the border pass counts stars of neighbouring tiles" {
         let near = tiles_near(wcs.middle, 0.08)
         assert near.len() == 4
         let alone = Candidate { pose, middle: wcs.middle, reach: 0.12, tally: Tally { hits: 4, seen: 6 }, tile: near[0], order: 0 }
-        let completed = complete_border(sky, [alone], 1, picture, config, 4)?
+        let completed = complete_border(catalogue, [alone], 1, picture, config, 4)?
         assert completed.len() == 1
         assert completed[0].tally.seen >= 20 && completed[0].tally.hits + 2 >= completed[0].tally.seen
     }

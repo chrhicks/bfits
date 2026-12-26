@@ -29,6 +29,17 @@ test "the centre comes from RA and DEC first, then from the OBJCT pair" {
     assert is_near(hints_of([degrees[0].clone(), sexagesimals[0].clone(), sexagesimals[1].clone()]).centre, 82.5, -5.5)
 }
 
+test "RA and DEC are read as degrees when numbers and as hours and degrees when text" {
+    let colons = [text("RA", "01:33:52.4289"), text("DEC", "+30:39:47.513")]
+    let hints = hints_of(colons)
+    assert is_near(hints.centre, 15.0 * (1.0 + 33.0 / 60.0 + 52.4289 / 3600.0), 30.0 + 39.0 / 60.0 + 47.513 / 3600.0) && hints.notes.is_empty()
+    assert is_near(hints_of([text("RA", "05 30 00"), text("DEC", "-00 30 00"), text("OBJCTRA", "10 00 00"), text("OBJCTDEC", "+10 00 00")]).centre, 82.5, -0.5)
+    for unusable in [[number("RA", "82.5"), text("DEC", "-05:30:00")], [text("RA", "82.5"), text("DEC", "-5.5")], [text("RA", "25:00:00"), text("DEC", "+10:00:00")], [text("RA", "05:30:00"), text("DEC", "+91:00:00")]] {
+        let refused = hints_of(unusable)
+        assert refused.centre.is_none() && refused.notes.len() == 1
+    }
+}
+
 test "unusable cards are named without their value" {
     let hints = hints_of([number("RA", "777.25"), number("DEC", "12.5"), number("XPIXSZ", "3.76"), number("FOCALLEN", "0"), number("SCALE", "987.5")])
     assert hints.centre.is_none() && hints.height_degrees.is_none()
@@ -58,8 +69,8 @@ test "options are checked before any work" {
     for good in [["--ra", "0", "--dec", "-90"], ["--ra", "359.9", "--dec", "-5.4"], ["--fov", "0", "--fov-min", "0.3"], ["--fov-min", "2", "--fov-max", "2"], ["--radius", "180", "--threads", "1"]] { assert asked(good) is .Ok(_) }
     for bad in [
         ["--ra", "10", "--threads", "1"], ["--dec", "10", "--threads", "1"], ["--ra", "360", "--dec", "0"], ["--ra", "-1", "--dec", "0"], ["--ra", "1", "--dec", "90.1"], ["--ra", "NaN", "--dec", "0"],
-        ["--radius", "0", "--threads", "1"], ["--radius", "181", "--threads", "1"], ["--fov", "0.2", "--threads", "1"], ["--fov", "16", "--threads", "1"], ["--fov", "2", "--fov-min", "1"],
-        ["--fov-min", "0.1", "--threads", "1"], ["--fov-max", "20", "--threads", "1"], ["--fov-min", "3", "--fov-max", "2"], ["--threads", "0", "--fov", "2"], ["--projection", "auto", "--fov", "2"],
+        ["--radius", "0", "--threads", "1"], ["--radius", "181", "--threads", "1"], ["--fov", "0.09", "--threads", "1"], ["--fov", "61", "--threads", "1"], ["--fov", "2", "--fov-min", "1"],
+        ["--fov-min", "0.05", "--threads", "1"], ["--fov-max", "61", "--threads", "1"], ["--fov-min", "3", "--fov-max", "2"], ["--threads", "0", "--fov", "2"], ["--projection", "auto", "--fov", "2"],
     ] { assert asked(bad) is .Err(_) }
 }
 
@@ -72,7 +83,7 @@ test "options win over the header and only options are strict" {
     assert strict.centre_from is .Option && strict.height_from is .Option && is_near(strict.limits.centre, 10.0, 20.0) && strict.limits.is_radius_strict
     assert strict.limits.strict_heights is .Some(range) && (range.least_degrees - 2.85).abs() < 1.0e-12 && (range.most_degrees - 3.15).abs() < 1.0e-12
     let open = search_plan(asked(["--fov", "0"])?, cards, FRAME, Config {})?
-    assert open.height_from is .Absent && open.limits.heights.least_degrees == 0.3 && open.limits.heights.most_degrees == 15.0
+    assert open.height_from is .Absent && open.limits.hinted_heights.is_none() && open.limits.strict_heights.is_none()
     let blind = search_plan(asked([])?, [], FRAME, Config {})?
     assert blind.centre_from is .Absent && blind.radius_degrees == 180.0
     assert (try search_plan(asked(["--radius", "5"])?, [], FRAME, Config {})) is .Err(_)

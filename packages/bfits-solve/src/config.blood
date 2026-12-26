@@ -32,8 +32,10 @@ pub struct Config {
     sample_stars: u64 = 500
     stars_min: u64 = 8
 
-    fov_least_degrees: f64 = 0.3
-    fov_most_degrees: f64 = 15.0
+    fov_least_degrees: f64 = 0.1
+    fov_narrow_degrees: f64 = 0.3
+    fov_wide_degrees: f64 = 15.0
+    fov_most_degrees: f64 = 60.0
     fov_hint_share: f64 = 0.05
     fov_search_margin: f64 = 0.05
     radius_hint_degrees: f64 = 15.0
@@ -43,6 +45,7 @@ pub struct Config {
     code_tolerance: f64 = 0.01
 
     splits: [u64; 11] = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48]
+    narrow_splits: [u64; 6] = [24, 32, 48, 64, 96, 128]
     cell_of_fov_min: f64 = 0.12
     cell_of_fov_max: f64 = 0.8
     cell_stars: u64 = 6
@@ -52,6 +55,14 @@ pub struct Config {
     quick_matches_min: u64 = 8
     border_matches_min: u64 = 5
     candidates_most: u64 = 40
+
+    wide_height_step: f64 = 1.12
+    wide_cap_stars: u64 = 8
+    wide_cap_spacing: f64 = 0.75
+    wide_caps_per_task: u64 = 64
+    wide_tile_stars: u64 = 200
+    wide_tile_quad_stars: u64 = 12
+    wide_tile_tally_stars: u64 = 3
 
     test_catalogue_stars: u64 = 150
     test_matches_min: u64 = 6
