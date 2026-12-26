@@ -1,0 +1,216 @@
+namespace bfits_spcc
+
+const WIDE: (u64, u64) = (1200, 900)
+const NOISE_FOR_DIM_STARS: f64 = 0.0015
+
+priv fn wide_shot(stars: u64) -> Shot { Shot { width: WIDE.0, height: WIDE.1, stars } }
+
+priv fn table_of(base: str, stars: [MadeStar], index: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let band = band_at(index, Config {})
+    let mine: Vec<MadeStar> = []
+    for star in stars {
+        if star.magnitude >= band.low && star.magnitude < band.high { mine.push(star.clone()) }
+    }
+    std.sys.Fs.write("$base/band$index.fits", table_reply(made_rows(mine)))?
+}
+
+priv fn faint_service(base: str, stars: [MadeStar]) -> Config needs { std.sys.Fs } fails { std.sys.IoError } {
+    for index in 0..band_total(Config {}) { table_of(base, stars, index)? }
+    fake_service(base, "case \"$$*\" in *'< 13'*) table \"$$base/band0.fits\";; *'< 14'*) table \"$$base/band1.fits\";; *'< 15'*) table \"$$base/band2.fits\";; *'< 16'*) table \"$$base/band3.fits\";; *'< 17.65'*) table \"$$base/band5.fits\";; *) table \"$$base/band4.fits\";; esac")?
+}
+
+priv fn are_made_gains(report: std.json.Value, reach: f64) -> bool fails { NotFound } {
+    let gains = numbers_at(report, "gains")?
+    for plane in 0..COLOURS {
+        if !((gains[plane] / MADE_GAINS[plane] - 1.0).abs() < reach) { return false }
+    }
+    true
+}
+
+test "the faint bands follow the usual ones and have tile names of their own" {
+    let config = Config {}
+    let edges: Vec<(f64, f64)> = [(-5.0, 13.0), (13.0, 14.0), (14.0, 15.0), (15.0, 16.0), (16.0, 17.0), (17.0, 17.65)]
+    assert band_total(config) == edges.len()
+    for index in 0..edges.len() {
+        let band = band_at(index, config)
+        assert band.index == index && band.low == edges[index].0 && band.high == edges[index].1
+    }
+    assert tile_name(118, band_at(2, config)) == "00118-g15.fits" && tile_name(118, band_at(3, config)) == "00118-g16.fits" && tile_name(118, band_at(5, config)) == "00118-g17.65.fits"
+    assert query_text([118], band_at(5, config), 5).contains("g.phot_g_mean_mag >= 17 and g.phot_g_mean_mag < 17.65")
+}
+
+test "a narrow picture gets fainter stars, band by band, and a second run gets them from the cache" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let stars = write_scene(base, Shot { bright_stars: 12, faint_step: 0.01 })?
+        let config = faint_service(base, stars)?
+        let answer = answer_with(made_words(base, ["-o", "$base/out.fits", "--json", "-"]), config)?
+        assert answer.code == 0 && calls_to(base) == 2
+        assert answer.err.contains("magnitude 15 to 16") && answer.err.contains("magnitude 16 to 17") && !answer.err.contains("17.65")
+        let report = report_in(answer.out)?
+        assert are_made_gains(report, 0.005)?
+        let gaia = report.get("gaia")?
+        assert number_at(gaia, "bands")? == 5.0 && number_at(gaia, "faintBands")? == 2.0 && number_at(gaia, "magnitudeLimit")? == 17.0 && number_at(gaia, "requests")? == 2.0
+        assert gaia.get("faintSource")?.as_str() == Option.Some("gavo-gdr3spec")
+        assert number_at(report.get("stars")?, "used")? > 100.0 && !has_warning(report, "fewCalibrationStars")? && !has_warning(report, "faintStarsMissing")?
+        let again = answer_with(made_words(base, ["-o", "$base/again.fits", "--offline"]), config)?
+        assert again.code == 0 && calls_to(base) == 2 && std.sys.Fs.read("$base/again.fits")? == std.sys.Fs.read("$base/out.fits")?
+    }
+}
+
+test "a wide picture with enough stars never asks for fainter ones, and one with too few does" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        for case in [(40u64, 0u64), (19, 1)] {
+            let stars = write_scene(base, Shot { bright_stars: case.0, ..wide_shot(75) })?
+            let config = faint_service(base, stars)?
+            let answer = answer_with(made_words(base, ["-o", "$base/out.fits", "--overwrite", "--json", "-"]), config)?
+            assert answer.code == 0 && calls_to(base) == case.1
+            let report = report_in(answer.out)?
+            assert are_made_gains(report, 0.01)?
+            assert number_at(report.get("gaia")?, "faintBands")? == case.1.to_f64() && has_warning(report, "fewStars")?
+        }
+    }
+}
+
+test "a narrow picture may use 8 to 19 stars whose colours agree, with a warning" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        for made in [16u64, 20, 24] {
+            let _ = write_scene(base, Shot { stars: made, cached_bands: 6 })?
+            let answer = answer_to(base, ["-o", "$base/out.fits", "--overwrite", "--json", "-"])?
+            assert answer.code == 0
+            let report = report_in(answer.out)?
+            assert are_made_gains(report, 0.01)?
+            assert has_warning(report, "fewCalibrationStars")? && !has_warning(report, "fewStars")? && !has_warning(report, "faintStarsMissing")?
+            assert number_at(report.get("settings")?, "minStars")? == 8.0
+            let used = number_at(report.get("stars")?, "used")?
+            assert used >= 8.0 && used < 20.0 && answer.err.contains("warning: only ${bfits_bg.number_text(used)} stars could be used")
+        }
+        std.sys.Fs.remove("$base/out.fits")?
+        let _ = write_scene(base, Shot { stars: 7, cached_bands: 6 })?
+        let few = answer_to(base, ["-o", "$base/out.fits"])?
+        assert few.code == 3 && few.err.contains(" of 7 Gaia stars") && few.err.contains("and 8 are needed") && !files_in(base).contains("out.fits")
+    }
+}
+
+test "fewer than 20 stars with scattered colours give no result, also when --min-stars allows them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot { stars: 15, colour_spread: 1.5, cached_bands: 6 })?
+        for more in [["--threads", "4"], ["--min-stars", "8"]] {
+            let words: Vec<str> = ["-o", "$base/out.fits"]
+            for word in more { words.push(word.clone()) }
+            let answer = answer_to(base, words)?
+            assert answer.code == 3 && answer.err.contains("colours scatter by") && answer.err.contains("No result file was written") && !files_in(base).contains("out.fits")
+        }
+    }
+}
+
+test "--min-stars sets the fewest stars for any picture and refuses nonsense" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot { cached_bands: 6, ..wide_shot(24) })?
+        let usual = answer_to(base, ["-o", "$base/out.fits"])?
+        assert usual.code == 3 && usual.err.contains("and 20 are needed")
+        for bad in ["0", "7", "1001"] {
+            let answer = answer_to(base, ["-o", "$base/out.fits", "--min-stars", bad.clone()])?
+            assert answer.code == 2 && answer.err.contains("--min-stars must be between 8 and 1000")
+        }
+        let asked = answer_to(base, ["-o", "$base/out.fits", "--min-stars", "8", "--json", "-"])?
+        assert asked.code == 0 && has_warning(report_in(asked.out)?, "fewCalibrationStars")?
+        let _ = write_scene(base, Shot { stars: 24, cached_bands: 6 })?
+        let more = answer_to(base, ["-o", "$base/more.fits", "--min-stars", "20"])?
+        assert more.code == 3 && more.err.contains("and 20 are needed")
+    }
+}
+
+test "a picture without its stars downloads nothing more and gives no result" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        for shot in [Shot {}, wide_shot(150)] {
+            let stars = write_scene(base, shot)?
+            let config = faint_service(base, stars)?
+            std.sys.Fs.write("$base/in.fits", made_picture(shot, [], made_optics("$base/curves", .None)?.responses, [1.0, 1.0, 1.0]))?
+            let answer = answer_with(made_words(base, ["-o", "$base/out.fits"]), config)?
+            assert answer.code == 3 && calls_to(base) == 0 && !files_in(base).contains("out.fits")
+        }
+    }
+}
+
+test "without the faint spectra a narrow picture goes on with the bright stars and says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let shot = Shot { bright_stars: 12 }
+        let stars = write_scene(base, shot)?
+        let offline = answer_to(base, ["-o", "$base/out.fits", "--json", "-"])?
+        let report = report_in(offline.out)?
+        assert offline.code == 0 && offline.err.contains("fainter than magnitude 15 are missing, because they are not in the star cache")
+        assert has_warning(report, "faintStarsMissing")? && has_warning(report, "fewCalibrationStars")? && are_made_gains(report, 0.01)?
+        assert report.get("gaia")?.get("faintSource")? is .Null
+        let broken = answer_with(made_words(base, ["-o", "$base/broken.fits"]), fake_service(base, "exit 60")?)?
+        assert broken.code == 0 && calls_to(base) == 1 && broken.err.contains("certificate of dc.g-vo.org") && std.sys.Fs.read("$base/broken.fits")? == std.sys.Fs.read("$base/out.fits")?
+
+        std.sys.Fs.remove_tree("$base/cache")?
+        std.sys.Fs.remove("$base/calls")?
+        std.sys.Fs.write("$base/mirror.dat", mirror_file(stars, chunk_of(tiles_of(shot_map(shot)?, Config {})[0], 5)))?
+        let config = Config { providers: [.Gavo, .Zenodo], ..fake_service(base, "case \"$$*\" in *zenodo.org*) piece \"$$@\";; *) exit 60;; esac")? }
+        let mirrored = answer_with(made_words(base, ["-o", "$base/mirrored.fits"]), config)?
+        assert mirrored.code == 0 && calls_to(base) == 3 && mirrored.err.contains("only dc.g-vo.org has them, and it just failed")
+
+        let _ = write_scene(base, Shot { stars: 40, bright_stars: 5 })?
+        let few = answer_to(base, ["-o", "$base/few.fits"])?
+        assert few.code == 3 && few.err.contains("and 8 are needed") && few.err.contains("--offline forbids fetching them")
+    }
+}
+
+test "faint spectra from GAVO join bright ones that came from Zenodo" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let shot = Shot { bright_stars: 12 }
+        let stars = write_scene(base, shot)?
+        std.sys.Fs.remove_tree("$base/cache")?
+        std.sys.Fs.write("$base/mirror.dat", mirror_file(stars, chunk_of(tiles_of(shot_map(shot)?, Config {})[0], 5)))?
+        table_of(base, stars, 3)?
+        let config = Config { providers: [.Zenodo, .Gavo], ..fake_service(base, "case \"$$*\" in *zenodo.org*) piece \"$$@\";; *) table \"$$base/band3.fits\";; esac")? }
+        let answer = answer_with(made_words(base, ["-o", "$base/out.fits", "--json", "-"]), config)?
+        assert answer.code == 0 && calls_to(base) == 3
+        let report = report_in(answer.out)?
+        assert are_made_gains(report, 0.01)? && number_at(report.get("stars")?, "used")? > 100.0
+        assert report.get("gaia")?.get("source")?.as_str() == Option.Some("siril-xpsamp-zenodo") && report.get("gaia")?.get("faintSource")?.as_str() == Option.Some("gavo-gdr3spec")
+    }
+}
+
+test "a narrow picture that would fail takes stars down to 20 times the noise, and a wide one does not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot { stars: 24, noise: NOISE_FOR_DIM_STARS, cached_bands: 6 })?
+        let narrow = answer_to(base, ["-o", "$base/out.fits", "--json", "-"])?
+        assert narrow.code == 0
+        let report = report_in(narrow.out)?
+        assert number_at(report.get("settings")?, "minSnr")? == 20.0 && number_at(report.get("stars")?, "used")? >= 8.0 && has_warning(report, "fewCalibrationStars")?
+        assert are_made_gains(report, 0.05)?
+        std.sys.Fs.remove("$base/out.fits")?
+        let _ = write_scene(base, Shot { noise: NOISE_FOR_DIM_STARS, cached_bands: 6, ..wide_shot(24) })?
+        let wide = answer_to(base, ["-o", "$base/out.fits", "--min-stars", "8"])?
+        assert wide.code == 3 && wide.err.contains("too faint") && !files_in(base).contains("out.fits")
+    }
+}

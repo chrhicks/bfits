@@ -60,7 +60,7 @@ test "the request holds one plain name, no settings file, no redirects and nothi
         assert answer.code == 0
         let words = asked_words(base)?
         assert words.starts_with("-q\n")
-        assert words.contains("\n--user-agent\nbfits/0.8\n") && words.split("--user-agent").len() == 2
+        assert words.contains("\n--user-agent\nbfits/0.9\n") && words.split("--user-agent").len() == 2
         assert words.contains("\n--proto\n=https\n") && words.contains("\n--max-redirs\n0\n") && words.contains("\n--url\nhttps://dc.g-vo.org/tap/sync\n")
         for banned in ["\n-L\n", "\n--location", "\n-k\n", "\n--insecure", "\n-H\n", "\n--header", "\n--referer", "\n--cookie", "\n--user\n", "\n-x\n", "Planted", "33.45", "in.fits", "149.1", "20.7", base.clone()] { assert !words.contains(banned) }
         let tile = tiles_of(shot_map(Shot {})?, config)[0]
@@ -351,7 +351,7 @@ test "Zenodo is not asked while GAVO answers, and its requests hold only a file 
         let words = curl_words(.Piece { chunk: 7, first: 128, last: 255 }, 33, Config {})
         assert words[words.len() - 4..] == ["--range", "128-255", "--url", "https://zenodo.org/records/17988559/files/siril_cat1_healpix8_xpsamp_7.dat"]
         let text = std.text.join(words, " ")
-        assert text.contains("--user-agent bfits/0.8 ") && text.contains("--max-time 33 ") && text.contains("--max-filesize 128 ") && text.contains("--max-redirs 0 ") && text.contains("--proto =https ")
+        assert text.contains("--user-agent bfits/0.9 ") && text.contains("--max-time 33 ") && text.contains("--max-filesize 128 ") && text.contains("--max-redirs 0 ") && text.contains("--proto =https ")
     }
 }
 

@@ -94,7 +94,7 @@ pub fn read_tile(cache: str, provider: Provider, tile: u64, band: Band, config: 
 pub fn guard_tiles(cache: str, provider: Provider, tiles: [u64], kept: [KeptFile], config: Config) needs { std.sys.Fs } fails { Refusal } {
     let folder = tile_folder(cache, provider, config.tile_level)
     for tile in tiles {
-        for index in 0..config.band_edges_magnitude.len() {
+        for index in 0..band_total(config) {
             let checked = try kept_in_place_of(folder, tile_name(tile, band_at(index, config)), kept)
             if checked is .Ok(.Some(label)) { fail kept_refusal(label) }
         }

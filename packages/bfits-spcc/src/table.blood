@@ -16,9 +16,14 @@ pub struct Band {
     high: f64
 }
 
-pub fn band_at(index: u64, config: Config) -> Band {
-    Band { index, low: if index == 0 { config.band_floor_magnitude } else { config.band_edges_magnitude[index - 1] }, high: config.band_edges_magnitude[index] }
+pub fn band_total(config: Config) -> u64 { config.band_edges_magnitude.len() + config.faint_edges_magnitude.len() }
+
+priv fn band_edge(index: u64, config: Config) -> f64 {
+    let usual = config.band_edges_magnitude.len()
+    if index < usual { config.band_edges_magnitude[index] } else { config.faint_edges_magnitude[index - usual] }
 }
+
+pub fn band_at(index: u64, config: Config) -> Band { Band { index, low: if index == 0 { config.band_floor_magnitude } else { band_edge(index - 1, config) }, high: band_edge(index, config) } }
 
 pub struct SpectrumStar {
     id: u64
