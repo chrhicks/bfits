@@ -175,7 +175,7 @@ priv fn scan(light: bfits.sets.Light, masters: bfits.cal.Masters, limits: bfits.
     let file = map.view_of()
     if file.len() < shot.header.data_at + shot.header.data_len { return .None }
     let pixels = file[shot.header.data_at..shot.header.data_at + shot.header.data_len]
-    let catalogue = bfits.stars.find(pixels, shot.header, limits, threads)
+    let catalogue = bfits.floats.find(pixels, shot.header, limits, threads)
     .Some(Scan {
         stars: bfits.normal.without_vignetting(bfits.pose.brightest(catalogue), masters),
         count: catalogue.stars.len(),

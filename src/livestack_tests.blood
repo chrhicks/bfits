@@ -129,3 +129,47 @@ test "a first light with few stars starts the stack, one with too few does not" 
         }
     }
 }
+
+priv fn notes(report: str) -> str {
+    let last = ""
+    for part in report.split("\"notes\":[") { last = part.clone() }
+    for part in last.split("]") { return part.clone() }
+    ""
+}
+
+test "the notes follow the darks each live light really used" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let width = bfits.night_sky.WIDTH
+        for k in 0u64..5 {
+            let how = bfits.night.taken("Dark Frame", 60.0)
+            how.temperature = if k < 3 { 10.0 } else { 20.0 }
+            how.more.push("OFFSET  = ${if k < 3 { 50u64 } else { 30 }}")
+            bfits.night.write(dir, "darks/d$k.fits", how, width, bfits.night.shaken(bfits.night.even(width, bfits.night_sky.HEIGHT, bfits.night_sky.PEDESTAL), 3.0, 100 + k))?
+        }
+        let field = bfits.night_sky.exposed(bfits.night_sky.seen(bfits.night_sky.stars(5), bfits.night_sky.turned(0.0, 0.0, 0.0)), 1.0)
+        let lights: Vec<str> = []
+        for k in 0u64..3 {
+            let how = bfits.night.taken("Light Frame", 60.0)
+            how.temperature = 22.0 - 4.0 * k.to_f64()
+            lights.push(bfits.night.write(dir, "lights/l$k.fits", how, width, bfits.night.shaken(field, 8.0, k))?)
+        }
+        let few = "\"the darks have 2 OFFSET settings; using the 2 with OFFSET 30\""
+        let many = "\"the darks have 2 OFFSET settings; using the 3 with OFFSET 50\""
+        let expected = [
+            few.clone(),
+            "\"the camera seems to have no cooler; darks up to 8 C away were used for 1 of the lights\",$few,$many",
+            "\"the camera seems to have no cooler; darks up to 8 C away were used for 2 of the lights\",$few,$many",
+        ]
+        for count in 1u64..4 {
+            let words: Vec<str> = ["livestack", "run", "--darks", "$root/darks", "--json", "$root/l.json"]
+            for path in lights[..count] { words.push(path.clone()) }
+            assert bfits.run(words) == 0
+            assert notes(std.sys.Fs.read_text("$root/l.json")?) == expected[count - 1]
+        }
+        assert bfits.run(["stack", "$root/lights", "--darks", "$root/darks", "--out", "$root/s.fit", "--json", "$root/s.json"]) == 0
+        assert notes(std.sys.Fs.read_text("$root/s.json")?) == expected[2]
+    }
+}

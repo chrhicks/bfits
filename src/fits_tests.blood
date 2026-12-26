@@ -119,9 +119,16 @@ fn stored(file: [u8]) -> str {
     try { if parse_calibration(file)?.stored is .NormalisedFloats { "normalised" } else { "levels" } } catch { refusal => refusal.message() }
 }
 
-test "32-bit float frames serve as calibration masters, never as lights" {
+test "32-bit float frames serve as calibration masters and as lights" {
     let levels = floats(["BSCALE  = 1", "BZERO   = 0"], Vec.filled<f32>(8, 1000.0))
-    assert refused(levels) == "unsupported BITPIX"
+    assert parse(levels)?.stored == .Floats
+    assert parse(floats([], [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 1.5]))?.stored == .NormalisedFloats
+    assert parse(floats([], [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 1.6]))?.stored == .Floats
+    let gap = parse(floats([], [std.f32.NAN, -4.0, std.f32.INFINITY, 0.3, 0.4, 0.5, 0.6, 9.5]))?
+    assert gap.has_missing && gap.largest == 9.5
+    assert !parse(levels)?.has_missing
+    assert refused(floats([], Vec.filled<f32>(8, -std.f32.INFINITY))) == "unsupported pixels: every one is NaN or infinite"
+    assert refused(floats([], Vec.filled<f32>(8, 72001.0))).starts_with("unsupported 32-bit float pixels")
     assert parse_calibration(levels)?.data_len == 32
     assert stored(levels) == "levels"
     assert stored(floats([], [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 1.0])) == "normalised"
@@ -158,7 +165,8 @@ test "frame types" {
 }
 
 test "unsupported samples" {
-    assert swapped("BITPIX", "BITPIX  = -32") == "unsupported BITPIX"
+    assert swapped("BITPIX", "BITPIX  = -32") == "unsupported BZERO"
+    assert swapped("BITPIX", "BITPIX  = -64") == "unsupported BITPIX"
     assert swapped("BITPIX", "BITPIX  = 8") == "unsupported BITPIX"
     assert swapped("BITPIX", "COMMENT") == "missing BITPIX"
     assert swapped("NAXIS ", "NAXIS   = 3") == "unsupported NAXIS"

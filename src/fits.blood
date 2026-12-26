@@ -9,6 +9,8 @@ const FULL_CIRCLE_ARCSEC: f64 = 1296000.0
 const RADIANS_TO_ARCSEC_MICRONS: f64 = 206.265
 pub const FULL_SCALE: f32 = 65535.0
 const NOT_FINITE: u32 = 0x7f800000
+const BRIGHTEST_OF_ONE: f32 = 1.5
+const BRIGHTEST_COUNT: f32 = 72000.0
 
 @derive(Eq)
 pub enum Refusal {
@@ -19,6 +21,8 @@ pub enum Refusal {
     Unsupported { keyword: str }
     NegativePixels
     BlankPixels
+    NothingFinite
+    TooBright
 }
 
 pub fn Refusal.message(refusal: Refusal) -> str {
@@ -30,6 +34,8 @@ pub fn Refusal.message(refusal: Refusal) -> str {
         .Unsupported(keyword) => "unsupported $keyword",
         .NegativePixels => "unsupported signed pixels: some are below zero, and only 16-bit data from 0 up can be measured",
         .BlankPixels => "unsupported BLANK: frames that mark missing pixels can't be measured",
+        .NothingFinite => "unsupported pixels: every one is NaN or infinite",
+        .TooBright => "unsupported 32-bit float pixels: lights must run from 0 to 1 or in camera counts up to 72000",
     }
 }
 
@@ -59,11 +65,14 @@ pub struct Header {
     pub sensor: Sensor
     pub bottom_up: bool
     pub light: bool
+    pub has_missing: bool = false
+    pub largest: f32 = 0.0
     pub arcsec_per_pixel: Option<f64>
 }
 
 pub fn parse(file: [u8]) -> Header fails { Refusal } {
     let cards = cards_of(file)?
+    if number(cards, "BITPIX")? == .Some(-32.0) { return float_light(cards, file)? }
     expect(cards, "BITPIX", 16.0)?
     expect(cards, "NAXIS", 2.0)?
     if (number(cards, "BSCALE")? ?? 1.0) != 1.0 { fail Refusal.Unsupported("BSCALE") }
@@ -77,14 +86,44 @@ pub fn parse(file: [u8]) -> Header fails { Refusal } {
 pub fn parse_calibration(file: [u8]) -> Header fails { Refusal } {
     let cards = cards_of(file)?
     if number(cards, "BITPIX")? != .Some(-32.0) { return parse(file)? }
-    expect(cards, "NAXIS", 2.0)?
-    if (number(cards, "BSCALE")? ?? 1.0) != 1.0 { fail Refusal.Unsupported("BSCALE") }
-    if (number(cards, "BZERO")? ?? 0.0) != 0.0 { fail Refusal.Unsupported("BZERO") }
-    let header = laid_out(cards, file.len(), 4)?
+    let header = floats_laid_out(cards, file.len())?
     let largest = largest_float(file[header.data_at..header.data_at + header.data_len])?
     header.stored = if largest <= 1.0 { .NormalisedFloats } else { .Floats }
     header
 }
+
+priv fn float_light(cards: [u8], file: [u8]) -> Header fails { Refusal } {
+    let header = floats_laid_out(cards, file.len())?
+    let found = extent(file[header.data_at..header.data_at + header.data_len])
+    if found.missing == header.width * header.height { fail Refusal.NothingFinite }
+    if found.largest > BRIGHTEST_COUNT { fail Refusal.TooBright }
+    header.stored = if found.largest <= BRIGHTEST_OF_ONE { .NormalisedFloats } else { .Floats }
+    header.has_missing = found.missing > 0
+    header.largest = found.largest
+    header
+}
+
+priv fn floats_laid_out(cards: [u8], file_len: u64) -> Header fails { Refusal } {
+    expect(cards, "NAXIS", 2.0)?
+    if (number(cards, "BSCALE")? ?? 1.0) != 1.0 { fail Refusal.Unsupported("BSCALE") }
+    if (number(cards, "BZERO")? ?? 0.0) != 0.0 { fail Refusal.Unsupported("BZERO") }
+    laid_out(cards, file_len, 4)?
+}
+
+@derive(Copy)
+struct Extent { largest: f32, missing: u64 }
+
+@overflow(wrap)
+priv fn extent(bytes: [u8]) -> Extent {
+    let found = Extent { largest: -std.f32.MAX, missing: 0 }
+    for i in 0..bytes.len() / 4 {
+        let bits = float_bits(bytes, i)
+        if bits & NOT_FINITE == NOT_FINITE { found.missing += 1 } else { found.largest = std.f32.max(found.largest, std.f32.from_bits(bits)) }
+    }
+    found
+}
+
+pub fn Header.unit(header: Header) -> f32 { if header.stored == .NormalisedFloats { FULL_SCALE } else { 1.0 } }
 
 pub fn Header.sample_bytes(header: Header) -> u64 {
     match header.stored {

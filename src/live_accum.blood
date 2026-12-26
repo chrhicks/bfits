@@ -28,6 +28,7 @@ struct Scratch {
     patch: bfits.cal.Patch
     colours: bfits.debayer.Colours
     samples: Vec<Vec<f32>>
+    veil: Option<bfits.warp.Veil>
 }
 
 struct Layer {
@@ -81,6 +82,7 @@ pub fn Canvas.add(mut canvas: Canvas, file: [u8], masters: bfits.cal.Masters, fr
             patch: bfits.cal.Patch.new(),
             colours: bfits.debayer.Colours.new(),
             samples: [Vec.filled<f32>(ACROSS * bfits.plane.PART_ROWS, bfits.winsor.ABSENT) for _ in 0..bfits.cal.colours(frame.header.sensor)],
+            veil: .None,
         }
         for k in 0..piece.len() {
             let top = (index * per_piece + k) * bfits.plane.PART_ROWS
@@ -143,11 +145,23 @@ priv fn Scratch.take(mut scratch: Scratch, file: [u8], masters: bfits.cal.Master
     if bin == 1 {
         scratch.patch.load(file, frame.header, masters, frame.dark, area)
         scratch.colours.fill(scratch.patch, frame.header.sensor)
+        scratch.veil = if scratch.patch.has_unknown() { .Some(bfits.warp.Veil.over(scratch.patch.gaps, area, if frame.header.sensor == .Mono { 0 } else { bfits.debayer.REACH })) } else { .None }
         return
     }
     let raw = bfits.cal.Area { left: area.left * bin, top: area.top * bin, right: area.right * bin, bottom: area.bottom * bin }
     scratch.patch.load(file, frame.header, masters, frame.dark, raw.widened(bfits.cal.REPAIR_REACH, frame.header.width, frame.header.height))
     gather_cells(scratch.patch, frame.header.sensor, bin, area, mut scratch.colours)
+    scratch.veil = if scratch.patch.has_unknown() { .Some(bfits.warp.Veil.over(unknown_cells(scratch.patch, bin, area), area, 0)) } else { .None }
+}
+
+priv fn unknown_cells(patch: bfits.cal.Patch, bin: u64, area: bfits.cal.Area) -> Vec<u8> {
+    let cells = Vec.filled<u8>(area.width() * area.height(), bfits.cal.KNOWN)
+    for y in area.top * bin..area.bottom * bin {
+        for x in area.left * bin..area.right * bin {
+            if patch.gaps[(y - patch.area.top) * patch.area.width() + x - patch.area.left] == bfits.cal.UNKNOWN { cells[(y / bin - area.top) * area.width() + x / bin - area.left] = bfits.cal.UNKNOWN }
+        }
+    }
+    cells
 }
 
 @overflow(wrap)
@@ -189,6 +203,7 @@ priv fn Scratch.warp(mut scratch: Scratch, frame: Frame, layers: Vec<Layer>, are
     for layer in layers {
         let source = bfits.warp.Source { map: layer.map.clone(), area, width, height, gain: [gain; 3], add: lift }
         bfits.warp.draw_rows(scratch.colours, source, tile, frame.kernel, layer.span, mut scratch.samples)
+        if scratch.veil is .Some(veil) { let _ = veil.draw(layer.map, tile, bfits.warp.Slot { frame: 0, frames: 1 }, layer.span, mut scratch.samples) }
     }
 }
 

@@ -202,7 +202,7 @@ priv fn is_foreign(path: str) -> bool needs { std.sys.Fs } fails { Refusal } {
     } catch {
         std.sys.IoError { kind, .. } => fail Refusal { reason: "cannot read $path: $kind" }
     }
-    let program = try { bfits.fits.text(start.view_of(), "PROGRAM")? } catch { bfits.fits.Refusal.Invalid { .. } | bfits.fits.Refusal.Missing { .. } | bfits.fits.Refusal.NotFits | bfits.fits.Refusal.Truncated | bfits.fits.Refusal.Unsupported { .. } | bfits.fits.Refusal.NegativePixels | bfits.fits.Refusal.BlankPixels => .None }
+    let program = try { bfits.fits.text(start.view_of(), "PROGRAM")? } catch { bfits.fits.Refusal.Invalid { .. } | bfits.fits.Refusal.Missing { .. } | bfits.fits.Refusal.NotFits | bfits.fits.Refusal.Truncated | bfits.fits.Refusal.Unsupported { .. } | bfits.fits.Refusal.NegativePixels | bfits.fits.Refusal.BlankPixels | bfits.fits.Refusal.NothingFinite | bfits.fits.Refusal.TooBright => .None }
     !(program ?? "").starts_with("bfits ")
 }
 

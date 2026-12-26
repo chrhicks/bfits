@@ -150,7 +150,7 @@ pub fn row_bytes(file: [u8], header: bfits.fits.Header, from: u64, end: u64, y: 
     file[at + from * size..at + end * size]
 }
 
-priv fn decode(bytes: [u8], header: bfits.fits.Header, mut raw: [u16], mut line: [f32]) {
+pub fn decode(bytes: [u8], header: bfits.fits.Header, mut raw: [u16], mut line: [f32]) {
     match header.stored {
         .Integers => {
             bfits.kernel.decode_row(bytes, header.samples, mut raw)
@@ -431,21 +431,28 @@ pub fn Area.widened(area: Area, by: u64, width: u64, height: u64) -> Area {
 pub struct Patch {
     pub area: Area
     pub values: Vec<f32>
+    pub gaps: Vec<u8>
     priv raw: Vec<u16>
 }
 
-pub fn Patch.new() -> Patch { Patch { area: Area { left: 0, top: 0, right: 0, bottom: 0 }, values: [], raw: [] } }
+pub const KNOWN: u8 = 0
+pub const UNKNOWN: u8 = 1
+const MENDED: u8 = 2
+
+pub fn Patch.new() -> Patch { Patch { area: Area { left: 0, top: 0, right: 0, bottom: 0 }, values: [], gaps: [], raw: [] } }
 
 pub fn Patch.load(mut patch: Patch, file: [u8], header: bfits.fits.Header, masters: Masters, dark: Option<u64>, area: Area) {
     let width = area.width()
     patch.area = area
     if patch.values.len() < width * area.height() { patch.values = Vec.filled<f32>(width * area.height(), 0.0) }
     if patch.raw.len() < width { patch.raw = Vec.filled<u16>(width, 0) }
+    patch.gaps.clear()
+    if header.has_missing { patch.gaps = Vec.filled<u8>(width * area.height(), KNOWN) }
     for y in area.top..area.bottom {
         let from = (y - area.top) * width
         let line = patch.values.slice_mut(from, from + width)
-        bfits.kernel.decode_row(row_bytes(file, header, area.left, area.right, y), header.samples, mut patch.raw[..width])
-        widen(patch.raw[..width], mut line)
+        decode(row_bytes(file, header, area.left, area.right, y), header, mut patch.raw[..width], mut line)
+        if header.has_missing { set_aside(mut line, mut patch.gaps[from..from + width]) }
         if dark is .Some(index) {
             take_away(masters.darks[index].row(y)[area.left..area.right], mut line)
         } else if masters.offset is .Some(offset) {
@@ -453,8 +460,54 @@ pub fn Patch.load(mut patch: Patch, file: [u8], header: bfits.fits.Header, maste
         }
         if masters.relief is .Some(relief) { multiply(relief.row(y)[area.left..area.right], mut line) }
     }
-    if !masters.flagged.is_empty() { patch.repair(masters.flagged[dark ?? 0], header, if header.sensor == .Mono { 1 } else { 2 }) }
+    let step: u64 = if header.sensor == .Mono { 1 } else { 2 }
+    if header.has_missing {
+        if masters.flagged.is_empty() { patch.bridge(bfits.plane.nothing_hidden(), step) } else { patch.bridge(masters.flagged[dark ?? 0], step) }
+    }
+    if !masters.flagged.is_empty() { patch.repair(masters.flagged[dark ?? 0], header, step) }
 }
+
+priv fn set_aside(mut line: [f32], mut gaps: [u8]) {
+    for x in 0..line.len() {
+        if !line[x].is_finite() {
+            line[x] = 0.0
+            gaps[x] = UNKNOWN
+        }
+    }
+}
+
+priv fn Patch.bridge(mut patch: Patch, flagged: bfits.plane.Mask, step: u64) {
+    let width = patch.area.width()
+    let height = patch.area.height()
+    for i in 0..width * height {
+        if patch.gaps[i] != UNKNOWN { continue }
+        let x = i % width
+        let y = i / width
+        let sum: f32 = 0.0
+        let count: f32 = 0.0
+        if x >= step && x + step < width && patch.is_sound(flagged, i - step) && patch.is_sound(flagged, i + step) {
+            sum += patch.values[i - step] + patch.values[i + step]
+            count += 2.0
+        }
+        if y >= step && y + step < height && patch.is_sound(flagged, i - step * width) && patch.is_sound(flagged, i + step * width) {
+            sum += patch.values[i - step * width] + patch.values[i + step * width]
+            count += 2.0
+        }
+        if count > 0.0 {
+            patch.values[i] = sum / count
+            patch.gaps[i] = MENDED
+        }
+    }
+}
+
+priv fn Patch.is_sound(patch: Patch, flagged: bfits.plane.Mask, i: u64) -> bool {
+    if patch.gaps[i] != KNOWN { return false }
+    flagged.bits.is_empty() || !flagged.has(patch.area.left + i % patch.area.width(), patch.area.top + i / patch.area.width())
+}
+
+priv fn Patch.is_unknown(patch: Patch, i: u64) -> bool { !patch.gaps.is_empty() && patch.gaps[i] == UNKNOWN }
+
+pub fn Patch.has_unknown(patch: Patch) -> bool { patch.gaps.any { gap => gap == UNKNOWN } }
 
 @overflow(wrap)
 priv fn widen(raw: [u16], mut line: [f32]) { for x in 0..line.len() { line[x] = raw[x].to_f32() } }
@@ -484,6 +537,8 @@ struct Spot { x: u64, y: u64 }
 
 priv fn Patch.mend(mut patch: Patch, flagged: bfits.plane.Mask, header: bfits.fits.Header, step: u64, x: u64, y: u64) {
     let area = patch.area
+    let own = (y - area.top) * area.width() + x - area.left
+    if !patch.gaps.is_empty() && patch.gaps[own] != KNOWN { return }
     let near: [f32; 4] = [0.0; 4]
     let count: u64 = 0
     let around: [Option<Spot>; 4] = [
@@ -495,13 +550,16 @@ priv fn Patch.mend(mut patch: Patch, flagged: bfits.plane.Mask, header: bfits.fi
     for place in around {
         if place is .Some(spot) {
             let inside = spot.x >= area.left && spot.x < area.right && spot.y >= area.top && spot.y < area.bottom
-            if inside && !flagged.has(spot.x, spot.y) {
+            if inside && !flagged.has(spot.x, spot.y) && !patch.is_unknown((spot.y - area.top) * area.width() + spot.x - area.left) {
                 near[count] = patch.values[(spot.y - area.top) * area.width() + spot.x - area.left]
                 count += 1
             }
         }
     }
-    if count == 0 { return }
+    if count == 0 {
+        if !patch.gaps.is_empty() { patch.gaps[own] = UNKNOWN }
+        return
+    }
     std.slice.sort_f32(mut near[..count])
-    patch.values[(y - area.top) * area.width() + x - area.left] = (near[(count - 1) / 2] + near[count / 2]) / 2.0
+    patch.values[own] = (near[(count - 1) / 2] + near[count / 2]) / 2.0
 }

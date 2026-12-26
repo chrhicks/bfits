@@ -9,6 +9,7 @@ const FEWEST_STARS: u64 = 20
 const FLAT_REACH: u64 = 2
 const CLIP_SIGMAS: f32 = 3.0
 const CLIP_ROUNDS: u64 = 2
+const FEWEST_KNOWN: u64 = 4
 const ONE_SIGMA_BELOW: f64 = 0.158655
 
 @derive(Copy, Eq)
@@ -61,7 +62,23 @@ pub fn tiles_by(spread: Spread, file: [u8], header: bfits.fits.Header, masters: 
     }
     let all: Vec<Tile> = []
     for row in rows { for tile in row { all.push(tile) } }
+    if header.has_missing { fill_void(mut all) }
     all
+}
+
+priv fn fill_void(mut tiles: Vec<Tile>) {
+    for colour in 0..3 {
+        let skies = [tile.sky[colour] for tile in tiles if tile.sky[colour].is_finite()]
+        let noises = [tile.noise[colour] for tile in tiles if tile.sky[colour].is_finite()]
+        let sky = middle(mut skies)
+        let noise = middle(mut noises)
+        for tile in mut tiles {
+            if !tile.sky[colour].is_finite() {
+                tile.sky[colour] = sky
+                tile.noise[colour] = noise
+            }
+        }
+    }
 }
 
 priv fn measure(spread: Spread, patch: bfits.cal.Patch, area: bfits.cal.Area, sensor: bfits.fits.Sensor, mut samples: Vec<f32>) -> Tile {
@@ -70,9 +87,17 @@ priv fn measure(spread: Spread, patch: bfits.cal.Patch, area: bfits.cal.Area, se
     for colour in 0..bfits.cal.colours(sensor) {
         samples.clear()
         let sites = bfits.cal.sites_of(sensor, colour)
-        for y in area.top..area.bottom {
-            for x in area.left..area.right {
-                if sites >> (y % 2 * 2 + x % 2) & 1 == 1 { samples.push(patch.values[(y - loaded.top) * loaded.width() + x - loaded.left]) }
+        if !patch.gaps.is_empty() {
+            let wanted = take_known(patch, area, sites, mut samples)
+            if samples.len() * FEWEST_KNOWN < wanted {
+                tile.sky[colour] = std.f32.NAN
+                continue
+            }
+        } else {
+            for y in area.top..area.bottom {
+                for x in area.left..area.right {
+                    if sites >> (y % 2 * 2 + x % 2) & 1 == 1 { samples.push(patch.values[(y - loaded.top) * loaded.width() + x - loaded.left]) }
+                }
             }
         }
         let centre = middle(mut samples)
@@ -83,6 +108,21 @@ priv fn measure(spread: Spread, patch: bfits.cal.Patch, area: bfits.cal.Area, se
         }
     }
     tile
+}
+
+priv fn take_known(patch: bfits.cal.Patch, area: bfits.cal.Area, sites: u64, mut samples: Vec<f32>) -> u64 {
+    let loaded = patch.area
+    let wanted: u64 = 0
+    for y in area.top..area.bottom {
+        for x in area.left..area.right {
+            if sites >> (y % 2 * 2 + x % 2) & 1 == 1 {
+                let at = (y - loaded.top) * loaded.width() + x - loaded.left
+                wanted += 1
+                if patch.gaps[at] == bfits.cal.KNOWN { samples.push(patch.values[at]) }
+            }
+        }
+    }
+    wanted
 }
 
 priv fn deviation_by_mad(mut samples: [f32], centre: f32) -> f32 {

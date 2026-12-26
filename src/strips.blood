@@ -154,6 +154,10 @@ priv fn Bench.draw(mut bench: Bench, frame: Frame, file: [u8], masters: bfits.ca
     let coloured = std.perf.now_ns()
     let source = bfits.warp.Source { map: frame.map.clone(), area, width: frame.header.width, height: frame.header.height, gain: narrow(frame.blend.gain), add: narrow(frame.blend.add) }
     let drawn = bfits.warp.draw(bench.colours, source, tile, slot, mut bench.stacks)
+    if bench.patch.has_unknown() {
+        let veil = bfits.warp.Veil.over(bench.patch.gaps, area, if frame.header.sensor == .Mono { 0 } else { bfits.debayer.REACH })
+        drawn -= veil.draw(frame.map, tile, slot, bfits.warp.Span { first: 0, end: bench.stacks.len() }, mut bench.stacks)
+    }
     work.calibrate += calibrated - start
     work.debayer += coloured - calibrated
     work.warp += std.perf.now_ns() - coloured

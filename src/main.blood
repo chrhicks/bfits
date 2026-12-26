@@ -24,7 +24,7 @@ pub enum App {
 
 @derive(cli.Command)
 pub struct Analyze {
-    @cli.Command(positional: true, help: "FITS file")
+    @cli.Command(positional: true, help: "FITS file with 16-bit integers or 32-bit floats; NaN and infinite pixels are left out")
     file: str,
     @cli.Command(help: "Write the JSON here instead of to standard output", value_name: "PATH")
     json: Option<str>,
@@ -40,7 +40,7 @@ pub struct Analyze {
     shape_snr: f64,
     @cli.Command(help: "Most stars used for elongation", default: "300", section: "Star options")
     max_shaped: u64,
-    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated; the default follows cameras that clip at 12 or 14 bits", default: "60000", section: "Star options")
+    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated, where 65535 is 1.0 in floats from 0 to 1; the default follows cameras that clip at 12 or 14 bits", default: "60000", section: "Star options")
     saturation: u64,
     @cli.Command(help: "Share of a star's light in one pixel, 0 to 1, above which it is a hot pixel; at the default, sharp stars with light around that pixel are kept", default: "0.4", section: "Star options")
     hot_fraction: f64,
@@ -58,7 +58,7 @@ pub struct Analyze {
 
 @derive(cli.Command)
 pub struct Preview {
-    @cli.Command(positional: true, help: "FITS file")
+    @cli.Command(positional: true, help: "FITS file with 16-bit integers or 32-bit floats; NaN and infinite pixels are left out")
     file: str,
     @cli.Command(help: "Write the PNG here", value_name: "PATH")
     out: str,
@@ -76,7 +76,7 @@ pub struct Preview {
 
 @derive(cli.Command)
 pub struct Batch {
-    @cli.Command(positional: true, help: "FITS files, or directories to search for .fits files")
+    @cli.Command(positional: true, help: "FITS files with 16-bit integers or 32-bit floats, or directories to search for .fits files; NaN and infinite pixels are left out")
     paths: Vec<str>,
     @cli.Command(help: "Write results under this directory", value_name: "DIR")
     out: str,
@@ -94,7 +94,7 @@ pub struct Batch {
     shape_snr: f64,
     @cli.Command(help: "Most stars used for elongation", default: "300", section: "Star options")
     max_shaped: u64,
-    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated; the default follows cameras that clip at 12 or 14 bits", default: "60000", section: "Star options")
+    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated, where 65535 is 1.0 in floats from 0 to 1; the default follows cameras that clip at 12 or 14 bits", default: "60000", section: "Star options")
     saturation: u64,
     @cli.Command(help: "Share of a star's light in one pixel, 0 to 1, above which it is a hot pixel; at the default, sharp stars with light around that pixel are kept", default: "0.4", section: "Star options")
     hot_fraction: f64,
@@ -114,7 +114,7 @@ pub struct Batch {
 
 @derive(cli.Command)
 pub struct Stack {
-    @cli.Command(positional: true, help: "Light frames, or directories to search for .fits, .fit and .fts files")
+    @cli.Command(positional: true, help: "Light frames, or directories to search for .fits, .fit and .fts files: all 16-bit integers, or all 32-bit floats from 0 to 1 or in camera counts. NaN and infinite pixels are left out")
     lights: Vec<str>,
     @cli.Command(help: "Also stack the lights named in this text file, one per line", value_name: "FILE")
     list: Option<str>,
@@ -150,7 +150,7 @@ pub struct Stack {
     load_transforms: Option<str>,
     @cli.Command(help: "Star detection threshold in sigma", default: "20", section: "Alignment")
     snr: f64,
-    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated; the default follows cameras that clip at 12 or 14 bits", default: "60000", section: "Alignment")
+    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated, where 65535 is 1.0 in floats from 0 to 1; the default follows cameras that clip at 12 or 14 bits", default: "60000", section: "Alignment")
     saturation: u64,
     @cli.Command(help: "Share of a star's light in one pixel, 0 to 1, above which it is a hot pixel; at the default, sharp stars with light around that pixel are kept", default: "0.4", section: "Alignment")
     hot_fraction: f64,
@@ -222,7 +222,7 @@ pub struct LiveServe {
     max_rms: f64,
     @cli.Command(help: "Star detection threshold in sigma", default: "20", section: "Alignment")
     snr: f64,
-    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated; the default follows cameras that clip at 12 or 14 bits", default: "60000", section: "Alignment")
+    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated, where 65535 is 1.0 in floats from 0 to 1; the default follows cameras that clip at 12 or 14 bits", default: "60000", section: "Alignment")
     saturation: u64,
     @cli.Command(help: "Share of a star's light in one pixel, 0 to 1, above which it is a hot pixel; at the default, sharp stars with light around that pixel are kept", default: "0.4", section: "Alignment")
     hot_fraction: f64,
@@ -236,7 +236,7 @@ pub struct LiveServe {
 
 @derive(cli.Command)
 pub struct LiveRun {
-    @cli.Command(positional: true, help: "Light frames, or directories to search for .fits, .fit and .fts files")
+    @cli.Command(positional: true, help: "Light frames, or directories to search for .fits, .fit and .fts files: all 16-bit integers, or all 32-bit floats from 0 to 1 or in camera counts. NaN and infinite pixels are left out")
     lights: Vec<str>,
     @cli.Command(help: "Write the stretched picture here", value_name: "PATH", section: "Output")
     out_png: Option<str>,
@@ -284,7 +284,7 @@ pub struct LiveRun {
     max_rms: f64,
     @cli.Command(help: "Star detection threshold in sigma", default: "20", section: "Alignment")
     snr: f64,
-    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated; the default follows cameras that clip at 12 or 14 bits", default: "60000", section: "Alignment")
+    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated, where 65535 is 1.0 in floats from 0 to 1; the default follows cameras that clip at 12 or 14 bits", default: "60000", section: "Alignment")
     saturation: u64,
     @cli.Command(help: "Share of a star's light in one pixel, 0 to 1, above which it is a hot pixel; at the default, sharp stars with light around that pixel are kept", default: "0.4", section: "Alignment")
     hot_fraction: f64,

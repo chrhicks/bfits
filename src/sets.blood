@@ -11,7 +11,7 @@ pub struct Broken { pub reason: str, pub is_refused: bool = false }
 pub enum Role { Lights, Reference, Darks, Flats, DarkFlats, Bias }
 
 @derive(Copy, Eq)
-pub enum Exclusion { Unreadable, NegativePixels, BlankPixels, DifferentSetup, DifferentTarget, DifferentFilter, NoMatchingDark, FewStars, NoMatch, FewPairs, BadShape, HighRms }
+pub enum Exclusion { Unreadable, NegativePixels, BlankPixels, DifferentSetup, DifferentPixelFormat, DifferentTarget, DifferentFilter, NoMatchingDark, FewStars, NoMatch, FewPairs, BadShape, HighRms }
 
 pub fn Exclusion.text(why: Exclusion) -> str {
     match why {
@@ -19,6 +19,7 @@ pub fn Exclusion.text(why: Exclusion) -> str {
         .NegativePixels => "negative-pixels",
         .BlankPixels => "blank-pixels",
         .DifferentSetup => "different-setup",
+        .DifferentPixelFormat => "different-pixel-format",
         .DifferentTarget => "different-target",
         .DifferentFilter => "different-filter",
         .NoMatchingDark => "no-matching-dark",
@@ -124,16 +125,14 @@ pub fn arrange(request: Request) -> Night needs { std.sys.Fs } fails { bfits.pat
         if differs[i] { lights[i].excluded = .Some(.DifferentSetup) }
     }
     let notes: Vec<str> = []
+    leave_out_other_formats(mut lights, standard, mut notes)
     let darks: Vec<DarkGroup> = []
     let tolerance = request.temperature_tolerance
     if request.wants.darks {
         darks = dark_groups(open_all(request.darks, .Darks, setup)?, tolerance)
         assign_darks(mut lights, darks, request.tolerance())
         require_darks(lights, reference)?
-        note_temperatures(lights, darks, tolerance, mut notes)
-        for light in lights {
-            if light.dark is .Some(index) { note_dark_offsets(darks, index, mut notes) }
-        }
+        for note in move dark_notes(lights, darks, tolerance) { notes.push(note) }
     }
     let filter = lights_filter(lights)
     let flats: Vec<Shot> = []
@@ -189,11 +188,6 @@ pub fn library(request: Request, light: Shot) -> Library needs { std.sys.Fs } fa
     let setup = Setup.of(light)
     let notes: Vec<str> = []
     let darks: Vec<DarkGroup> = if request.wants.darks { dark_groups(open_all(request.darks, .Darks, setup)?, request.temperature_tolerance) } else { [] }
-    if matching_dark(darks, light, request.tolerance()) is .Some(index) {
-        if light.labels.temperature.is_some() != darks[index].temperature.is_some() { notes.push(UNCHECKED.clone()) }
-        note_dark_offsets(darks, index, mut notes)
-        if is_uncooled(light, darks[index]) && request.uncooled_tolerance > request.temperature_tolerance { notes.push("the camera seems to have no cooler; using darks up to ${bfits.report.number(request.uncooled_tolerance, 1)} C from each light") }
-    }
     if !request.wants.flats { return Library { darks, flats: [], offsets: [], offset: .None, notes } }
     let flats = chosen_flats(open_all(request.flats, .Flats, setup)?, setup.offset, light.labels.filter, request.ignore_filter, mut notes)?
     let below = flat_offset(request, setup, darks, flats, mut notes)?
@@ -201,6 +195,28 @@ pub fn library(request: Request, light: Shot) -> Library needs { std.sys.Fs } fa
 }
 
 pub fn same_setup(a: Shot, b: Shot) -> bool { Setup.of(a) == Setup.of(b) }
+
+pub fn same_format(a: Shot, b: Shot) -> bool { a.header.stored == b.header.stored }
+
+priv fn format_name(stored: bfits.fits.Stored) -> str {
+    match stored {
+        .Integers => "16-bit integers",
+        .Floats => "32-bit floats in camera counts",
+        .NormalisedFloats => "32-bit floats from 0 to 1",
+    }
+}
+
+priv fn leave_out_other_formats(mut lights: Vec<Light>, standard: Shot, mut notes: Vec<str>) {
+    let count: u64 = 0
+    for light in mut lights {
+        let differs = if light.shot is .Some(shot) { !same_format(shot, standard) } else { false }
+        if differs && light.excluded.is_none() {
+            light.excluded = .Some(.DifferentPixelFormat)
+            count += 1
+        }
+    }
+    if count > 0 { notes.push("the lights have more than one pixel format; $count that are not ${format_name(standard.header.stored)} were left out") }
+}
 
 priv fn nothing(role: Role, wanted: str) -> bfits.paths.Refusal {
     bfits.paths.Refusal { reason: "${role.option()}: no frame there $wanted" }
@@ -242,7 +258,7 @@ priv fn look_as(role: Role, path: str, file: [u8]) -> Look {
 priv fn fault_of(refusal: bfits.fits.Refusal) -> Exclusion {
     match refusal {
         .NegativePixels => .NegativePixels,
-        .BlankPixels => .BlankPixels,
+        .BlankPixels | .NothingFinite => .BlankPixels,
         _ => .Unreadable,
     }
 }
@@ -331,7 +347,7 @@ priv fn common_shot(lights: Vec<Light>, reference: Option<u64>) -> Shot fails { 
     for light in lights {
         if light.shot is .Some(shot) {
             let at: u64 = 0
-            while at < kinds.len() && Setup.of(kinds[at]) != Setup.of(shot) { at += 1 }
+            while at < kinds.len() && !(same_setup(kinds[at], shot) && same_format(kinds[at], shot)) { at += 1 }
             if at == kinds.len() {
                 kinds.push(shot.clone())
                 counts.push(0)
@@ -512,7 +528,11 @@ priv fn is_uncooled(light: Shot, group: DarkGroup) -> bool {
 priv fn unlike(a: Option<f64>, b: Option<f64>, unknown: f64) -> f64 { if a.is_some() == b.is_some() { apart(a, b) } else { unknown } }
 
 pub fn matching_dark(groups: Vec<DarkGroup>, shot: Shot, tolerance: Tolerance) -> Option<u64> {
-    nearest_group(groups, Light { name: shot.name.clone(), shot: .Some(shot.clone()), real: shot.path.clone(), stacked: true, dark: .None, excluded: .None }, tolerance)
+    nearest_group(groups, Light.of(shot, .None), tolerance)
+}
+
+pub fn Light.of(shot: Shot, dark: Option<u64>) -> Light {
+    Light { name: shot.name.clone(), shot: .Some(shot.clone()), real: shot.path.clone(), stacked: true, dark, excluded: .None }
 }
 
 priv fn nearest_group(groups: Vec<DarkGroup>, light: Light, tolerance: Tolerance) -> Option<u64> {
@@ -559,6 +579,15 @@ priv fn assign_darks(mut lights: Vec<Light>, groups: Vec<DarkGroup>, tolerance: 
         lights[i].dark = found[i]
         if lights[i].excluded.is_none() && found[i].is_none() { lights[i].excluded = .Some(.NoMatchingDark) }
     }
+}
+
+pub fn dark_notes(lights: Vec<Light>, groups: Vec<DarkGroup>, tolerance: f64) -> Vec<str> {
+    let notes: Vec<str> = []
+    note_temperatures(lights, groups, tolerance, mut notes)
+    for light in lights {
+        if light.dark is .Some(index) { note_dark_offsets(groups, index, mut notes) }
+    }
+    notes
 }
 
 priv fn note_temperatures(lights: Vec<Light>, groups: Vec<DarkGroup>, tolerance: f64, mut notes: Vec<str>) {

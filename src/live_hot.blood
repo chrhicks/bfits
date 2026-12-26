@@ -49,13 +49,14 @@ struct Lines {
     width: u64
 }
 
-priv fn Lines.load(mut lines: Lines, file: [u8], header: bfits.fits.Header, y: u64) {
-    bfits.kernel.decode_row(bfits.cal.row_bytes(file, header, 0, lines.width, y), header.samples, mut lines.raw)
-    widen(lines.raw, mut lines.values.slice_mut(y % KEPT_ROWS * lines.width, (y % KEPT_ROWS + 1) * lines.width))
+priv fn Lines.load(mut lines: Lines, file: [u8], header: bfits.fits.Header, ground: Ground, y: u64) {
+    let line = lines.values.slice_mut(y % KEPT_ROWS * lines.width, (y % KEPT_ROWS + 1) * lines.width)
+    bfits.cal.decode(bfits.cal.row_bytes(file, header, 0, lines.width, y), header, mut lines.raw, mut line)
+    if !header.has_missing { return }
+    for x in 0..line.len() {
+        if !line[x].is_finite() { line[x] = ground.sky(x, y) }
+    }
 }
-
-@overflow(wrap)
-priv fn widen(raw: [u16], mut line: [f32]) { for x in 0..line.len() { line[x] = raw[x].to_f32() } }
 
 @inline
 @overflow(wrap)
@@ -75,10 +76,10 @@ pub fn find(file: [u8], header: bfits.fits.Header, tiles: Vec<bfits.normal.Tile>
         let first = std.num.max(index * rows_per_piece, step)
         let end = std.num.min(index * rows_per_piece + piece.len() / words, header.height - step)
         if first < end {
-            for y in first - step..first + step { lines.load(file, header, y) }
+            for y in first - step..first + step { lines.load(file, header, ground, y) }
         }
         for y in first..std.num.max(first, end) {
-            lines.load(file, header, y + step)
+            lines.load(file, header, ground, y + step)
             let from = (y - index * rows_per_piece) * words
             search(lines, ground, limits, step, y, mut piece[from..from + words])
         }
