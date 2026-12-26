@@ -7,7 +7,7 @@ pub struct Taken {
     pub more: Vec<str>
 }
 
-pub fn taken(kind: str, exposure: f64) -> Taken { Taken { kind: kind.clone(), exposure, temperature: -10.0, more: ["BAYERPAT= 'RGGB'"] } }
+pub fn taken(kind: str, exposure: f64) -> Taken { Taken { kind: kind.clone(), exposure, temperature: -10.0, more: ["BAYERPAT= 'RGGB'", "ROWORDER= 'TOP-DOWN'"] } }
 
 pub fn write(dir: std.r#test.TempDir, name: str, how: Taken, width: u64, levels: Vec<f64>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let cards: Vec<str> = ["IMAGETYP= '${how.kind}'", "EXPTIME = ${how.exposure}", "CCD-TEMP= ${how.temperature}"]

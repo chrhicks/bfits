@@ -60,7 +60,7 @@ test "the request holds one plain name, no settings file, no redirects and nothi
         assert answer.code == 0
         let words = asked_words(base)?
         assert words.starts_with("-q\n")
-        assert words.contains("\n--user-agent\nbfits/0.6\n") && words.split("--user-agent").len() == 2
+        assert words.contains("\n--user-agent\nbfits/0.7\n") && words.split("--user-agent").len() == 2
         assert words.contains("\n--proto\n=https\n") && words.contains("\n--max-redirs\n0\n") && words.contains("\n--url\nhttps://dc.g-vo.org/tap/sync\n")
         for banned in ["\n-L\n", "\n--location", "\n-k\n", "\n--insecure", "\n-H\n", "\n--header", "\n--referer", "\n--cookie", "\n--user\n", "\n-x\n", "Planted", "33.45", "in.fits", "149.1", "20.7", base.clone()] { assert !words.contains(banned) }
         let tile = tiles_of(shot_map(Shot {})?, config)[0]

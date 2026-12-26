@@ -1,6 +1,6 @@
 Package {
     name: "bfits_bg"
-    version: "0.4.0"
+    version: "0.7.0"
     entry: "bfits_bg.main"
     src: "src"
     deps: [Dep { name: "image", source: .Blood }]

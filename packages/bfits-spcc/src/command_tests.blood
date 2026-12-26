@@ -123,6 +123,57 @@ test "a mono sensor needs its three filters or a narrowband list" {
     }
 }
 
+test "a name that is both a colour and a mono sensor follows the filters, or --sensor-type" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot {})?
+        let wheel: Vec<str> = ["--red-filter", "Made R", "--green-filter", "Made G", "--blue-filter", "Made B"]
+        for way in [
+            ("Made Both", "", "", true), ("Made Both", "--filter", "Made Clear", true), ("Made Both", "--narrowband", "hoo", true), ("Made Both", "--sensor-type", "osc", true),
+            ("Made Both", "wheel", "", false), ("Made Both", "wheel", "mono", false), ("Made Both", "narrow", "mono", false), ("Made Mono", "--narrowband", "hoo", false),
+        ] {
+            let words: Vec<str> = ["$base/in.fits", "--spcc-db", "$base/curves", "--gaia-cache", "$base/cache", "--offline", "--sensor", way.0.clone(), "-o", "$base/out.fits", "--overwrite", "--json", "-"]
+            if way.1.starts_with("--") { for word in [way.1.clone(), way.2.clone()] { words.push(word.clone()) } }
+            if way.1 == "wheel" { for word in wheel { words.push(word.clone()) } }
+            if way.1 == "narrow" { for word in ["--narrowband", "656.3/3,500.7/3"] { words.push(word.clone()) } }
+            if way.2 == "mono" { for word in ["--sensor-type", "mono"] { words.push(word.clone()) } }
+            let answer = answer_with(words, Config {})?
+            assert answer.code == 0
+            assert answer.out.contains("\"redSensor\"") == way.3
+        }
+        let before = std.sys.Fs.read("$base/out.fits")?
+        for bad in [
+            ("Made Both", "osc", true, "--sensor-type osc can't be used with"), ("Made Both", "mono", false, "is a mono sensor"),
+            ("Made Camera", "mono", true, "not in the curve folder as [MONO], only as [OSC]"), ("Made Mono", "osc", false, "not in the curve folder as [OSC], only as [MONO]"), ("Made Camera", "", true, "is a colour sensor"),
+        ] {
+            let words: Vec<str> = ["$base/in.fits", "--spcc-db", "$base/curves", "--gaia-cache", "$base/cache", "--offline", "--sensor", bad.0.clone(), "-o", "$base/out.fits", "--overwrite"]
+            if !bad.1.is_empty() { for word in ["--sensor-type", bad.1.clone()] { words.push(word.clone()) } }
+            if bad.2 { for word in wheel { words.push(word.clone()) } }
+            let answer = answer_with(words, Config {})?
+            assert answer.code == 2 && answer.err.contains(bad.3)
+        }
+        assert std.sys.Fs.read("$base/out.fits")? == before
+        assert (try cli.parse<Spcc>(["$base/in.fits", "--sensor-type", "rgb"])) is .Err(_)
+    }
+}
+
+test "a preview without a stated row order is drawn bottom-up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let pictures: Vec<Vec<u8>> = []
+        for order in ["", "BOTTOM-UP", "TOP-DOWN"] {
+            let _ = write_scene(base, Shot { texts: if order.is_empty() { [] } else { [("ROWORDER", order.clone())] } })?
+            assert answer_to(base, ["-o", "$base/out.fits", "--preview", "$base/out.png", "--overwrite"])?.code == 0
+            pictures.push(std.sys.Fs.read("$base/out.png")?)
+        }
+        assert pictures[0] == pictures[1] && pictures[0] != pictures[2]
+    }
+}
+
 test "private cards never reach the picture, the report or the messages" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
@@ -138,7 +189,7 @@ test "private cards never reach the picture, the report or the messages" {
             for secret in ["Planted", "33.45", "112.07", "2020-01", base.clone()] { assert !shown.contains(secret) }
         }
         assert bfits_bg.card_text(header.cards, "INSTRUME") == Option.Some("Example Cam") && bfits_bg.card_number(header.cards, "EXPTIME") == Option.Some(300.0)
-        assert bfits_bg.card_text(header.cards, "PROGRAM") == Option.Some("bfits 0.6.0") && bfits_bg.card_text(header.cards, "CTYPE1") == Option.Some("RA---TAN-SIP")
+        assert bfits_bg.card_text(header.cards, "PROGRAM") == Option.Some("bfits 0.7.0") && bfits_bg.card_text(header.cards, "CTYPE1") == Option.Some("RA---TAN-SIP")
         assert after[0..header.data_at].to_str()?.contains("HISTORY spcc kr=1.")
         assert !text.contains("149.1") && !text.contains("20.7,")
         assert has_warning(report_in(text)?, "filterCardLooksNarrow")? && answer.err.contains("--narrowband hoo")
@@ -206,7 +257,7 @@ test "names are listed without an input" {
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
         write_curves("$base/curves")?
-        for list in [("--list-sensors", "Made Camera\nMade Mono\n"), ("--list-filters", "Made B\nMade Block\nMade Broken\nMade Clear\nMade G\nMade R\n"), ("--list-wb-refs", "Average Spiral Galaxy\nMade Twin\nStar, type G2(v)\n")] {
+        for list in [("--list-sensors", "Made Both [MONO]\nMade Both [OSC]\nMade Camera [OSC]\nMade Mono [MONO]\n"), ("--list-filters", "Made B\nMade Block\nMade Broken\nMade Clear\nMade G\nMade R\n"), ("--list-wb-refs", "Average Spiral Galaxy\nMade Twin\nStar, type G2(v)\n")] {
             let answer = answer_with([list.0.clone(), "--spcc-db", "$base/curves"], Config {})?
             assert answer.code == 0 && answer.out == list.1
         }

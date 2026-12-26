@@ -11,7 +11,7 @@ No daemon, no temporary FITS files, and no external imaging dependencies.
 Requires `blood` `0.0.20` (and its bundled `image` package).
 
 ```sh
-# Check, lint, and run all 370 release tests across the workspace
+# Check, lint, and run all 383 release tests across the workspace
 blood check
 blood lint src/*.blood packages/bfits-bg/src/*.blood packages/bfits-solve/src/*.blood packages/bfits-spcc/src/*.blood
 blood test --release
@@ -42,10 +42,15 @@ bfits batch nights/2026-11-16/ --out previews/ --files 4 --threads 8
 Useful flags:
 
 - `--no-stars` skips star detection when only sky, noise, scale, and preview are needed.
-- `--list-stars` includes every detected star in the JSON report.
+- `--list-stars` includes every detected star in the JSON report. `x` and `y` are positions in the FITS array as stored: `y` 0 is the first stored row, whatever `ROWORDER` says. Only previews are turned the right way up.
 - `--bin <1..8>` controls preview binning after the 2×2 colour step (default `2`).
 - `--snr`, `--shape-snr`, `--max-shaped`, `--saturation`, and `--hot-fraction` tune star detection and hot-pixel rejection.
 - `--benchmark` prints per-stage timing as JSON on stderr.
+
+Exit codes: `0` done, `2` bad arguments, paths or a picture that is refused, `1`
+reading or writing failed. `batch` goes on after a frame that fails, names it with
+the reason, and ends with `2` if every failure was a refused picture, or `1`
+otherwise.
 
 ### `stack`
 
@@ -130,7 +135,8 @@ bfits background stack.fit --mode uneven --out flat.fit --overwrite \
 - `--mode gradient` fits a tilted plane per channel, with adaptive wide-band tilt refitting on emission-filled frames so dark-sky RGB balance holds without subtracting nebulosity.
 - `--mode uneven` fits a smooth background surface across masked sky sample boxes (`--boxes`, `--box-size`, `--smoothing`, `--tolerance`).
 - `--sky-level neutralize|preserve` either brings RGB channels to one sky level (default `neutralize`) or preserves each channel's own level.
-- `-o`, `--out`, and `--output` all name the destination FITS path. Existing outputs are refused unless `--overwrite` is passed; the input file is never overwritten.
+- `-o`, `--out`, and `--output` all name the destination FITS path. Existing outputs are refused unless `--overwrite` is passed; the input file and its `.json`, `.stats.json` and `.png` sidecars are never overwritten.
+- A complete sky position is copied to the result, with its TAN-SIP or TPV (`PVi_j`) distortion terms. One that is incomplete is left out as a whole, with a note.
 
 ### `solve`
 
@@ -167,10 +173,11 @@ bfits spcc --list-sensors
 - The input is a 32-bit float RGB stack with a TAN or TAN-SIP position, from `bfits solve --out` or found on the way with `--solve`. Run `bfits background` first if the sky has a gradient.
 - `--spcc-db <DIR>` (or `BFITS_SPCC_DB`) names the folder with the JSON curve files. The default is `siril/siril-spcc-database` in your data folder. It is only read.
 - `--filter <NAME>` adds a filter in front of a colour camera. A mono sensor takes `--red-filter`, `--green-filter` and `--blue-filter`.
+- Some names, such as `Sony IMX585`, are both a colour and a mono sensor. The three mono filters choose the mono one, and anything else the colour one. `--sensor-type osc|mono` says it outright, for example for a mono sensor with `--narrowband`. `--list-sensors` marks each name `[OSC]` or `[MONO]`; the mark is not part of the name.
 - `--narrowband <NM/WIDTH,NM/WIDTH>` describes a dual-band filter by its lines and widths in nm. `hoo` is short for `656.3/3,500.7/3`. If the header looks dual-band and no filter is given, `spcc` warns and goes on.
 - `--wb-ref <NAME>` picks what comes out white: `Average Spiral Galaxy` (default), `G2V`, or any name from `--list-wb-refs`.
 - `--bg-neutralize` (default) also gives the sky one level in all colours; `--no-bg-neutralize` leaves it alone. Green is never changed by default, and nothing is cut at 0 or 1.
-- Star spectra come from the GAVO data centre in Heidelberg, through `/usr/bin/curl`. The request holds sky tile numbers and brightness limits only, under the name `bfits/0.6`. They are kept in `--gaia-cache <DIR>` (or `BFITS_GAIA_CACHE`, default `bfits/gaia-xp` in your cache folder), so the next run of that part of the sky needs no network. `--offline` never asks.
+- Star spectra come from the GAVO data centre in Heidelberg, through `/usr/bin/curl`. The request holds sky tile numbers and brightness limits only, under the name `bfits/0.7`. They are kept in `--gaia-cache <DIR>` (or `BFITS_GAIA_CACHE`, default `bfits/gaia-xp` in your cache folder), so the next run of that part of the sky needs no network. `--offline` never asks.
 - Exit codes: `0` written, `3` too few stars or no position found, `2` bad arguments, names, paths or picture, `1` reading, writing or the network failed.
 
 ## Performance
@@ -194,7 +201,9 @@ float RGB stacks:
 
 ## Input, output, and safety
 
-- **Frame & stack inputs:** uncompressed 16-bit unsigned integer FITS (`BITPIX=16`, `BZERO=32768`) with `RGGB`, `BGGR`, `GRBG`, or `GBRG` Bayer pattern, up to 2³² − 1 pixels.
+- **Frame & stack inputs:** uncompressed 16-bit unsigned integer FITS (`BITPIX=16`, `BZERO=32768`) with `RGGB`, `BGGR`, `GRBG`, or `GBRG` Bayer pattern, up to 2³² − 1 pixels. Signed data (no `BZERO`) is read too when every pixel is 0 or above.
+- **Refused pixels:** `analyze`, `preview`, `batch`, `stack` and `livestack` work on levels from 0 to 65535. A frame with signed pixels below zero, a `BLANK` card or any other `BZERO` is refused with exit code `2`, never clipped. Among good lights, `stack` and `livestack` leave such a frame out and give the reason in the report (`negative-pixels`, `blank-pixels`); a refused dark or flat stops the run.
+- **Row order:** a file without `ROWORDER` is read as `BOTTOM-UP`, the FITS 4.0 convention, by every command. `ROWORDER='TOP-DOWN'` puts the first stored row at the top. The Bayer pattern always starts at the first stored row. Darks and flats need the same row order as the lights.
 - **Stack output & `background` I/O:** 32-bit float FITS (`BITPIX=-32`, `NAXIS=3` RGB or `NAXIS=2` mono for `background`), `ROWORDER='TOP-DOWN'`, finite values only (no `NaN` or `Inf`). Site/observer metadata cards are not copied into `background`, `solve` or `spcc` outputs.
 - **`solve` input:** 16-bit integer (signed or unsigned, any `BZERO`/`BSCALE`, `BLANK`) or 32-bit float FITS, 1 or 3 planes.
 - **`spcc` input:** 32-bit float FITS with 3 planes and a TAN or TAN-SIP position.

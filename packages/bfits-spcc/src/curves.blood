@@ -235,13 +235,39 @@ priv fn usable(entry: CurveEntry) -> CurveEntry fails { Refusal } {
     entry.clone()
 }
 
+@derive(Copy, Eq, cli.Value)
+pub enum SensorType {
+    Osc
+    Mono
+}
+
+pub fn SensorType.label(sensor_type: SensorType) -> str {
+    match sensor_type {
+        .Osc => "[OSC]",
+        .Mono => "[MONO]",
+    }
+}
+
+pub fn SensorType.curve_kind(sensor_type: SensorType) -> CurveKind {
+    match sensor_type {
+        .Osc => .ColourSensor,
+        .Mono => .MonoSensor,
+    }
+}
+
+@derive(Copy)
+pub struct SensorWish {
+    required: Option<SensorType> = Option.None
+    preferred: SensorType = SensorType.Osc
+}
+
 pub struct SensorChoice {
     label: str
     is_mono: bool
     channels: Vec<CurveEntry>
 }
 
-pub fn find_sensor(folder: CurveFolder, asked: str) -> SensorChoice fails { Refusal } {
+pub fn find_sensor(folder: CurveFolder, asked: str, wish: SensorWish) -> SensorChoice fails { Refusal } {
     let models: Vec<u64> = []
     let monos: Vec<u64> = []
     for i in 0..folder.entries.len() {
@@ -250,8 +276,11 @@ pub fn find_sensor(folder: CurveFolder, asked: str) -> SensorChoice fails { Refu
         if entry.kind is .MonoSensor && is_same_name(entry.name, asked) { monos.push(i) }
     }
     if models.is_empty() && monos.is_empty() { fail Refusal { reason: unknown_name(folder, [.ColourSensor, .MonoSensor], "--sensor", asked) } }
-    if monos.len() + (if models.is_empty() { 0 } else { 1 }) > 1 { fail Refusal { reason: "--sensor \"$asked\" is unclear: the curve folder has more than one sensor with that name" } }
-    if monos.len() == 1 {
+    let only: SensorType = if monos.is_empty() { .Osc } else { .Mono }
+    let chosen = wish.required ?? (if monos.is_empty() || models.is_empty() { only } else { wish.preferred })
+    if (if chosen is .Mono { monos.is_empty() } else { models.is_empty() }) { fail Refusal { reason: "--sensor \"$asked\" is not in the curve folder as ${chosen.label()}, only as ${only.label()}" } }
+    if chosen is .Mono {
+        if monos.len() > 1 { fail Refusal { reason: "--sensor \"$asked\" is unclear: the curve folder has ${monos.len()} mono sensors with that name" } }
         let entry = usable(folder.entries[monos[0]])?
         return SensorChoice { label: entry.name.clone(), is_mono: true, channels: [entry.clone(), entry.clone(), entry] }
     }

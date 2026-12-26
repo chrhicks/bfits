@@ -19,6 +19,8 @@ const PROJECTIONS: [str; 28] = [
     "COE", "COD", "COP", "BON", "PCO", "TSC", "CSC", "QSC", "HPX", "XPH", "ZPN", "AZP", "SZP", "NCP",
 ]
 const DISTORTED_PROJECTION: str = "TAN-SIP"
+const POLYNOMIAL_PROJECTION: str = "TPV"
+const POLYNOMIAL_TERM_MAX: u64 = 39
 const PIXEL_AXES: u64 = 2
 const DESCRIBED_AXES: u64 = 3
 const DISTORTION_ORDER_MAX: u64 = 9
@@ -160,7 +162,20 @@ priv fn position_is_complete(cards: [Card]) -> bool {
         if card_number(cards, name).is_none() { return false }
     }
     if !matrix_is_complete(cards) { return false }
+    if (card_text(cards, "CTYPE1") ?? "").ends_with("-$POLYNOMIAL_PROJECTION") && !polynomial_is_valid(cards) { return false }
     !declares_distortion(cards) || distortion_is_complete(cards, "A", "B")
+}
+
+priv fn names_projection_term(name: str) -> bool {
+    let parts = name.split("_")
+    parts.len() > 1 && index_after(parts[0], "PV", std.u64.MAX).is_some()
+}
+
+priv fn polynomial_is_valid(cards: [Card]) -> bool {
+    for card in cards {
+        if names_projection_term(card.name) && index_pair_after(card.name, "PV", PIXEL_AXES, POLYNOMIAL_TERM_MAX) is .None | .Some((0, _)) { return false }
+    }
+    true
 }
 
 priv fn sky_card_is_valid(card: Card, kind: SkyCard) -> bool {
@@ -182,7 +197,7 @@ priv fn axes_are_paired(first: str, second: str) -> bool {
     if first.len() < 8 || first.len() != second.len() { return false }
     if first[4..] != second[4..] || !first[4..].starts_with("-") { return false }
     let projection: str = first[5..]
-    if !is_listed(PROJECTIONS, projection) && projection != DISTORTED_PROJECTION { return false }
+    if !is_listed(PROJECTIONS, projection) && projection != DISTORTED_PROJECTION && projection != POLYNOMIAL_PROJECTION { return false }
     let a: str = first[0..4]
     let b: str = second[0..4]
     for pair in [("RA--", "DEC-"), ("GLON", "GLAT"), ("ELON", "ELAT")] {

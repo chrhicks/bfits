@@ -1,5 +1,8 @@
 namespace bfits.commands
 
+const FAILED: u8 = 1
+const REFUSED: u8 = 2
+
 pub fn analyze(args: bfits.Analyze) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { cli.Usage } {
     let limits = bfits.options.limits(args.snr, args.shape_snr, args.max_shaped, args.saturation, args.hot_fraction)?
     let tone = bfits.options.tone(args.bin, args.black_sigmas, args.target)?
@@ -38,9 +41,9 @@ priv fn single(file: str, job: bfits.frame.Job, targets: Targets, benchmark: boo
             if timing is .Some(line) { std.sys.Stdio.eprintln(line) }
             0
         }
-        .Failed { reason } => {
+        .Failed { reason, is_refused } => {
             std.sys.Stdio.eprintln("bfits: $file: $reason")
-            1
+            if is_refused { REFUSED } else { FAILED }
         }
     }
 }
@@ -54,7 +57,7 @@ struct Targets {
 
 enum Outcome {
     Done { timing: Option<str> }
-    Failed { reason: str }
+    Failed { reason: str, is_refused: bool }
 }
 
 priv fn attempt(file: str, job: bfits.frame.Job, targets: Targets, benchmark: bool) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
@@ -71,9 +74,9 @@ priv fn attempt(file: str, job: bfits.frame.Job, targets: Targets, benchmark: bo
         product.watch.lap("write")
         Outcome.Done(if benchmark { .Some(product.watch.json(file)?) } else { .None })
     } catch {
-        std.sys.IoError { kind, path } => Outcome.Failed("cannot write $path: $kind"),
-        std.json.Bad { .. } => Outcome.Failed("cannot encode the result"),
-        failure => Outcome.Failed(failure.message()),
+        std.sys.IoError { kind, path } => Outcome.Failed { reason: "cannot write $path: $kind", is_refused: false },
+        std.json.Bad { .. } => Outcome.Failed { reason: "cannot encode the result", is_refused: false },
+        failure => Outcome.Failed { reason: failure.message(), is_refused: failure is .Refused(_) },
     }
 }
 
@@ -108,29 +111,37 @@ pub fn batch(args: bfits.Batch) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tas
         bfits.paths.Refusal { reason } => fail cli.refuse(reason)
     }
     let progress = std.sync.Mutex.new(Progress { lines: [Option<str>.None for _ in items], next: 0 })
-    let failures = std.tasks.for_n_bounded(items.len(), std.num.min(files, items.len())) { i =>
+    let codes = std.tasks.for_n_bounded(items.len(), std.num.min(files, items.len())) { i =>
         one_of_many(items[i], i, job, args.list_stars, args.benchmark, progress)
     }
     std.sync.Mutex.into_inner(move progress)
     let failed: u64 = 0
-    for one in failures { failed += one }
+    let worst: u8 = 0
+    for code in codes {
+        if code == 0 { continue }
+        failed += 1
+        worst = if worst == 0 { code } else { std.num.min(worst, code) }
+    }
     std.sys.Stdio.eprintln("${items.len()} frames, $failed failed")
-    if failed > 0 { 1 } else { 0 }
+    worst
 }
 
-priv fn one_of_many(item: bfits.paths.Item, index: u64, job: bfits.frame.Job, list_stars: bool, benchmark: bool, progress: std.sync.Mutex<Progress>) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+priv fn one_of_many(item: bfits.paths.Item, index: u64, job: bfits.frame.Job, list_stars: bool, benchmark: bool, progress: std.sync.Mutex<Progress>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let targets = Targets { stats: item.stats.clone(), preview: item.preview.clone(), print: false, list_stars }
     let outcome = match prepared(targets) {
-        .Some(reason) => Outcome.Failed(reason),
+        .Some(reason) => Outcome.Failed { reason, is_refused: false },
         .None => attempt(item.input, job, targets, benchmark),
     }
-    let failed: u64 = if outcome is .Failed(_) { 1 } else { 0 }
+    let code: u8 = match outcome {
+        .Done { .. } => 0,
+        .Failed { is_refused, .. } => if is_refused { REFUSED } else { FAILED },
+    }
     let line = match move outcome {
         .Done { timing } => match move timing { .Some(times) => times, .None => "ok ${item.name}" },
-        .Failed { reason } => "failed ${item.name}: $reason",
+        .Failed { reason, .. } => "failed ${item.name}: $reason",
     }
     progress.with { mut p => p.finish(index, line.clone()) }
-    failed
+    code
 }
 
 priv fn prepared(targets: Targets) -> Option<str> needs { std.sys.Fs } {

@@ -1,6 +1,6 @@
 Package {
     name: "bfits_solve"
-    version: "0.5.0"
+    version: "0.7.0"
     entry: "bfits_solve.main"
     src: "src"
 }

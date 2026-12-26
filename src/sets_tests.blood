@@ -47,7 +47,7 @@ priv fn refusal(asked: Asked) -> str needs { std.sys.Fs } {
         "accepted"
     } catch {
         bfits.paths.Refusal { reason } => reason
-        bfits.sets.Broken { reason } => "broken: $reason"
+        bfits.sets.Broken { reason, .. } => "broken: $reason"
     }
 }
 

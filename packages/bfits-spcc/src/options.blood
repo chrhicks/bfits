@@ -2,12 +2,14 @@ namespace bfits_spcc
 
 /// Give a colour stack true colours, from the Gaia spectra of its own stars.
 @derive(cli.Command)
-@cli.Command(name: "bfits-spcc", version: "0.6.0")
+@cli.Command(name: "bfits-spcc", version: "0.7.0")
 pub struct Spcc {
     @cli.Command(positional: true, help: "Colour stack: 32-bit float FITS with 3 planes and a sky position")
     input: Option<std.path.OsPath>,
     @cli.Command(help: "Sensor name in the curve folder, such as \"Sony IMX571\"", value_name: "NAME")
     sensor: Option<str>,
+    @cli.Command(help: "Kind of sensor: osc has a colour matrix, mono takes a filter for each plane. If absent, the three mono filters mean mono, and a name with both kinds means osc", value_name: "KIND")
+    sensor_type: Option<SensorType>,
     @cli.Command(help: "Filter in front of the camera; repeat to stack several", value_name: "NAME")
     filter: Vec<str>,
     @cli.Command(short: "o", alias: "output", help: "Write the calibrated stack here", value_name: "PATH")
@@ -44,7 +46,7 @@ pub struct Spcc {
     solve: bool,
     @cli.Command(help: "With --solve: folder with the 1476 star catalogue files d05_*.1476. BFITS_CATALOG is used if absent", value_name: "DIR", section: "Position options")
     catalog: Option<std.path.OsPath>,
-    @cli.Command(help: "Print the sensor names in the curve folder", section: "Lists")
+    @cli.Command(help: "Print the sensor names in the curve folder, each with [OSC] or [MONO]", section: "Lists")
     list_sensors: bool,
     @cli.Command(help: "Print the filter names in the curve folder", section: "Lists")
     list_filters: bool,
@@ -59,7 +61,6 @@ const CACHE_IN_CACHE_FOLDER: str = "bfits/gaia-xp"
 const HOO_NAME: str = "hoo"
 const HOO_BANDS: str = "656.3/3,500.7/3"
 const FILTER_KINDS: [CurveKind; 3] = [.ColourFilter, .BlockingFilter, .MonoFilter]
-const SENSOR_KINDS: [CurveKind; 2] = [.ColourSensor, .MonoSensor]
 const COLOUR_NAMES: [str; 3] = ["red", "green", "blue"]
 const NARROW_WORDS: [str; 3] = ["dual", "duo", "narrow"]
 
@@ -81,9 +82,18 @@ pub fn asked_list(options: Spcc) -> Option<ListKind> fails { Refusal } {
     if asked.is_empty() { .None } else { .Some(asked[0]) }
 }
 
+priv fn labelled_sensors(folder: CurveFolder) -> Vec<str> {
+    let names: Vec<str> = []
+    for sensor_type in [SensorType.Osc, SensorType.Mono] {
+        for name in names_of(folder, [sensor_type.curve_kind()]) { names.push("$name ${sensor_type.label()}") }
+    }
+    std.slice.sort(mut names)
+    names
+}
+
 pub fn listed_names(folder: CurveFolder, kind: ListKind) -> Vec<str> {
     match kind {
-        .Sensors => names_of(folder, SENSOR_KINDS),
+        .Sensors => labelled_sensors(folder),
         .Filters => names_of(folder, FILTER_KINDS),
         .Whites => names_of(folder, [.WhiteReference]),
     }
@@ -105,6 +115,7 @@ pub fn job_from(options: Spcc) -> Job fails { Refusal } {
     let colours = colour_filters(options)
     if options.narrowband.is_some() && (!options.filter.is_empty() || !colours.is_empty()) { fail Refusal { reason: "--narrowband can't be used with a filter option" } }
     if !colours.is_empty() && colours.len() != COLOURS { fail Refusal { reason: "--red-filter, --green-filter and --blue-filter must be given together" } }
+    if options.sensor_type is .Some(.Osc) && !colours.is_empty() { fail Refusal { reason: "--sensor-type osc can't be used with --red-filter, --green-filter and --blue-filter. Those are for a mono sensor" } }
     Job { input: input.clone(), out: out.clone(), sensor: sensor.clone() }
 }
 
@@ -189,9 +200,9 @@ priv fn usable_curve(entry: CurveEntry) -> Curve {
 }
 
 pub fn optics_from(options: Spcc, sensor_name: str, folder: CurveFolder, config: Config) -> Optics fails { Refusal } {
-    let sensor = find_sensor(folder, sensor_name)?
     let bells = if options.narrowband is .Some(text) { narrow_bells(text, config)? } else { [] }
     let colours = colour_filters(options)
+    let sensor = find_sensor(folder, sensor_name, SensorWish { required: options.sensor_type, preferred: if colours.is_empty() { .Osc } else { .Mono } })?
     if sensor.is_mono && bells.is_empty() && colours.is_empty() { fail Refusal { reason: "\"${sensor.label}\" is a mono sensor: give --red-filter, --green-filter and --blue-filter, or --narrowband" } }
     if !sensor.is_mono && !colours.is_empty() { fail Refusal { reason: "\"${sensor.label}\" is a colour sensor: use --filter, not --red-filter, --green-filter and --blue-filter" } }
     let curves: Vec<UsedCurve> = []

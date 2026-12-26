@@ -12,11 +12,17 @@ pub fn decode_row(src: [u8], samples: bfits.fits.Samples, mut dst: [u16]) {
         }
         .Signed => {
             for i in 0..dst.len() {
-                let bits = src[i * 2].to_u16() << 8 | src[i * 2 + 1].to_u16()
-                dst[i] = if bits >= 0x8000 { 0 } else { bits }
+                dst[i] = src[i * 2].to_u16() << 8 | src[i * 2 + 1].to_u16()
             }
         }
     }
+}
+
+@overflow(wrap)
+pub fn has_negative(src: [u8]) -> bool {
+    let signs: u8 = 0
+    for i in 0..src.len() / 2 { signs |= src[i * 2] }
+    signs >= 0x80
 }
 
 @overflow(wrap)

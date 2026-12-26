@@ -1,6 +1,6 @@
 namespace bfits.fits_out
 
-pub const PROGRAM: str = "bfits 0.2.0"
+pub const PROGRAM: str = "bfits ${bfits_bg.PROGRAM_VERSION}"
 pub const BLOCK: u64 = 2880
 const CARD: u64 = 80
 const VALUE_END: u64 = 30

@@ -1,0 +1,69 @@
+namespace bfits.row_order_tests
+
+const WIDTH: u64 = bfits.night_sky.WIDTH
+
+const SHOT: bfits_solve.Shot = bfits_solve.Shot { ra_degrees: 150.0, dec_degrees: 12.0, height_degrees: 2.5 }
+
+priv fn cards_of(order: str) -> Vec<str> {
+    let cards: Vec<str> = ["BAYERPAT= 'GRBG'"]
+    if !order.is_empty() { cards.push("ROWORDER= '$order'") }
+    cards
+}
+
+priv fn answers(dir: std.r#test.TempDir, name: str, order: str) -> Vec<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let root = "${dir.path()}/$name"
+    for k in 0u64..2 {
+        let how = bfits.night.taken("Light Frame", 60.0)
+        how.more = cards_of(order)
+        let levels = bfits.night_sky.exposed(bfits.night_sky.seen(bfits.night_sky.stars(5), bfits.night_sky.turned(0.0, 2.0 * k.to_f64(), 0.0)), 1.0)
+        bfits.night.write(dir, "$name/lights/$k.fits", how, WIDTH, bfits.night.shaken(levels, bfits.night_sky.NOISE, 40 + k))?
+    }
+    let frame = "$root/lights/0.fits"
+    let ways: Vec<Vec<str>> = [
+        ["analyze", frame.clone(), "--list-stars", "--json", "$root/0", "--preview", "$root/1"],
+        ["preview", frame.clone(), "--out", "$root/2"],
+        ["batch", "$root/lights", "--out", "$root/batch"],
+        ["stack", "$root/lights", "--ref", frame.clone(), "--out", "$root/3", "--preview", "$root/4"],
+        ["livestack", "run", "$root/lights", "--out-fits", "$root/5.fit", "--out-png", "$root/6.png"],
+    ]
+    for way in ways { assert bfits.run(way) == 0 }
+    let files: Vec<Vec<u8>> = []
+    for file in ["0", "1", "2", "3", "4", "5.fit", "6.png", "batch/0.fits.png"] { files.push(std.sys.Fs.read("$root/$file")?) }
+    files
+}
+
+test "frames without a row order come out as bottom-up ones do, from every command" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let absent = answers(dir, "absent", "")?
+        let up = answers(dir, "up", "BOTTOM-UP")?
+        let down = answers(dir, "down", "TOP-DOWN")?
+        assert absent == up
+        assert absent[0] == down[0]
+        for i in 1..absent.len() { assert absent[i] != down[i] }
+    }
+}
+
+test "solve gives the turn of a picture without a row order as if it were bottom-up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        bfits_solve.write_made_sky("$root/sky")?
+        let field = bfits_solve.made_field("$root/sky", SHOT)?
+        let turns: Vec<str> = []
+        for order in ["", "BOTTOM-UP", "TOP-DOWN"] {
+            let texts: Vec<(str, str)> = if order.is_empty() { [] } else { [("ROWORDER", order.clone())] }
+            std.sys.Fs.write("$root/in.fits", bfits_solve.stored(field, .Colour, bfits_solve.ExtraCards { texts, numbers: [] }))?
+            assert bfits.run(["solve", "$root/in.fits", "--catalog", "$root/sky", "--json", "$root/out.json", "--overwrite"]) == 0
+            let report = std.json.decode_value_bytes(std.sys.Fs.read("$root/out.json")?, 16)?
+            let turn = match report.get("rotationDeg")? {
+                .Number(number) => number.text.clone(),
+                _ => "",
+            }
+            turns.push("$turn ${report.get("flipped")? is .Bool(true)}")
+        }
+        assert turns[0] == turns[1] && turns[0] != turns[2]
+    }
+}

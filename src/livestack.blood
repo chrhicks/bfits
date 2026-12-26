@@ -54,7 +54,8 @@ pub fn run(args: bfits.LiveRun) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tas
         if args.benchmark { std.sys.Stdio.eprintln(benchmark(results, std.perf.now_ns() - start)) }
         0
     } catch {
-        bfits.live_session.Failure { reason } => failed(reason)
+        bfits.paths.Refusal { reason } => fail cli.refuse(reason)
+        bfits.live_session.Failure { reason, is_refused } => if is_refused { fail cli.refuse(reason) } else { failed(reason) }
         bfits.live_output.Problem { message, .. } => failed(message)
         std.sys.IoError { kind, path } => failed("cannot write $path: $kind")
     }
@@ -157,9 +158,10 @@ priv fn claim(mut session: bfits.live_session.Session, args: bfits.LiveRun, piec
     lights
 }
 
-priv fn produce(mut session: bfits.live_session.Session, lights: Vec<bfits.paths.Source>, args: bfits.LiveRun, pieces: Vec<Piece>) -> Results needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.live_session.Failure, bfits.live_output.Problem } {
+priv fn produce(mut session: bfits.live_session.Session, lights: Vec<bfits.paths.Source>, args: bfits.LiveRun, pieces: Vec<Piece>) -> Results needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.live_session.Failure, bfits.live_output.Problem } {
     let results = Results { added: [], picture: .None, crops: [], save: .None }
     for light in lights { results.added.push(session.add(light.path)?) }
+    if session.is_empty() && (results.added.all { one => one.refusal.is_some() || one.is_repeated_exclusion() }) { fail bfits.paths.Refusal { reason: "none of the lights can be used: ${refusals(results.added)}" } }
     if session.is_empty() { fail bfits.live_output.problem("empty", "none of the lights can be used: ${reasons(results.added)}") }
     for piece in pieces {
         if piece.area.objection(session.canvas.width, session.canvas.height) is .Some(reason) { fail bfits.live_output.problem("out-of-bounds", reason) }
@@ -168,6 +170,10 @@ priv fn produce(mut session: bfits.live_session.Session, lights: Vec<bfits.paths
     for piece in pieces { results.crops.push(bfits.live_output.crop(mut session, piece.path, piece.area)?) }
     if args.out_fits is .Some(path) { results.save = .Some(bfits.live_output.save(session, path)?) }
     results
+}
+
+priv fn refusals(added: Vec<bfits.live_session.Added>) -> str {
+    std.text.join(["${one.name}: ${one.refusal ?? ""}" for one in added if !one.is_repeated_exclusion()], ", ")
 }
 
 priv fn reasons(added: Vec<bfits.live_session.Added>) -> str {
@@ -184,7 +190,7 @@ priv fn report(session: bfits.live_session.Session, args: bfits.LiveRun, pieces:
     let facts = session.facts()
     let w = std.json.Writer.new()
     w.begin_object()
-    w.field_str("program", bfits.live_output.PROGRAM)
+    w.field_str("program", bfits.fits_out.PROGRAM)
     w.key("settings")
     w.begin_object()
     bfits.live_output.settings(mut w, session.settings)

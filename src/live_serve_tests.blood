@@ -166,7 +166,7 @@ test "serve and run write the same bytes, whatever the threads" {
         }
         assert std.sys.Fs.list(root)?.len() == 20
         let saved = bfits.night_sky.read("$root/r1.fits")?
-        assert saved.value("PROGRAM").starts_with("'bfits 0.3.0")
+        assert saved.value("PROGRAM").starts_with("'bfits 0.7.0")
         assert saved.value("STACKCNT") == "5"
         assert saved.value("XBINNING").starts_with("4")
         assert bfits.night_sky.number(saved.value("LIVETIME")) == 300.0
@@ -329,7 +329,7 @@ test "a bottom-up camera is shown and saved the right way up" {
         let levels = bfits.night.shaken(bfits.night_sky.exposed(bfits.night_sky.seen(bfits.night_sky.stars(5), bfits.night_sky.turned(0.0, 0.0, 0.0)), 1.0), 8.0, 1)
         for order in ["TOP-DOWN", "BOTTOM-UP"] {
             let how = bfits.night.taken("Light Frame", 60.0)
-            how.more.push("ROWORDER= '$order'")
+            how.more = ["BAYERPAT= 'RGGB'", "ROWORDER= '$order'"]
             let light = bfits.night.write(dir, "$order.fits", how, WIDTH, levels)?
             assert talk([], [add(light), "{\"cmd\":\"save\",\"out\":\"$root/$order.fit\"}", "{\"cmd\":\"crop\",\"x\":0,\"y\":${if order == "TOP-DOWN" { 100 } else { HEIGHT - 150 }},\"width\":$WIDTH,\"height\":50,\"out\":\"$root/$order.png\"}"])?.code == 0
         }
@@ -435,19 +435,29 @@ test "serve and run treat a light sent twice alike" {
         how.more.push("OBJECT  = 'M 1'")
         let elsewhere = bfits.night.write(dir, "other/target.fits", how, WIDTH, bfits.night.even(WIDTH, HEIGHT, 500.0))?
         std.sys.Fs.write_atomic("$root/broken.fits", "not a FITS file")?
+        let low = "$root/other/low.fits"
+        let marked = "$root/other/marked.fits"
+        bfits.samples_tests.write(low, "Light Frame", "COMMENT", -800)?
+        bfits.samples_tests.write(marked, "Light Frame", "BLANK   = -32768", 800)?
         let nights: Vec<Vec<str>> = [
+            [good.clone(), low.clone(), low.clone()],
+            [good.clone(), marked.clone(), marked.clone()],
+            [low.clone(), marked.clone(), good.clone(), "$root/other/../other/low.fits", marked.clone()],
             [good.clone(), unlike.clone(), unlike.clone()],
             [good.clone(), elsewhere.clone(), elsewhere.clone()],
             [unlike.clone(), good.clone(), good.clone(), "$root/lights/../lights/l10.fits", "$root/broken.fits", "$root/broken.fits", good.clone()],
             [good.clone(), unlike.clone(), "$root/other/../other/wrong.fits", night.lights[1].clone(), unlike.clone(), night.lights[1].clone()],
         ]
         let reasons: Vec<Vec<str>> = [
+            ["null", "\"negative-pixels\"", "\"already-excluded\""],
+            ["null", "\"blank-pixels\"", "\"already-excluded\""],
+            ["\"negative-pixels\"", "\"blank-pixels\"", "null", "\"already-excluded\"", "\"already-excluded\""],
             ["null", "\"no-match\"", "\"already-excluded\""],
             ["null", "\"different-target\"", "\"already-excluded\""],
             ["null", "\"no-match\"", "\"already-excluded\"", "\"already-excluded\"", "\"unreadable\"", "\"unreadable\"", "\"already-excluded\""],
             ["null", "\"no-match\"", "\"already-excluded\"", "null", "\"already-excluded\"", "\"already-added\""],
         ]
-        let left = ["1", "1", "3", "1"]
+        let left = ["1", "1", "2", "1", "1", "3", "1"]
         for n in 0..nights.len() {
             let words: Vec<str> = ["livestack", "run", "--out-png", "$root/r.png", "--out-fits", "$root/r.fits", "--json", "$root/r.json"]
             for light in nights[n] { words.push(light.clone()) }
@@ -460,6 +470,7 @@ test "serve and run treat a light sent twice alike" {
             let lights = ""
             for i in 0..nights[n].len() {
                 assert value(said.lines[i], "reason") == reasons[n][i]
+                assert (value(said.lines[i], "status") == "\"skipped\"") == reasons[n][i].starts_with("\"already-")
                 lights = "$lights${if i > 0 { "," } else { "" }}${told(said.lines[i])}"
             }
             let report = std.sys.Fs.read_text("$root/r.json")?

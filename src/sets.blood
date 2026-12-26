@@ -2,17 +2,19 @@ namespace bfits.sets
 
 const SAME_EXPOSURE: f64 = 0.01
 
-pub struct Broken { pub reason: str }
+pub struct Broken { pub reason: str, pub is_refused: bool = false }
 
 @derive(Copy, Eq)
 pub enum Role { Lights, Reference, Darks, Flats, DarkFlats, Bias }
 
 @derive(Copy, Eq)
-pub enum Exclusion { Unreadable, DifferentSetup, DifferentTarget, DifferentFilter, NoMatchingDark, FewStars, NoMatch, FewPairs, BadShape, HighRms }
+pub enum Exclusion { Unreadable, NegativePixels, BlankPixels, DifferentSetup, DifferentTarget, DifferentFilter, NoMatchingDark, FewStars, NoMatch, FewPairs, BadShape, HighRms }
 
 pub fn Exclusion.text(why: Exclusion) -> str {
     match why {
         .Unreadable => "unreadable",
+        .NegativePixels => "negative-pixels",
+        .BlankPixels => "blank-pixels",
         .DifferentSetup => "different-setup",
         .DifferentTarget => "different-target",
         .DifferentFilter => "different-filter",
@@ -39,6 +41,8 @@ pub struct Light {
     pub stacked: bool
     pub dark: Option<u64>
     pub excluded: Option<Exclusion>
+    pub problem: str = ""
+    pub is_refused: bool = false
 }
 
 pub struct DarkGroup {
@@ -175,6 +179,8 @@ pub struct Look {
     pub shot: Option<Shot>
     pub kind: Option<bfits.labels.Kind>
     pub problem: str
+    pub fault: Exclusion = Exclusion.Unreadable
+    pub is_refused: bool = false
 }
 
 priv fn look(source: bfits.paths.Source) -> Look needs { std.sys.Fs } {
@@ -197,7 +203,15 @@ pub fn look_at(path: str, file: [u8]) -> Look {
         let header = bfits.fits.parse(file)?
         let labels = bfits.labels.read(file[..header.data_at])?
         Look { shot: .Some(Shot { path: path.clone(), name: bfits.paths.file_name(path), header, labels }), kind, problem: "" }
-    } catch { refusal => Look { shot: .None, kind, problem: refusal.message() } }
+    } catch { refusal => Look { shot: .None, kind, problem: refusal.message(), fault: fault_of(refusal), is_refused: true } }
+}
+
+priv fn fault_of(refusal: bfits.fits.Refusal) -> Exclusion {
+    match refusal {
+        .NegativePixels => .NegativePixels,
+        .BlankPixels => .BlankPixels,
+        _ => .Unreadable,
+    }
 }
 
 priv fn check_role(source: bfits.paths.Source, seen: Look, role: Role) -> bool fails { bfits.paths.Refusal } {
@@ -214,8 +228,8 @@ priv fn open_lights(sources: Vec<bfits.paths.Source>, role: Role) -> Vec<Light> 
     for source in sources {
         let seen = look(source)
         if check_role(source, seen, role)? {
-            let excluded: Option<Exclusion> = if seen.shot.is_none() { .Some(.Unreadable) } else { .None }
-            lights.push(Light { name: bfits.paths.file_name(source.path), shot: seen.shot.clone(), real: source.real.clone(), stacked: true, dark: .None, excluded })
+            let excluded: Option<Exclusion> = if seen.shot.is_none() { .Some(seen.fault) } else { .None }
+            lights.push(Light { name: bfits.paths.file_name(source.path), shot: seen.shot.clone(), real: source.real.clone(), stacked: true, dark: .None, excluded, problem: seen.problem.clone(), is_refused: seen.is_refused })
         }
     }
     if lights.is_empty() { fail nothing(role, "is a light frame") }
@@ -238,7 +252,7 @@ priv fn open_all(sources: Vec<bfits.paths.Source>, role: Role, setup: Setup) -> 
     for source in sources {
         let seen = look(source)
         if check_role(source, seen, role)? {
-            let .Some(shot) = seen.shot else { fail Broken { reason: "${role.option()}: ${source.path}: ${seen.problem}" } }
+            let .Some(shot) = seen.shot else { fail Broken { reason: "${role.option()}: ${source.path}: ${seen.problem}", is_refused: seen.is_refused } }
             if Setup.of(shot) == setup { shots.push(shot.clone()) }
         }
     }
@@ -287,7 +301,7 @@ priv fn common_shot(lights: Vec<Light>, reference: Option<u64>) -> Shot fails { 
             counts[at] += 1
         }
     }
-    if kinds.is_empty() { fail bfits.paths.Refusal { reason: "none of the lights can be read" } }
+    if kinds.is_empty() { fail bfits.paths.Refusal { reason: "none of the lights can be read: ${std.text.join(["${light.name}: ${light.problem}" for light in lights], ", ")}" } }
     let best: u64 = 0
     for i in 0..counts.len() {
         if counts[i] > counts[best] { best = i }

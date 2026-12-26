@@ -135,6 +135,30 @@ test "paths that would lose data are refused" {
     }
 }
 
+test "the files beside the input are never written, by any name" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-bg")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        std.sys.Fs.create_dir(at(base, "other"))?
+        std.sys.Fs.write_atomic(at(base, "in.fits"), small_stack(1))?
+        std.sys.Fs.symlink("../in.fits", at(base, "other/link.fits"))?
+        std.sys.Fs.write_atomic(at(base, "in.fits.json"), std.bytes.of_str("mine"))?
+        std.sys.Fs.symlink("in.fits.json", at(base, "to-json"))?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(at(base, "in.fits.json")), std.path.OsPath.from_str(at(base, "twin.json")))?
+        for name in ["in.fits.json", "in.fits.stats.json", "in.fits.png", "other/../in.fits.png", "to-json", "twin.json"] {
+            for option in ["-o", "--preview", "--model", "--json"] {
+                let line = if option == "-o" { "in.fits -o $name --overwrite" } else { "in.fits -o fresh.fits $option $name --overwrite" }
+                assert run_background(parsed(in_folder(line, base))?) == 2
+            }
+        }
+        for name in ["other/link.fits.json", "in.fits.json", "in.fits.png"] { assert run_background(parsed(in_folder("other/link.fits -o $name --overwrite", base))?) == 2 }
+        for name in ["fresh.fits", "in.fits.stats.json", "in.fits.png", "other/link.fits.json"] { assert !std.sys.Fs.exists(at(base, name))? }
+        assert std.sys.Fs.read(at(base, "in.fits.json"))? == std.bytes.of_str("mine")
+        assert run_background(parsed(in_folder("in.fits -o in.json --json in.stats.json --preview in.png", base))?) == 0
+    }
+}
+
 test "bad settings are refused before anything is written" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-bg")?
@@ -193,7 +217,7 @@ test "every spelling of ROWORDER is read, and written in one spelling" {
         let base = std.test.TempDir.path(folder).clone()
         for spelling in [
             ("TOP-DOWN", "TOP-DOWN"), ("top-down", "TOP-DOWN"), ("Top-Down", "TOP-DOWN"), ("  top-down ", "TOP-DOWN"),
-            ("BOTTOM-UP", "BOTTOM-UP"), ("bottom-up", "BOTTOM-UP"), ("Bottom-Up", "BOTTOM-UP"), ("sideways", ""),
+            ("BOTTOM-UP", "BOTTOM-UP"), ("bottom-up", "BOTTOM-UP"), ("Bottom-Up", "BOTTOM-UP"), ("sideways", ""), ("", ""),
         ] {
             let shape = Synthetic { width: SIDE * 4, height: SIDE * 3, planes: 1, texts: [("ROWORDER", spelling.0.clone())] }
             let input = synthetic_fits(shape) { p, x, y => TEST_SKY + TEST_NOISE * steady_noise(p, x, y) + (if y < MARKED_ROWS { 0.5 } else { 0.0 }) }

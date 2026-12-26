@@ -80,6 +80,13 @@ pub fn write_curves(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } 
     ]
     std.sys.Fs.write("$folder/sensors/made.json", std.bytes.of_str("[${std.text.join(sensor, ", ")}]"))?
     std.sys.Fs.write("$folder/sensors/mono.json", std.bytes.of_str(curve_json("MONO_SENSOR", "Made Mono", "Made Mono", "", [(400.0, 0.6), (550.0, 0.9), (790.0, 0.3)], "")))?
+    let both: Vec<str> = [
+        curve_json("OSC_SENSOR", "Made Both Red", "Made Both", "RED", [(400.0, 0.1), (560.0, 0.1), (610.0, 0.9), (700.0, 0.6), (790.0, 0.2)], ""),
+        curve_json("OSC_SENSOR", "Made Both Green", "Made Both", "GREEN", [(400.0, 0.1), (480.0, 0.3), (530.0, 0.9), (600.0, 0.1), (790.0, 0.1)], ""),
+        curve_json("OSC_SENSOR", "Made Both Blue", "Made Both", "BLUE", [(400.0, 0.5), (460.0, 0.9), (520.0, 0.3), (580.0, 0.1), (790.0, 0.1)], ""),
+        curve_json("MONO_SENSOR", "Made Both", "Made Both", "", [(400.0, 0.5), (550.0, 0.8), (790.0, 0.4)], ""),
+    ]
+    std.sys.Fs.write("$folder/sensors/both.json", std.bytes.of_str("[${std.text.join(both, ", ")}]"))?
     let filters: Vec<str> = [
         curve_json("MONO_FILTER", "Made R", "", "RED", [(590.0, 0.0), (600.0, 1.0), (690.0, 1.0), (700.0, 0.0)], ""),
         curve_json("MONO_FILTER", "Made G", "", "GREEN", [(490.0, 0.0), (500.0, 1.0), (570.0, 1.0), (580.0, 0.0)], ""),

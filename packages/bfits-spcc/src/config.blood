@@ -11,7 +11,7 @@ pub struct Config {
     curl_first_words: Vec<str> = []
     service_host: str = "dc.g-vo.org"
     service_path: str = "/tap/sync"
-    user_agent: str = "bfits/0.6"
+    user_agent: str = "bfits/0.7"
     max_rows: u64 = 100_000
     max_reply_bytes: u64 = 40_000_000
     connect_seconds: u64 = 10

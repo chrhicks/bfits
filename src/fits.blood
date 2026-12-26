@@ -15,6 +15,8 @@ pub enum Refusal {
     Missing { keyword: str }
     Invalid { keyword: str }
     Unsupported { keyword: str }
+    NegativePixels
+    BlankPixels
 }
 
 pub fn Refusal.message(refusal: Refusal) -> str {
@@ -24,6 +26,8 @@ pub fn Refusal.message(refusal: Refusal) -> str {
         .Missing(keyword) => "missing $keyword",
         .Invalid(keyword) => "invalid $keyword",
         .Unsupported(keyword) => "unsupported $keyword",
+        .NegativePixels => "unsupported signed pixels: some are below zero, and only 16-bit data from 0 up can be measured",
+        .BlankPixels => "unsupported BLANK: frames that mark missing pixels can't be measured",
     }
 }
 
@@ -64,12 +68,15 @@ pub fn parse(file: [u8]) -> Header fails { Refusal } {
     let height = side(cards, "NAXIS2")?
     let data_len = byte_count(width, height)?
     if data_len > file.len() - data_at { fail Refusal.Truncated }
+    if states(cards, "BLANK") { fail Refusal.BlankPixels }
+    let samples = samples(cards)?
+    if samples == .Signed && bfits.kernel.has_negative(file[data_at..data_at + data_len]) { fail Refusal.NegativePixels }
     Header {
         width,
         height,
         data_at,
         data_len,
-        samples: samples(cards)?,
+        samples,
         sensor: sensor(cards, width, height)?,
         bottom_up: bottom_up(cards)?,
         light: light(cards)?,
@@ -113,6 +120,8 @@ priv fn value_of(cards: [u8], keyword: str) -> Option<[u8]> from { cards } {
     }
     .None
 }
+
+priv fn states(cards: [u8], keyword: str) -> bool { value_of(cards, keyword) is .Some(value) && !before_comment(value).is_empty() }
 
 priv fn trimmed(text: [u8]) -> [u8] from { text } {
     let from: u64 = 0
@@ -225,7 +234,7 @@ priv fn sensor(cards: [u8], width: u64, height: u64) -> Sensor fails { Refusal }
 }
 
 priv fn bottom_up(cards: [u8]) -> bool fails { Refusal } {
-    let order = text(cards, "ROWORDER")? ?? "TOP-DOWN"
+    let order = text(cards, "ROWORDER")? ?? "BOTTOM-UP"
     match order {
         "TOP-DOWN" => false,
         "BOTTOM-UP" => true,

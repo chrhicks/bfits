@@ -4,6 +4,7 @@ namespace bfits.kernel
 priv fn everything_without_heap(src: [u8], mut row: [u16], mut hist: [u32], mut sums: [u32], mut total: [u32], mut plane: [u16]) {
     decode_row(src, .Unsigned, mut row)
     decode_row(src, .Signed, mut row)
+    let _ = has_negative(src)
     count_sites(row, mut hist)
     for bin in 1..5 { add_columns(row, bin, mut sums[..row.len() / (2 * bin) * 2]) }
     add_site(sums, 1, mut total)
@@ -29,8 +30,11 @@ test "decode" {
     let src: Vec<u8> = [0x80, 0x00, 0xff, 0xff, 0x00, 0x00, 0x7f, 0xff]
     decode_row(src, .Unsigned, mut row)
     assert row == [0u16, 32767, 32768, 65535]
-    decode_row(src, .Signed, mut row)
-    assert row == [0u16, 0, 0, 32767]
+    let above: Vec<u8> = [0x00, 0x01, 0x00, 0xff, 0x00, 0x00, 0x7f, 0xff]
+    decode_row(above, .Signed, mut row)
+    assert row == [1u16, 255, 0, 32767]
+    assert has_negative(src) && !has_negative(above) && !has_negative([])
+    assert has_negative([0x00, 0x00, 0x80, 0x00]) && !has_negative([0x00, 0x80, 0x7f, 0xff])
 }
 
 test "counting sites of an odd row" {

@@ -70,7 +70,7 @@ priv fn widest_gap(file: [u8]) -> f64 fails { bfits_bg.Refusal } {
 
 test "background lists its options" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        assert say(["--version"])?.out.trim() == "0.6.0"
+        assert say(["--version"])?.out.trim() == "0.7.0"
         assert say(["--help"])?.out.contains("background")
         let help = say(["background", "--help"])?
         assert help.code == 0
@@ -112,14 +112,14 @@ test "the result, model, preview and report are written under the name of bfits"
         for name in ["out.fits", "model.fits"] {
             let file = std.sys.Fs.read("$root/$name")?
             assert file.len() % 2880 == 0
-            assert bfits.fits.text(file, "PROGRAM")? == Option.Some("bfits 0.4.0")
+            assert bfits.fits.text(file, "PROGRAM")? == Option.Some("bfits 0.7.0")
             let cards = file[0..2880].to_vec().to_str()?
             for secret in ["SITELAT", "33.45", "Planted", root.clone()] { assert !cards.contains(secret) }
         }
         let picture = image.png_decode(std.sys.Fs.read("$root/out.png")?, image.Caps.default(), .Libpng)?
         assert picture.w == 120 && picture.h == 80
         let report = std.sys.Fs.read_text("$root/out.json")?
-        for part in ["\"schemaVersion\":2,\"program\":\"bfits\",\"version\":\"0.4.0\"", "\"mode\":\"gradient\"", "\"boxes\":20", "\"boxSize\":16", "\"tolerance\":4"] { assert report.contains(part) }
+        for part in ["\"schemaVersion\":2,\"program\":\"bfits\",\"version\":\"0.7.0\"", "\"mode\":\"gradient\"", "\"boxes\":20", "\"boxSize\":16", "\"tolerance\":4"] { assert report.contains(part) }
         assert !report.contains(root)
         let shown = say(background(root, "in.fits --mode uneven --smoothing 0.4 --out shown.fits --json -"))?
         assert shown.code == 0

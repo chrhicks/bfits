@@ -36,7 +36,7 @@ pub fn run(args: bfits.Stack) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks
         0
     } catch {
         bfits.paths.Refusal { reason } => fail cli.refuse(reason)
-        bfits.sets.Broken { reason } => failed(reason)
+        bfits.sets.Broken { reason, is_refused } => if is_refused { fail cli.refuse(reason) } else { failed(reason) }
         bfits.register.NoReference {} => failed("no light could be measured")
         std.sys.IoError { kind, path } => failed("cannot write $path: $kind")
         std.json.Bad { .. } => failed("cannot encode the result")
@@ -183,7 +183,7 @@ priv fn stacked(args: bfits.Stack, choices: Choices, night: bfits.sets.Night, pl
     let unmatched: u64 = 0
     for frame in frames { if frame.reason == .Some(bfits.sets.Exclusion.NoMatch.text()) { unmatched += 1 } }
     if unmatched > used.len() { notes.push("$unmatched lights do not match the reference ${measured.reference_name}; if it is the odd one out, choose another with --ref") }
-    if used.is_empty() { fail bfits.sets.Broken { reason: "none of the lights can be used: ${reasons(frames)}" } }
+    if used.is_empty() { fail bfits.sets.Broken { reason: "none of the lights can be used: ${reasons(frames)}", is_refused: night.lights.all { light => !light.stacked || light.is_refused } } }
     let levels: Vec<bfits.normal.Levels> = []
     let star_gains: Vec<Option<f64>> = []
     let maps: Vec<bfits.align.Homography> = []

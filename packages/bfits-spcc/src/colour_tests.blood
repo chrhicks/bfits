@@ -43,9 +43,12 @@ test "a broken curve is refused by name and leaves the others usable" {
         assert find_entry(curves, [.ColourFilter], "--filter", " made clear ")?.name == "Made Clear"
         assert (try find_entry(curves, [.ColourFilter], "--filter", "Made Broken")) is .Err(Refusal { reason }) && reason.contains("filters.json")
         assert (try find_entry(curves, [.WhiteReference], "--wb-ref", "Made Twin")) is .Err(Refusal { reason }) && reason.contains("2 entries")
-        assert (try find_sensor(curves, "Made Camra")) is .Err(Refusal { reason }) && reason.contains("Closest names: Made Camera")
+        assert (try find_sensor(curves, "Made Camra", SensorWish {})) is .Err(Refusal { reason }) && reason.contains("Closest names: Made Camera")
+        assert !find_sensor(curves, "Made Both", SensorWish {})?.is_mono && find_sensor(curves, "Made Both", SensorWish { preferred: .Mono })?.is_mono
+        assert find_sensor(curves, "made both", SensorWish { required: .Some(.Mono) })?.is_mono && !find_sensor(curves, "Made Both", SensorWish { required: .Some(.Osc), preferred: .Mono })?.is_mono
+        assert (try find_sensor(curves, "Made Mono", SensorWish { required: .Some(.Osc) })) is .Err(_)
         assert find_white(curves, "g2v")?.name == "Star, type G2(v)"
-        assert find_sensor(curves, "made camera")?.channels.len() == 3 && find_sensor(curves, "Made Mono")?.is_mono
+        assert find_sensor(curves, "made camera", SensorWish {})?.channels.len() == 3 && find_sensor(curves, "Made Mono", SensorWish {})?.is_mono
     }
 }
 

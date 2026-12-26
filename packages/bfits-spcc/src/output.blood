@@ -1,7 +1,7 @@
 namespace bfits_spcc
 
 pub const PROGRAM_NAME: str = "bfits"
-pub const PROGRAM_VERSION: str = "0.6.0"
+pub const PROGRAM_VERSION: str = bfits_bg.PROGRAM_VERSION
 const GAIN_DECIMALS: u64 = 4
 
 pub fn gain_text(gain: f64) -> str { std.text.fmt_f64_fixed(gain, GAIN_DECIMALS) }

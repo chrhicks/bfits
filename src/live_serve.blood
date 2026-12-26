@@ -155,7 +155,7 @@ priv fn act(mut session: bfits.live_session.Session, line: Line, verb: Verb, mut
     match verb {
         .Add => {
             let path = line.path ?? ""
-            let added = try { session.add(path)? } catch { bfits.live_session.Failure { reason } => fail bfits.live_output.problem("calibration", reason) }
+            let added = try { session.add(path)? } catch { bfits.live_session.Failure { reason, .. } => fail bfits.live_output.problem("calibration", reason) }
             bfits.live_output.describe(mut w, added)
             bfits.live_output.add_costs(mut w, added.costs)
         }

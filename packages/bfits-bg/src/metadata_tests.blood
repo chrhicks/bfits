@@ -151,3 +151,35 @@ test "a complete distorted position keeps both groups" {
     assert metadata.cards.len() == 19
     assert metadata.notes.is_empty()
 }
+
+priv fn polynomial(terms: [(str, str)]) -> Vec<Card> {
+    let cards = projected("RA---TPV", "DEC--TPV")
+    for term in terms { cards.push(number_card(term.0, term.1)) }
+    cards
+}
+
+test "a TPV position stays whole, with its polynomial" {
+    let cards = polynomial([("PV1_0", "0.0"), ("PV1_1", "1.0"), ("PV1_4", "0.00012"), ("PV2_1", "1.0"), ("PV2_7", "-0.00003"), ("PV2_39", "0.0"), ("LONPOLE", "180.0"), ("LATPOLE", "33.25"), ("EQUINOX", "2000.0")])
+    cards.push(text_card("RADESYS", "ICRS"))
+    let metadata = kept_metadata(cards)
+    assert metadata.notes.is_empty() && metadata.cards.len() == cards.len()
+    for card in cards { assert has(metadata, card.name) }
+    assert card_text(metadata.cards, "CTYPE1") == Option.Some("RA---TPV") && card_number(metadata.cards, "PV2_7") == Option.Some(-0.00003)
+    assert kept_metadata(polynomial([])).cards.len() == 11
+    let scaled = polynomial([("PV1_1", "1.0"), ("CDELT1", "-0.0003"), ("CDELT2", "0.0003"), ("PC1_1", "1.0"), ("PC2_2", "1.0")]).filter { card => !card.name.starts_with("CD1_") && !card.name.starts_with("CD2_") }
+    assert kept_metadata(scaled).cards.len() == scaled.len()
+}
+
+test "a broken TPV position goes as a whole" {
+    for wrong in ["PV1_40", "PV2_99", "PV3_1", "PV0_1", "PV1_100", "PV12_1", "PV1_", "PV1_X", "PV1_2_3"] {
+        let metadata = kept_metadata(polynomial([("PV1_1", "1.0"), (wrong.clone(), "0.5")]))
+        assert metadata.cards.is_empty() && metadata.notes.len() == 1
+    }
+    let unrelated = kept_metadata(polynomial([("PV1_1", "1.0"), ("PVTEMP", "0.5"), ("PV_MODE", "0.5"), ("PVALVE_1", "0.5")]))
+    assert unrelated.notes.is_empty() && has(unrelated, "PV1_1") && unrelated.cards.len() == 12
+    let worded = polynomial([("PV1_1", "1.0")])
+    worded.push(text_card("PV1_4", "0.1"))
+    assert kept_metadata(worded).cards.is_empty()
+    assert kept_metadata(polynomial([("PV1_1", "1.0")]).filter { card => card.name != "CRPIX2" }).cards.is_empty()
+    assert kept_metadata(projected("RA---TPV", "DEC--TAN")).cards.is_empty()
+}

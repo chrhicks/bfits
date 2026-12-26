@@ -1,6 +1,5 @@
 namespace bfits.live_output
 
-pub const PROGRAM: str = "bfits 0.3.0"
 pub const PICTURE_BIN: u64 = 2
 
 pub struct Problem {
@@ -78,7 +77,7 @@ pub fn save(session: bfits.live_session.Session, out: str) -> Saved needs { std.
     let start = std.perf.now_ns()
     let facts = session.facts()
     let shown = bfits.live_render.Shown { canvas: session.canvas, ground: session.ground(), tone: session.settings.tone, bin: session.settings.bin, bottom_up: session.is_bottom_up(), threads: session.settings.threads }
-    try { bfits.live_render.save(out, PROGRAM, facts, shown)? } catch { std.sys.IoError { kind, .. } => fail problem("write-failed", "cannot write $out: $kind") }
+    try { bfits.live_render.save(out, bfits.fits_out.PROGRAM, facts, shown)? } catch { std.sys.IoError { kind, .. } => fail problem("write-failed", "cannot write $out: $kind") }
     Saved { width: facts.width, height: facts.height, scale: facts.scale, pedestal: facts.pedestal, nanoseconds: std.perf.now_ns() - start }
 }
 

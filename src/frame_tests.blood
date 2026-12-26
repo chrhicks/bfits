@@ -284,16 +284,18 @@ test "previews match a plain calculation" {
         let scene = bfits.scene.Scene.sky(131, 67, [900.0, 1500.0, 1300.0, 600.0], 40.0, 12)
         let raw = scene.raw()
         for bin in [1u64, 2, 3, 8] {
-            let plain = picture(bfits.scene.file(bfits.scene.standard(131, 67, ["BAYERPAT= 'RGGB'"]), raw, true), 4, bin)?
+            let plain = picture(bfits.scene.file(bfits.scene.standard(131, 67, ["BAYERPAT= 'RGGB'", "ROWORDER= 'TOP-DOWN'"]), raw, true), 4, bin)?
             assert plain.w.to_u64() == 131 / (2 * bin)
             assert plain.h.to_u64() == 67 / (2 * bin)
             assert plain.pixels == slow_preview(raw, 131, 67, bin, [0, 1, 1, 2], false)
-            let shifted = bfits.scene.file(bfits.scene.standard(131, 67, ["BAYERPAT= 'GRBG'", "YBAYROFF= 1"]), raw, true)
+            let shifted = bfits.scene.file(bfits.scene.standard(131, 67, ["BAYERPAT= 'GRBG'", "YBAYROFF= 1", "ROWORDER= 'TOP-DOWN'"]), raw, true)
             assert picture(shifted, 4, bin)?.pixels == slow_preview(raw, 131, 67, bin, [2, 1, 1, 0], false)
             let upside = bfits.scene.file(bfits.scene.standard(131, 67, ["BAYERPAT= 'RGGB'", "ROWORDER= 'BOTTOM-UP'"]), raw, true)
             assert picture(upside, 4, bin)?.pixels == slow_preview(raw, 131, 67, bin, [0, 1, 1, 2], true)
+            let unstated = bfits.scene.file(bfits.scene.standard(131, 67, ["BAYERPAT= 'RGGB'"]), raw, true)
+            assert picture(unstated, 4, bin)?.pixels == slow_preview(raw, 131, 67, bin, [0, 1, 1, 2], true)
             let mono = bfits.scene.file(bfits.scene.standard(131, 67, []), raw, true)
-            assert picture(mono, 4, bin)?.pixels == slow_preview(raw, 131, 67, bin, [3, 3, 3, 3], false)
+            assert picture(mono, 4, bin)?.pixels == slow_preview(raw, 131, 67, bin, [3, 3, 3, 3], true)
         }
     }
 }
@@ -317,15 +319,16 @@ test "mono noise is one spread over the frame" {
     }
 }
 
-test "signed samples below zero count as zero" {
+test "signed samples from zero up are measured like unsigned ones, and lower ones are refused" {
     provide { std.tasks.PoolTasks } {
         let cards: Vec<str> = [card.clone() for card in bfits.scene.standard(128, 128, ["BAYERPAT= 'RGGB'"]) if !card.starts_with("BZERO")]
-        let raw: Vec<u16> = [if i % 4 == 0 { 65000 } else { (i % 900).to_u16() } for i in 0..16384]
-        let clamped: Vec<u16> = [if value >= 32768 { 0 } else { value } for value in raw]
+        let raw: Vec<u16> = [(i % 900).to_u16() for i in 0..16384]
         let signed = bfits.scene.file(cards, raw, false)
-        let unsigned = bfits.scene.file(bfits.scene.standard(128, 128, ["BAYERPAT= 'RGGB'"]), clamped, true)
+        let unsigned = bfits.scene.file(bfits.scene.standard(128, 128, ["BAYERPAT= 'RGGB'"]), raw, true)
         assert line(signed, 4)? == line(unsigned, 4)?
         assert picture(signed, 4, 2)?.pixels == picture(unsigned, 4, 2)?.pixels
+        raw[16383] = 65535
+        assert (try stats(bfits.scene.file(cards, raw, false))) is .Err(Failure.Refused(.NegativePixels))
     }
 }
 

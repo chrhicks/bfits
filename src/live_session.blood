@@ -3,6 +3,7 @@ namespace bfits.live_session
 const SHAPE_SNR: f64 = 25.0
 const MOST_SHAPED: u64 = 300
 const FEWEST_FIRST_STARS: u64 = 30
+const ALREADY_EXCLUDED: str = "already-excluded"
 
 pub struct Settings {
     pub bin: u64
@@ -83,6 +84,7 @@ pub struct Added {
     pub name: str
     pub status: Status
     pub reason: Option<str>
+    pub refusal: Option<str>
     pub frames: u64
     pub left_out: u64
     pub measured: Option<bfits.transforms.Measured>
@@ -97,6 +99,7 @@ priv fn Added.new(path: str) -> Added {
         name: bfits.paths.file_name(path),
         status: .Excluded,
         reason: .None,
+        refusal: .None,
         frames: 0,
         left_out: 0,
         measured: .None,
@@ -111,6 +114,8 @@ priv fn Added.because(mut added: Added, status: Status, reason: str) {
     added.status = status
     added.reason = .Some(reason.clone())
 }
+
+pub fn Added.is_repeated_exclusion(added: Added) -> bool { added.status == .Skipped && added.reason == Option.Some(ALREADY_EXCLUDED) }
 
 pub fn Session.new(move settings: Settings, known: bfits.paths.Protected) -> Session {
     Session {
@@ -140,7 +145,7 @@ pub fn Session.reset(mut session: Session) needs { std.tasks.Tasks } {
     session.view.forget()
 }
 
-pub struct Failure { pub reason: str }
+pub struct Failure { pub reason: str, pub is_refused: bool = false }
 
 pub fn Session.add(mut session: Session, path: str) -> Added needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
     let start = std.perf.now_ns()
@@ -153,7 +158,7 @@ pub fn Session.add(mut session: Session, path: str) -> Added needs { std.sys.Fs,
         if guarded { session.take(path, mut added)? } else { added.because(.Excluded, bfits.sets.Exclusion.Unreadable.text()) }
     } catch {
         bfits.paths.Refusal { reason } => fail Failure { reason }
-        bfits.sets.Broken { reason } => fail Failure { reason }
+        bfits.sets.Broken { reason, is_refused } => fail Failure { reason, is_refused }
     }
     if added.status == .Excluded { session.left_out += 1 }
     added.frames = session.frames
@@ -175,7 +180,7 @@ priv fn Session.take(mut session: Session, path: str, mut added: Added) needs { 
         return
     }
     if session.excluded.contains(real) {
-        added.because(.Skipped, "already-excluded")
+        added.because(.Skipped, ALREADY_EXCLUDED)
         return
     }
     session.file.clear()
@@ -194,7 +199,9 @@ priv fn Session.take(mut session: Session, path: str, mut added: Added) needs { 
         }
     }
     let .Some(shot) = seen.shot else {
-        added.because(.Excluded, bfits.sets.Exclusion.Unreadable.text())
+        added.because(.Excluded, seen.fault.text())
+        if seen.is_refused { added.refusal = .Some(seen.problem.clone()) }
+        if seen.fault != .Unreadable { let _ = session.excluded.insert(real) }
         return
     }
     if session.mismatch(shot) is .Some(why) { added.because(.Excluded, why.text()) } else { session.measure(shot, mut added)? }

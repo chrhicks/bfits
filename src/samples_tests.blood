@@ -1,0 +1,99 @@
+namespace bfits.samples_tests
+
+const WIDTH: u64 = 128
+const HEIGHT: u64 = 96
+
+struct Said { code: u8, err: str }
+
+priv fn say(words: Vec<str>) -> Said needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = bfits.run(words)
+        Said { code, err: "${std.sys.Stdio.Capture.stdout_text()?}${std.sys.Stdio.Capture.stderr_text()?}" }
+    }
+}
+
+pub fn write(path: str, kind: str, card: str, level: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cards: Vec<str> = [one.clone() for one in bfits.scene.standard(WIDTH, HEIGHT, ["BAYERPAT= 'RGGB'", "IMAGETYP= '$kind'", "EXPTIME = 60", card.clone()]) if one != "BZERO   =                32768"]
+    let raw: Vec<u16> = [((level + (i % 7).to_i64()) & 0xffff).to_u16() for i in 0..WIDTH * HEIGHT]
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write_atomic(path, bfits.scene.file(cards, raw, false))?
+}
+
+test "negative and marked pixels are refused with code 2 by every command that reads frames" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for fault in [("COMMENT", -800i64, "signed pixels"), ("BLANK   = -32768", 800, "BLANK"), ("BZERO   = 100", 800, "BZERO")] {
+            let dir = std.r#test.TempDir.with_prefix("bfits")?
+            defer std.r#test.TempDir.close(move dir)?
+            let root = dir.path()
+            for i in 0u64..3 { write("$root/in/$i.fits", "Light Frame", fault.0, fault.1)? }
+            let frame = "$root/in/0.fits"
+            let ways: Vec<Vec<str>> = [
+                ["analyze", frame.clone()], ["analyze", frame.clone(), "--json", "$root/a.json", "--preview", "$root/a.png"], ["preview", frame.clone(), "--out", "$root/a.png"],
+                ["batch", "$root/in", "--out", "$root/out"], ["stack", "$root/in", "--out", "$root/a.fit"], ["stack", "$root/in", "--ref", frame.clone(), "--out", "$root/a.fit"], ["livestack", "run", "$root/in", "--out-fits", "$root/a.fit"],
+            ]
+            for way in ways {
+                let said = say(way)?
+                assert said.code == 2 && said.err.contains(fault.2)
+            }
+            for name in ["a.json", "a.png", "a.fit", "out/0.fits.png", "out/0.fits.stats.json"] { assert !std.sys.Fs.exists("$root/$name")? }
+        }
+    }
+}
+
+test "a refused frame among good ones is left out by name, and a refused dark stops the run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = bfits.stack_tests.night(dir, 2)?
+        let root = night.root.clone()
+        write("$root/lights/low.fits", "Light Frame", "COMMENT", -800)?
+        write("$root/lights/marked.fits", "Light Frame", "BLANK   = -32768", 800)?
+        assert bfits.run(["stack", "$root/lights", "--out", "$root/a.fit", "--json", "$root/a.json"]) == 0
+        assert bfits.run(["livestack", "run", "$root/lights", "--json", "$root/b.json"]) == 0
+        for name in ["a.json", "b.json"] {
+            let report = std.sys.Fs.read_text("$root/$name")?
+            assert report.contains("\"negative-pixels\"") && report.contains("\"blank-pixels\"")
+            assert report.contains("\"program\":\"bfits 0.7.0\"")
+        }
+        write("$root/bad/low.fits", "Light Frame", "COMMENT", -800)?
+        let odd = say(["stack", "$root/bad", "--ref", night.lights[0].clone(), "--out", "$root/c.fit"])?
+        assert odd.code == 2 && odd.err.contains("negative-pixels")
+        write("$root/low/d.fits", "Dark Frame", "COMMENT", -5)?
+        let ways: Vec<Vec<str>> = [["stack", night.lights[0].clone(), "--darks", "$root/low", "--out", "$root/c.fit"], ["livestack", "run", night.lights[0].clone(), "--darks", "$root/low", "--out-fits", "$root/c.fit"]]
+        for way in ways {
+            let said = say(way)?
+            assert said.code == 2 && said.err.contains("signed pixels")
+        }
+        assert !std.sys.Fs.exists("$root/c.fit")?
+        std.sys.Fs.make_dir_all("$root/mixed")?
+        std.sys.Fs.write_atomic("$root/mixed/cut.fits", "SIMPLE")?
+        std.sys.Fs.write_atomic("$root/mixed/good.fits", std.sys.Fs.read(night.lights[0])?)?
+        let batch = say(["batch", "$root/mixed", "--out", "$root/out"])?
+        assert batch.code == 2 && batch.err.contains("2 frames, 1 failed") && std.sys.Fs.exists("$root/out/good.fits.png")?
+    }
+}
+
+test "refused lights given twice are left out once and still end livestack run with code 2" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = bfits.stack_tests.night(dir, 1)?.root.clone()
+        let low = "$root/other/low.fits"
+        let marked = "$root/other/marked.fits"
+        let cut = "$root/other/cut.fits"
+        write(low, "Light Frame", "COMMENT", -800)?
+        write(marked, "Light Frame", "BLANK   = -32768", 800)?
+        let whole = std.sys.Fs.read(low)?
+        std.sys.Fs.write_atomic(cut, whole[0..whole.len() / 2])?
+        let nights: Vec<Vec<str>> = [[low.clone(), low.clone()], [marked.clone(), marked.clone()], [low.clone(), marked.clone(), low.clone(), marked.clone()], [cut.clone(), low.clone(), cut.clone(), low.clone()]]
+        for lights in nights {
+            let words: Vec<str> = ["livestack", "run", "--out-fits", "$root/a.fit"]
+            for light in lights { words.push(light.clone()) }
+            let said = say(words)?
+            assert said.code == 2
+            assert said.err.contains("none of the lights can be used") && !said.err.contains(": ,") && !said.err.trim().ends_with(":")
+            assert said.err.split("low.fits: ").len() <= 2 && said.err.split("marked.fits: ").len() <= 2
+            assert !std.sys.Fs.exists("$root/a.fit")?
+        }
+    }
+}

@@ -17,6 +17,40 @@ fn swapped(from: str, to: str) -> str {
     refused(bfits.scene.file(cards, Vec.filled<u16>(8, 700), true))
 }
 
+fn signed(more: Vec<str>, raw: Vec<u16>) -> Vec<u8> {
+    let cards: Vec<str> = [card.clone() for card in bfits.scene.standard(raw.len() / 2, 2, more) if card != "BZERO   =                32768"]
+    bfits.scene.file(cards, raw, false)
+}
+
+test "signed samples below zero are refused, wherever they are" {
+    for at in 0u64..8 {
+        for low in [32768u16, 64736, 65535] {
+            let raw = Vec.filled<u16>(8, 700)
+            raw[at] = low
+            assert refused(signed([], raw)).starts_with("unsupported signed pixels")
+            assert refused(bfits.scene.file(bfits.scene.standard(4, 2, []), raw, true)) == "accepted"
+        }
+    }
+    let padded = signed([], Vec.filled<u16>(8, 700))
+    padded[2880 + 16] = 0xff
+    assert refused(padded) == "accepted"
+}
+
+test "a frame that marks missing pixels is refused" {
+    assert refused(signed(["BLANK   = -32768"], Vec.filled<u16>(8, 700))).starts_with("unsupported BLANK")
+    assert refused_card(["BLANK   = -32768 / missing"]).starts_with("unsupported BLANK")
+    assert refused_card(["BLANK   = 0"]).starts_with("unsupported BLANK")
+    assert refused_card(["BLANK   =", "COMMENT BLANK"]) == "accepted"
+}
+
+test "absent row order keeps the colours of the stored rows, as bottom-up does" {
+    for pattern in ["RGGB", "BGGR", "GRBG", "GBRG"] {
+        let absent = read(["BAYERPAT= '$pattern'"])?
+        let stated = read(["BAYERPAT= '$pattern'", "ROWORDER= 'BOTTOM-UP'"])?
+        assert absent.sensor == stated.sensor && absent.bottom_up && stated.bottom_up
+    }
+}
+
 test "a plain header" {
     let header = read(["BAYERPAT= 'RGGB    '           / colours", "IMAGETYP= 'Light Frame'", "XPIXSZ  = 3.76", "FOCALLEN= 4.000000E+02"])?
     assert header.width == 4
@@ -25,7 +59,7 @@ test "a plain header" {
     assert header.data_len == 16
     assert header.samples == .Unsigned
     assert header.sensor == .Bayer([.Red, .Green, .Green, .Blue])
-    assert !header.bottom_up
+    assert header.bottom_up
     assert header.light
     assert bfits.report.number(header.arcsec_per_pixel ?? 0.0, 3) == "1.939"
 }
@@ -62,6 +96,8 @@ test "values" {
     assert refused_card(["SCALE   = 'two'"]) == "invalid SCALE"
     assert refused_card(["ROWORDER= 'BOTTOM-UP"]) == "invalid ROWORDER"
     assert refused_card(["ROWORDER= 'SIDEWAYS'"]) == "unsupported ROWORDER"
+    assert !read(["ROWORDER= 'TOP-DOWN'"])?.bottom_up
+    assert read(["ROWORDER= ''"])?.bottom_up
     assert read(["ROWORDER= 'BOTTOM-UP' / the first row is the lowest"])?.bottom_up
 }
 
@@ -80,7 +116,8 @@ test "unsupported samples" {
     assert swapped("BITPIX", "COMMENT") == "missing BITPIX"
     assert swapped("NAXIS ", "NAXIS   = 3") == "unsupported NAXIS"
     assert swapped("BZERO", "BZERO   = 100") == "unsupported BZERO"
-    assert swapped("BZERO", "COMMENT") == "accepted"
+    assert refused(signed([], [0u16, 1, 700, 32767])) == "accepted"
+    assert refused(signed(["BZERO   = 0"], [0u16, 1, 700, 32767])) == "accepted"
     assert refused_card(["BSCALE  = 2"]) == "unsupported BSCALE"
     assert refused_card(["BSCALE  = 1.0"]) == "accepted"
 }
