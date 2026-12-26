@@ -40,9 +40,9 @@ pub struct Analyze {
     shape_snr: f64,
     @cli.Command(help: "Most stars used for elongation", default: "300", section: "Star options")
     max_shaped: u64,
-    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated", default: "60000", section: "Star options")
+    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated; the default follows cameras that clip at 12 or 14 bits", default: "60000", section: "Star options")
     saturation: u64,
-    @cli.Command(help: "Share of a star's light in one pixel, 0 to 1, above which it is a hot pixel", default: "0.4", section: "Star options")
+    @cli.Command(help: "Share of a star's light in one pixel, 0 to 1, above which it is a hot pixel; at the default, sharp stars with light around that pixel are kept", default: "0.4", section: "Star options")
     hot_fraction: f64,
     @cli.Command(help: "Preview binning after the 2x2 colour step, 1 to 8", default: "2", section: "Preview options")
     bin: u64,
@@ -94,9 +94,9 @@ pub struct Batch {
     shape_snr: f64,
     @cli.Command(help: "Most stars used for elongation", default: "300", section: "Star options")
     max_shaped: u64,
-    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated", default: "60000", section: "Star options")
+    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated; the default follows cameras that clip at 12 or 14 bits", default: "60000", section: "Star options")
     saturation: u64,
-    @cli.Command(help: "Share of a star's light in one pixel, 0 to 1, above which it is a hot pixel", default: "0.4", section: "Star options")
+    @cli.Command(help: "Share of a star's light in one pixel, 0 to 1, above which it is a hot pixel; at the default, sharp stars with light around that pixel are kept", default: "0.4", section: "Star options")
     hot_fraction: f64,
     @cli.Command(help: "Preview binning after the 2x2 colour step, 1 to 8", default: "2", section: "Preview options")
     bin: u64,
@@ -150,9 +150,9 @@ pub struct Stack {
     load_transforms: Option<str>,
     @cli.Command(help: "Star detection threshold in sigma", default: "20", section: "Alignment")
     snr: f64,
-    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated", default: "60000", section: "Alignment")
+    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated; the default follows cameras that clip at 12 or 14 bits", default: "60000", section: "Alignment")
     saturation: u64,
-    @cli.Command(help: "Share of a star's light in one pixel, 0 to 1, above which it is a hot pixel", default: "0.4", section: "Alignment")
+    @cli.Command(help: "Share of a star's light in one pixel, 0 to 1, above which it is a hot pixel; at the default, sharp stars with light around that pixel are kept", default: "0.4", section: "Alignment")
     hot_fraction: f64,
     @cli.Command(help: "Match frame brightness by stars, by background spread (mad), or none", default: "stars", section: "Stacking")
     scale: str,
@@ -222,9 +222,9 @@ pub struct LiveServe {
     max_rms: f64,
     @cli.Command(help: "Star detection threshold in sigma", default: "20", section: "Alignment")
     snr: f64,
-    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated", default: "60000", section: "Alignment")
+    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated; the default follows cameras that clip at 12 or 14 bits", default: "60000", section: "Alignment")
     saturation: u64,
-    @cli.Command(help: "Share of a star's light in one pixel, 0 to 1, above which it is a hot pixel", default: "0.4", section: "Alignment")
+    @cli.Command(help: "Share of a star's light in one pixel, 0 to 1, above which it is a hot pixel; at the default, sharp stars with light around that pixel are kept", default: "0.4", section: "Alignment")
     hot_fraction: f64,
     @cli.Command(help: "Sigmas below the median that become black", default: "2.8", section: "Picture options")
     black_sigmas: f64,
@@ -284,9 +284,9 @@ pub struct LiveRun {
     max_rms: f64,
     @cli.Command(help: "Star detection threshold in sigma", default: "20", section: "Alignment")
     snr: f64,
-    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated", default: "60000", section: "Alignment")
+    @cli.Command(help: "Raw level, 1 to 65535, at which a star counts as saturated; the default follows cameras that clip at 12 or 14 bits", default: "60000", section: "Alignment")
     saturation: u64,
-    @cli.Command(help: "Share of a star's light in one pixel, 0 to 1, above which it is a hot pixel", default: "0.4", section: "Alignment")
+    @cli.Command(help: "Share of a star's light in one pixel, 0 to 1, above which it is a hot pixel; at the default, sharp stars with light around that pixel are kept", default: "0.4", section: "Alignment")
     hot_fraction: f64,
     @cli.Command(help: "Sigmas below the median that become black", default: "2.8", section: "Picture options")
     black_sigmas: f64,
