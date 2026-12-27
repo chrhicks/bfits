@@ -36,14 +36,20 @@ export const buildCatalogue = Effect.fn('buildCatalogue')(function* (plan: Build
   yield* Console.log(`${files.length} of ESA's ${listed.length} files hold the ${plan.tiles.length} tiles`)
   const parts = yield* collectParts(plan.work, files, plan.concurrency)
 
-  const unfinished = `${out}.unfinished`
-  yield* fs.remove(unfinished, { recursive: true, force: true })
-  yield* assembleCatalogue({ folder: unfinished, work: plan.work, name: plan.name, tiles: plan.tiles, parts })
-  const summary = yield* verifyCatalogue(unfinished)
-  yield* syncFolder(path.join(unfinished, 'shards'))
-  yield* syncFolder(unfinished)
-  yield* fs.rename(unfinished, out)
-  yield* syncFolder(path.dirname(out))
+  const summary = yield* Effect.scoped(
+    Effect.gen(function* () {
+      const staging = yield* fs.makeTempDirectoryScoped({ directory: path.dirname(out), prefix: `${path.basename(out)}.staging-` })
+      const unfinished = path.join(staging, 'catalogue')
+      yield* assembleCatalogue({ folder: unfinished, work: plan.work, name: plan.name, tiles: plan.tiles, parts })
+      const verified = yield* verifyCatalogue(unfinished)
+      yield* syncFolder(path.join(unfinished, 'shards'))
+      yield* syncFolder(unfinished)
+      yield* fs.rename(unfinished, out)
+      yield* syncFolder(path.dirname(out))
+
+      return verified
+    }),
+  )
   yield* Effect.forEach(parts, part => fs.remove(part.path), { discard: true })
 
   return summary

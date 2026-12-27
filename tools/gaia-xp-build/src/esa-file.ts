@@ -52,4 +52,3 @@ export const holds = (file: EsaFile, tile: Tile): boolean => file.firstCell <= l
 
 export const filesHolding = (files: ReadonlyArray<EsaFile>, tiles: ReadonlyArray<Tile>): ReadonlyArray<EsaFile> =>
   files.filter(file => tiles.some(tile => holds(file, tile)))
-

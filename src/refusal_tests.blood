@@ -117,3 +117,115 @@ test "a stack that cannot be written ends with 1 and leaves nothing behind" {
         assert std.sys.Fs.list("$root/shut")?.is_empty()
     }
 }
+
+struct Kept { path: str, bytes: Vec<u8> }
+
+priv fn refusal(words: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = bfits.run(words)
+        "$code ${std.sys.Stdio.Capture.stderr_text()?}"
+    }
+}
+
+priv fn is_whole(kept: Vec<Kept>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in kept { if std.sys.Fs.read(file.path)? != file.bytes { return false } }
+    true
+}
+
+test "no command writes over a hard link to an input" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let light = frame(dir, "in/l.fits", aimed("A", "None"))?
+        let other = frame(dir, "refs/r.fits", aimed("A", "None"))?
+        let dark = frame(dir, "darks/d.fits", bfits.night.taken("Dark Frame", 60.0))?
+        for name in ["twin.png", "twin.fits", "twin.json", "stats/l.fits.stats.json", "previews/l.fits.png"] { bfits.paths.hard_link(light, "$root/$name")? }
+        for name in ["dark.png", "dark.fits", "dark.json"] { bfits.paths.hard_link(dark, "$root/$name")? }
+        bfits.paths.hard_link(other, "$root/ref.fits")?
+        std.sys.Fs.symlink("$root/twin.png", "$root/link.png")?
+        let kept: Vec<Kept> = []
+        for path in [light.clone(), other.clone(), dark.clone()] { kept.push(Kept { path: path.clone(), bytes: std.sys.Fs.read(path)? }) }
+        let before = std.sys.Fs.list(root)?.len()
+        let stack = ["stack", light.clone(), "--ref", other.clone(), "--darks", "$root/darks", "--out"]
+        let live = ["livestack", "run", "$root/in", "--darks", "$root/darks"]
+        let ways: Vec<Vec<str>> = [
+            ["analyze", light.clone(), "--json", "$root/twin.json"],
+            ["analyze", light.clone(), "--preview", "$root/twin.png"],
+            ["analyze", "$root/twin.fits", "--preview", "$root/link.png"],
+            ["preview", light.clone(), "--out", "$root/twin.png"],
+            ["preview", light.clone(), "--out", "$root/link.png"],
+            ["batch", "$root/in", "--out", "$root/stats"],
+            ["batch", light.clone(), "--out", "$root/previews"],
+        ]
+        for target in ["twin.fits", "dark.fits", "ref.fits"] {
+            let words = [word.clone() for word in stack]
+            words.push("$root/$target")
+            ways.push(words)
+        }
+        for more in [["--json", "$root/twin.json"], ["--preview", "$root/link.png"], ["--save-transforms", "$root/dark.json"]] {
+            let words = [word.clone() for word in stack]
+            words.push("$root/new.fits")
+            for word in more { words.push(word.clone()) }
+            ways.push(words)
+        }
+        for more in [["--out-fits", "$root/twin.fits"], ["--out-fits", "$root/dark.fits"], ["--out-png", "$root/link.png"], ["--out-png", "$root/dark.png"], ["--crop", "0,0,5,5:$root/twin.png"], ["--json", "$root/twin.json"], ["--json", "$root/dark.json"]] {
+            let words = [word.clone() for word in live]
+            for word in more { words.push(word.clone()) }
+            ways.push(words)
+        }
+        for words in ways {
+            let said = refusal(words)?
+            assert said.starts_with("2 ") && said.contains("would touch the input frames")
+        }
+        assert is_whole(kept)?
+        assert std.sys.Fs.list(root)?.len() == before
+        assert std.sys.Fs.list("$root/stats")?.len() == 1 && std.sys.Fs.list("$root/previews")?.len() == 1
+    }
+}
+
+test "no command writes two results to one hard-linked file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let light = frame(dir, "in/l.fits", aimed("A", "None"))?
+        std.sys.Fs.make_dir_all("$root/out")?
+        std.sys.Fs.write_atomic("$root/out/l.fits.png", "kept")?
+        for name in ["out/l.fits.stats.json", "one.png", "two.png", "two.json"] { bfits.paths.hard_link("$root/out/l.fits.png", "$root/$name")? }
+        let ways: Vec<Vec<str>> = [
+            ["analyze", light.clone(), "--preview", "$root/one.png", "--json", "$root/two.json"],
+            ["batch", "$root/in", "--out", "$root/out"],
+            ["stack", light.clone(), "--out", "$root/new.fits", "--preview", "$root/one.png", "--json", "$root/two.json"],
+            ["livestack", "run", light.clone(), "--out-png", "$root/one.png", "--json", "$root/two.json"],
+            ["livestack", "run", light.clone(), "--out-png", "$root/one.png", "--crop", "0,0,5,5:$root/two.png"],
+        ]
+        for words in ways {
+            let said = refusal(words)?
+            assert said.starts_with("2 ") && said.contains("two results would be written")
+        }
+        for name in ["out/l.fits.png", "out/l.fits.stats.json", "one.png", "two.png", "two.json"] { assert std.sys.Fs.read_text("$root/$name")? == "kept" }
+        assert !std.sys.Fs.exists("$root/new.fits")?
+    }
+}
+
+test "a live session refuses a hard link to a light or a dark" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = bfits.stack_tests.night(dir, 1)?
+        let root = night.root.clone()
+        let light = night.lights[0].clone()
+        let dark = std.path.join("$root/darks", std.sys.Fs.list("$root/darks")?[0].name)
+        bfits.paths.hard_link(light, "$root/light.png")?
+        bfits.paths.hard_link(dark, "$root/dark.png")?
+        let commands: Vec<str> = ["{\"cmd\":\"add\",\"path\":\"$light\"}"]
+        for name in ["light", "dark", "new"] { commands.push("{\"cmd\":\"picture\",\"out\":\"$root/$name.png\"}") }
+        let before = std.sys.Fs.read(light)?
+        let said = bfits.live_serve_tests.talk(["--darks", "$root/darks"], commands)?
+        assert said.code == 0
+        assert ([line.contains("\"refused-path\"") for line in said.lines if line.contains("picture") || line.contains("error")]) == [true, true, false]
+        assert std.sys.Fs.read(light)? == before && std.sys.Fs.read("$root/light.png")? == before
+        assert std.sys.Fs.exists("$root/new.png")?
+    }
+}

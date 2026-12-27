@@ -30,9 +30,40 @@ priv fn unpacked_name(path: str) -> str { if bfits.fits.upper(path).ends_with(bf
 
 struct Guard {
     trees: Vec<str>
-    files: Set<str>
-    outputs: Set<str>
+    inputs: Claims
+    outputs: Claims
 }
+
+@derive(Copy, Eq, Hash)
+struct FileKey {
+    dev: u64
+    low: u64
+    high: u64
+}
+
+struct Claims {
+    paths: Set<str>
+    files: Set<FileKey>
+}
+
+struct Place {
+    paths: Vec<str>
+    file: Option<FileKey>
+}
+
+priv fn Claims.new() -> Claims { Claims { paths: Set.new(), files: Set.new() } }
+
+priv fn Claims.add(mut claims: Claims, place: Place) {
+    if place.file is .Some(file) { claims.files.insert(file) }
+    for path in place.paths { claims.paths.insert(path.clone()) }
+}
+
+priv fn Claims.has(claims: Claims, place: Place) -> bool {
+    if place.file is .Some(file) && claims.files.contains(file) { return true }
+    place.paths.any { path => claims.paths.contains(path) }
+}
+
+priv fn Guard.new() -> Guard { Guard { trees: [], inputs: Claims.new(), outputs: Claims.new() } }
 
 struct Found { input: str, name: str }
 
@@ -40,7 +71,7 @@ pub fn stats_beside(path: str) -> str { "$path.stats.json" }
 pub fn preview_beside(path: str) -> str { "$path.png" }
 
 pub fn plan_batch(inputs: Vec<str>, out: str, wanted: Wanted) -> Vec<Item> needs { std.sys.Fs } fails { Refusal } {
-    let guard = Guard { trees: [], files: Set.new(), outputs: Set.new() }
+    let guard = Guard.new()
     let found: Vec<Found> = []
     for input in inputs { gather(input, mut guard, mut found)? }
     if found.is_empty() { fail Refusal { reason: "no .fits, .fit or .fts files in the given paths, packed as .fz or not" } }
@@ -70,7 +101,7 @@ pub fn write_report(json: Option<str>, text: str) needs { std.sys.Fs, std.sys.St
 }
 
 pub fn protect_input(input: str, outputs: Vec<str>) needs { std.sys.Fs } fails { Refusal } {
-    let guard = Guard { trees: [], files: Set.new(), outputs: Set.new() }
+    let guard = Guard.new()
     guard.protect(input)?
     for output in outputs { guard.claim(output)? }
 }
@@ -78,14 +109,26 @@ pub fn protect_input(input: str, outputs: Vec<str>) needs { std.sys.Fs } fails {
 priv fn Guard.holds(guard: Guard, path: str) -> bool { guard.trees.any { tree => is_under(path, tree) } }
 
 priv fn Guard.claim(mut guard: Guard, output: str) needs { std.sys.Fs } fails { Refusal } {
-    let places = standing_and_target(output)?
-    if (places.any { path => guard.files.contains(path) || guard.holds(path) }) { fail Refusal { reason: "writing $output would touch the input frames" } }
-    if (places.any { path => guard.outputs.contains(path) }) { fail Refusal { reason: "two results would be written to $output" } }
-    for path in places { guard.outputs.insert(path.clone()) }
+    let place = guard.outside_inputs(output)?
+    if guard.outputs.has(place) { fail Refusal { reason: "two results would be written to $output" } }
+    guard.outputs.add(place)
 }
 
-priv fn Guard.protect(mut guard: Guard, input: str) needs { std.sys.Fs } fails { Refusal } {
-    for path in standing_and_target(input)? { guard.files.insert(path.clone()) }
+priv fn Guard.outside_inputs(guard: Guard, output: str) -> Place needs { std.sys.Fs } fails { Refusal } {
+    let place = place_of(output)?
+    if guard.inputs.has(place) || (place.paths.any { path => guard.holds(path) }) { fail Refusal { reason: "writing $output would touch the input frames" } }
+    place
+}
+
+priv fn Guard.protect(mut guard: Guard, input: str) needs { std.sys.Fs } fails { Refusal } { guard.inputs.add(place_of(input)?) }
+
+priv fn Guard.protect_given(mut guard: Guard, input: str) needs { std.sys.Fs } fails { Refusal } {
+    if !is_folder(input)? {
+        guard.protect(input)?
+        return
+    }
+    guard.trees.push(canonical(input)?)
+    for frame in files_under(input)? { guard.protect(frame.input)? }
 }
 
 priv fn gather(input: str, mut guard: Guard, mut found: Vec<Found>) needs { std.sys.Fs } fails { Refusal } {
@@ -167,10 +210,8 @@ pub fn listed(list: str) -> Vec<str> needs { std.sys.Fs } fails { Refusal } {
 }
 
 pub fn protect_inputs(folders_and_files: Vec<str>, frames: Vec<Source>, outputs: Vec<str>) needs { std.sys.Fs } fails { Refusal } {
-    let guard = Guard { trees: [], files: Set.new(), outputs: Set.new() }
-    for input in folders_and_files {
-        if is_folder(input)? { guard.trees.push(canonical(input)?) } else { guard.protect(input)? }
-    }
+    let guard = Guard.new()
+    for input in folders_and_files { guard.protect_given(input)? }
     for frame in frames { guard.protect(frame.path)? }
     for output in outputs {
         guard.claim(output)?
@@ -180,13 +221,11 @@ pub fn protect_inputs(folders_and_files: Vec<str>, frames: Vec<Source>, outputs:
 
 pub struct Protected { priv guard: Guard }
 
-pub fn Protected.new() -> Protected { Protected { guard: Guard { trees: [], files: Set.new(), outputs: Set.new() } } }
+pub fn Protected.new() -> Protected { Protected { guard: Guard.new() } }
 
 pub fn Protected.add_input(mut known: Protected, input: str) needs { std.sys.Fs } fails { Refusal } { known.guard.protect(input)? }
 
-pub fn Protected.add_given(mut known: Protected, input: str) needs { std.sys.Fs } fails { Refusal } {
-    if is_folder(input)? { known.guard.trees.push(canonical(input)?) } else { known.guard.protect(input)? }
-}
+pub fn Protected.add_given(mut known: Protected, input: str) needs { std.sys.Fs } fails { Refusal } { known.guard.protect_given(input)? }
 
 @derive(Copy, Eq)
 pub enum Written { Png, Fits }
@@ -196,8 +235,7 @@ pub fn Protected.check(known: Protected, output: str, written: Written) needs { 
         .Png => { if !output.ends_with(".png") { fail Refusal { reason: "$output must end in .png" } } }
         .Fits => { if !is_fits(output) { fail Refusal { reason: "$output must end in .fits, .fit or .fts" } } }
     }
-    let places = standing_and_target(output)?
-    if (places.any { path => known.guard.files.contains(path) || known.guard.holds(path) }) { fail Refusal { reason: "writing $output would touch the input frames" } }
+    known.guard.outside_inputs(output)?
     ready_for(output)?
     if written == .Fits && is_foreign(output)? { fail Refusal { reason: "$output was not written by bfits" } }
 }
@@ -226,8 +264,19 @@ priv fn ready_for(output: str) needs { std.sys.Fs } fails { Refusal } {
     if kind != .File { fail Refusal { reason: "$output is not a file that can be replaced" } }
 }
 
-priv fn standing_and_target(path: str) -> Vec<str> needs { std.sys.Fs } fails { Refusal } {
-    [std.path.normalize(std.path.join(canonical(folder(path))?, file_name(path))), canonical(path)?]
+priv fn place_of(path: str) -> Place needs { std.sys.Fs } fails { Refusal } {
+    let standing = std.path.normalize(std.path.join(canonical(folder(path))?, file_name(path)))
+    let target = canonical(path)?
+    let file = file_at(target)?
+    Place { paths: [standing, target], file }
+}
+
+priv fn file_at(path: str) -> Option<FileKey> needs { std.sys.Fs } fails { Refusal } {
+    let id = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.file_id() } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None
+        std.sys.IoError { kind, .. } => fail Refusal { reason: "cannot read $path: $kind" }
+    }
+    if id is .Some(known) { .Some(FileKey { dev: known.dev, low: known.low, high: known.high }) } else { .None }
 }
 
 priv fn canonical(written: str) -> str needs { std.sys.Fs } fails { Refusal } {

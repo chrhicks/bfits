@@ -8,6 +8,7 @@ import { ArchiveSettings, EsaArchive } from '../src/esa-archive.ts'
 import { CatalogueName, NOT_IN_CATALOGUE, readIndexEntries, sha256 } from '../src/format.ts'
 import { Tile } from '../src/healpix.ts'
 import { readStar, STAR_BYTES } from '../src/star.ts'
+import { readTiles } from '../src/tiles.ts'
 import { verifyCatalogue } from '../src/verify.ts'
 import { type ArchiveReply, type ArchiveRequest, csvOf, fileOf, serve, starAt, syntheticArchive, syntheticFiles } from './synthetic-archive.ts'
 
@@ -74,6 +75,53 @@ layer(NodeServices.layer)('building a catalogue', it => {
         const report = { summary, ...(yield* describeCatalogue(plan.out)) }
         yield* Effect.promise(() => expect(`${JSON.stringify(report, null, 2)}\n`).toMatchFileSnapshot('golden/regional.json'))
       }).pipe(Effect.provide(archive))
+    }),
+  )
+
+  it.effect('leaves a folder beside the catalogue alone, whatever its name', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const folder = yield* scratch
+      const beside = `${folder}/xp.unfinished`
+      yield* fs.makeDirectory(beside)
+      yield* fs.writeFileString(`${beside}/tiles.txt`, '539,540\n543\n')
+      yield* fs.writeFileString(`${beside}/notes.txt`, 'mine')
+      const plan = { out: `${folder}/xp`, work: `${folder}/xp-work`, name, tiles: yield* readTiles(`${beside}/tiles.txt`), concurrency: 2 }
+      const untouched = Effect.gen(function* () {
+        assert.deepStrictEqual((yield* fs.readDirectory(beside)).sort(), ['notes.txt', 'tiles.txt'])
+        assert.strictEqual(yield* fs.readFileString(`${beside}/tiles.txt`), '539,540\n543\n')
+        assert.strictEqual(yield* fs.readFileString(`${beside}/notes.txt`), 'mine')
+      })
+
+      const { archive } = yield* makeBench(healthy)
+      const summary = yield* buildCatalogue(plan).pipe(Effect.provide(archive))
+      assert.deepStrictEqual(yield* verifyCatalogue(plan.out), summary)
+      assert.strictEqual((yield* fs.stat(plan.out)).mode & 0o777, (yield* fs.stat(beside)).mode & 0o777)
+      yield* untouched
+      assert.deepStrictEqual((yield* fs.readDirectory(folder)).sort(), ['xp', 'xp-work', 'xp.unfinished'])
+    }),
+  )
+
+  it.effect('clears only its own staging folder when the last step fails', () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem
+      const folder = yield* scratch
+      const plan = planIn(folder)
+      const earlier = `${plan.out}.staging-earlier`
+      yield* fs.makeDirectory(earlier)
+      yield* fs.writeFileString(`${earlier}/notes.txt`, 'mine')
+      const { archive } = yield* makeBench(healthy)
+      const blocked = FileSystem.make({
+        ...fs,
+        rename: (from, to) => (to === plan.out ? fs.rename(`${from}/absent`, to) : fs.rename(from, to)),
+      })
+      const error = yield* Effect.flip(
+        buildCatalogue(plan).pipe(Effect.provideService(FileSystem.FileSystem, blocked), Effect.provide(archive)),
+      )
+      assert.strictEqual(error._tag, 'PlatformError')
+      assert.deepStrictEqual((yield* fs.readDirectory(folder)).sort(), ['catalogue.staging-earlier', 'work'])
+      assert.strictEqual(yield* fs.readFileString(`${earlier}/notes.txt`), 'mine')
+      assert.strictEqual((yield* fs.readDirectory(plan.work)).length, 2)
     }),
   )
 

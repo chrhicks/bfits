@@ -22,6 +22,34 @@ fn protected(input: str, outputs: Vec<str>) -> bool needs { std.sys.Fs } {
     } catch { Refusal { .. } => true }
 }
 
+pub fn hard_link(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(to) ?? ".")?
+    std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?
+}
+
+fn refusal(input: str, outputs: Vec<str>) -> str needs { std.sys.Fs } {
+    try {
+        protect_input(input, outputs)?
+        "allowed"
+    } catch { Refusal { reason } => reason }
+}
+
+fn given_refusal(inputs: Vec<str>, output: str) -> str needs { std.sys.Fs } {
+    try {
+        protect_inputs(inputs, [], [output.clone()])?
+        "allowed"
+    } catch { Refusal { reason } => reason }
+}
+
+fn live_refusal(input: str, output: str) -> str needs { std.sys.Fs } {
+    try {
+        let known = Protected.new()
+        known.add_given(input)?
+        known.check(output, .Png)?
+        "allowed"
+    } catch { Refusal { reason } => reason }
+}
+
 test "a directory keeps its relative paths, in order" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
@@ -210,5 +238,57 @@ test "FITS files are found whatever the case of .fit, .fits or .fts" {
         for name in ["in/e.fit", "in/d.fts", "in/c.FIT", "in/b.FITS", "in/a.FTS", "in/f.Fits", "in/g.fits.txt", "in/fits", "in/h.xisf"] { write("$root/$name")? }
         assert planned(["$root/in"], "$root/out") == " a.FTS b.FITS c.FIT d.fts e.fit f.Fits"
         assert [file_name(source.path) for source in sources(["$root/in"])?] == ["a.FTS", "b.FITS", "c.FIT", "d.fts", "e.fit", "f.Fits"]
+    }
+}
+
+test "a hard link to an input is refused, however it is reached" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        write("$root/in/a.fits")?
+        write("$root/free.png")?
+        hard_link("$root/in/a.fits", "$root/out/a.fits.png")?
+        std.sys.Fs.symlink("$root/out/a.fits.png", "$root/link.png")?
+        std.sys.Fs.symlink("$root/in/a.fits", "$root/link.fits")?
+        for output in ["$root/out/a.fits.png", "$root/link.png", "$root/missing/../out/a.fits.png"] {
+            assert refusal("$root/in/a.fits", [output.clone()]).contains("would touch the input frames")
+            assert refusal("$root/link.fits", [output.clone()]).contains("would touch the input frames")
+            assert given_refusal(["$root/in"], output).contains("would touch the input frames")
+            assert given_refusal(["$root/in/a.fits"], output).contains("would touch the input frames")
+            assert live_refusal("$root/in", output).contains("would touch the input frames")
+            assert live_refusal("$root/in/a.fits", output).contains("would touch the input frames")
+        }
+        assert planned(["$root/in"], "$root/out").contains("would touch the input frames")
+        assert planned(["$root/in/a.fits"], "$root/missing/../out").contains("would touch the input frames")
+        assert refusal("$root/in/a.fits", ["$root/free.png"]) == "allowed"
+        assert given_refusal(["$root/in"], "$root/free.png") == "allowed"
+        assert live_refusal("$root/in", "$root/free.png") == "allowed"
+    }
+}
+
+test "two results may not share one hard-linked file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        write("$root/in/a.fits")?
+        write("$root/out/a.fits.png")?
+        hard_link("$root/out/a.fits.png", "$root/out/a.fits.stats.json")?
+        std.sys.Fs.symlink("$root/out/a.fits.stats.json", "$root/link.json")?
+        assert refusal("$root/in/a.fits", ["$root/out/a.fits.png", "$root/out/a.fits.stats.json"]).contains("two results")
+        assert refusal("$root/in/a.fits", ["$root/out/a.fits.png", "$root/link.json"]).contains("two results")
+        assert refusal("$root/in/a.fits", ["$root/out/a.fits.stats.json"]) == "allowed"
+        assert planned(["$root/in"], "$root/out").contains("two results")
+    }
+}
+
+test "files in memory are guarded the same way" {
+    provide { std.sys.MemFs } {
+        for path in ["/in/a.fits", "/in/b.fits", "/out/one.png", "/out/two.png"] { write(path)? }
+        assert refusal("/in/a.fits", ["/out/one.png", "/out/two.png", "/out/new.png"]) == "allowed"
+        assert refusal("/in/a.fits", ["/in/a.fits"]).contains("would touch the input frames")
+        assert refusal("/in/a.fits", ["/out/one.png", "/out/one.png"]).contains("two results")
+        assert planned(["/in"], "/out") == " a.fits b.fits"
     }
 }
