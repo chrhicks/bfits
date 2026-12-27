@@ -1,0 +1,190 @@
+namespace bfits_spcc
+
+const BLOCK_CACHE_FORMAT: u64 = 2
+const BLOCK_ENDING: str = ".bin"
+const ATLAS_HEAD_NAME: str = "head.bin"
+const ADDRESS_START: str = "https://"
+const ADDRESS_DIGITS: u64 = 16
+const ADDRESS_REFUSED: str = "@?#\"\\<>^`{|}'"
+
+pub struct Atlas {
+    index: CatalogIndex
+    grid: Grid
+    is_fresh: bool
+}
+
+struct Stale { reason: str }
+
+priv fn no_host() -> Refusal { Refusal { reason: "the address of the star mirror has no usable host name. Check --gaia-mirror or $GAIA_MIRROR_VARIABLE" } }
+
+pub fn checked_address(given: str) -> str fails { Refusal } {
+    let end = given.len()
+    while end > 0 && given[..end].ends_with("/") { end -= 1 }
+    let address = given[..end].clone()
+    if !given.starts_with(ADDRESS_START) || address.len() <= ADDRESS_START.len() { fail Refusal { reason: "the address of the star mirror must start with $ADDRESS_START and a host name. Check --gaia-mirror or $GAIA_MIRROR_VARIABLE" } }
+    for byte in std.bytes.of_str(address) {
+        if byte <= ' ' || byte > '~' || is_refused_byte(byte) { fail Refusal { reason: "the address of the star mirror must be a plain folder address, without a user name, password, ? or #. Check --gaia-mirror or $GAIA_MIRROR_VARIABLE" } }
+    }
+    let host = address_host(address)
+    if host.is_empty() { fail no_host() }
+    for byte in std.bytes.of_str(host) {
+        if !(byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte >= '0' && byte <= '9' || byte == '.' || byte == '-' || byte == ':' || byte == '[' || byte == ']') { fail no_host() }
+    }
+    address
+}
+
+priv fn is_refused_byte(byte: u8) -> bool {
+    for refused in std.bytes.of_str(ADDRESS_REFUSED) {
+        if refused == byte { return true }
+    }
+    false
+}
+
+pub fn address_host(address: str) -> str {
+    if !address.starts_with(ADDRESS_START) { return "the star mirror" }
+    let parts = address.split("/")
+    parts[2].clone()
+}
+
+pub fn mirrors_folder(cache: str) -> str { "$cache/v$BLOCK_CACHE_FORMAT" }
+
+pub fn mirror_folder(cache: str, config: Config) -> str { "${mirrors_folder(cache)}/${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(config.gaia_mirror)))[..ADDRESS_DIGITS]}" }
+
+pub fn block_folder(cache: str, config: Config) -> str { "${mirror_folder(cache, config)}/L${config.tile_level}" }
+
+pub fn block_name(tile: u64, band: Band) -> str { "${tile_stem(tile, band)}$BLOCK_ENDING" }
+
+pub fn block_folders(cache: str, config: Config) -> Vec<str> needs { std.sys.Fs } {
+    let folders: Vec<str> = []
+    let listed = try std.sys.Fs.list(mirrors_folder(cache))
+    let .Ok(entries) = listed else { return folders }
+    for entry in entries {
+        folders.push("${mirrors_folder(cache)}/${entry.name}")
+        folders.push("${mirrors_folder(cache)}/${entry.name}/L${config.tile_level}")
+    }
+    folders
+}
+
+priv fn cached_bytes(folder: str, name: str, bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read_regular_bounded_nofollow("$folder/$name", bytes)
+    let .Ok(found) = read else { return .None }
+    .Some(found.view_of().to_vec())
+}
+
+pub fn cached_atlas(cache: str, config: Config) -> Option<Atlas> needs { std.sys.Fs } {
+    let folder = mirror_folder(cache, config)
+    let .Some(table) = cached_bytes(folder, XP_INDEX_NAME, XP_INDEX_BYTES) else { return .None }
+    let .Some(start) = cached_bytes(folder, ATLAS_HEAD_NAME, XP_HEAD_BYTES) else { return .None }
+    let read = try atlas_from(table, start, .None, false, config)
+    let .Ok(atlas) = read else { return .None }
+    .Some(atlas.clone())
+}
+
+priv fn atlas_from(table: [u8], start: [u8], shard: Option<u64>, is_fresh: bool, config: Config) -> Atlas fails { TableFault } {
+    let index = read_index(table)?
+    let head = read_head(start, config)?
+    if shard is .Some(wanted) && head.shard != wanted { fail TableFault { reason: "a file covers another part of the sky" } }
+    head.check_against(index)?
+    Atlas { index, grid: head.grid, is_fresh }
+}
+
+pub fn read_cached_block(cache: str, index: CatalogIndex, tile: u64, band: Band, config: Config) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Some(block) = cached_bytes(block_folder(cache, config), block_name(tile, band), index.stars_of(tile, band.index) * XP_STAR_BYTES) else { return .None }
+    let checked = try check_block(block, index, tile, band)
+    if checked is .Ok(_) { .Some(block) } else { .None }
+}
+
+priv fn mirror_reply_unusable(reason: str, config: Config) -> str { "the reply of ${Provider.Mirror.host(config)} can't be used: $reason" }
+
+pub fn absent_text(index: CatalogIndex, tiles: [u64], place: str) -> str { "${index.absent_of(tiles)} of ${tiles.len()} sky tiles are not in $place" }
+
+priv fn pull_parts(parts: [Part], mut files: Vec<Vec<u8>>, mut trip: Trip, config: Config) -> PartsEnd needs { std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let host = Provider.Mirror.host(config)
+    let attempt: u64 = 0
+    while files.len() < parts.len() {
+        let now = std.sys.Clock.now()
+        if now >= trip.ends_ns { return .Failed("$host did not finish in time") }
+        let reply = ask_parts(parts[files.len()..], (trip.ends_ns - now + NANOSECONDS_PER_SECOND - 1) / NANOSECONDS_PER_SECOND, config)
+        trip.requests += reply.requests
+        if !reply.files.is_empty() { attempt = 0 }
+        for file in reply.files {
+            trip.bytes += file.len()
+            files.push(file.clone())
+        }
+        attempt += 1
+        let step = match reply.end {
+            .Complete => continue,
+            .Busy { reason, wait_seconds } => Step.Again { reason: reason.clone(), wait_seconds },
+            .TimedOut => slow_step(host),
+            .Changed { reason } => return .Changed(reason.clone()),
+            .Failed { reason } => return .Failed(reason.clone()),
+        }
+        if step is .Again { reason, wait_seconds } { pause(attempt, wait_seconds, reason, 0, trip.ends_ns, config) catch { Shortfall { reason: why, .. } => return .Failed(why) } }
+    }
+    .Complete
+}
+
+pub fn fetch_atlas(tiles: [u64], source: StarSource, mut haul: Haul, mut trip: Trip, config: Config) -> Atlas needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { Shortfall, Refusal } {
+    let shard = shard_of(tiles[0])
+    let files: Vec<Vec<u8>> = []
+    let end = pull_parts([Part { path: XP_INDEX_NAME, first: 0, last: XP_INDEX_BYTES - 1, total: .Some(XP_INDEX_BYTES) }, Part { path: "shards/${shard_name(shard)}", first: 0, last: XP_HEAD_BYTES - 1, total: .None }], mut files, mut trip, config)
+    if !files.is_empty() {
+        let index = read_index(files[0]) catch { TableFault { reason } => fail Shortfall { reason: mirror_reply_unusable(reason, config), left: tiles.len() } }
+        if index.absent_of(tiles) > 0 { fail Shortfall { reason: absent_text(index, tiles, "the star catalogue of ${Provider.Mirror.host(config)}"), left: tiles.len() } }
+    }
+    match end {
+        .Changed { reason } | .Failed { reason } => fail Shortfall { reason: reason.clone(), left: tiles.len() },
+        _ => {},
+    }
+    let atlas = atlas_from(files[0], files[1], .Some(shard), true, config) catch { TableFault { reason } => fail Shortfall { reason: mirror_reply_unusable(reason, config), left: tiles.len() } }
+    let folder = mirror_folder(source.cache, config)
+    if haul.is_cache_writable { haul.is_cache_writable = store_file(folder, ATLAS_HEAD_NAME, files[1], source.kept, mut haul.swept, config)? }
+    if haul.is_cache_writable { haul.is_cache_writable = store_file(folder, XP_INDEX_NAME, files[0], source.kept, mut haul.swept, config)? }
+    atlas
+}
+
+priv fn batch_end(pieces: [Piece], start: u64, config: Config) -> u64 {
+    let end = start
+    let bytes: u64 = 0
+    while end < pieces.len() && end - start < config.gaia_mirror_pieces {
+        bytes += pieces[end].bytes
+        if end > start && bytes > config.max_reply_bytes { break }
+        end += 1
+    }
+    end
+}
+
+pub fn fetch_blocks(missing: [u64], band: Band, source: StarSource, atlas: Atlas, mut known: Vec<TileRows>, mut haul: Haul, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { Shortfall, Refusal, Stale } {
+    let index = atlas.index
+    let left = missing.len()
+    let pieces = pieces_for(index, missing, band.index, config)
+    let start: u64 = 0
+    while start < pieces.len() {
+        let end = batch_end(pieces, start, config)
+        let parts: Vec<Part> = []
+        for piece in pieces[start..end] {
+            if piece.bytes > config.max_reply_bytes { fail Shortfall { reason: "the reply of ${Provider.Mirror.host(config)} would be too large", left } }
+            parts.push(Part { path: "shards/${shard_name(piece.shard)}", first: piece.first_byte, last: piece.first_byte + piece.bytes - 1, total: .Some(index.shard_bytes(piece.shard)) })
+        }
+        let files: Vec<Vec<u8>> = []
+        let outcome = pull_parts(parts, mut files, mut trip, config)
+        for i in 0..files.len() {
+            let piece = pieces[start + i]
+            for tile in piece.tiles {
+                let (first, last) = piece.block_in(index, tile, band.index)
+                let block = files[i][first..last]
+                check_block(block, index, tile, band) catch { TableFault { reason } => fail Stale { reason: mirror_reply_unusable(reason, config) } }
+                if haul.is_cache_writable { haul.is_cache_writable = store_file(block_folder(source.cache, config), block_name(tile, band), block, source.kept, mut haul.swept, config)? }
+                haul.fetched += 1
+                known.push(TileRows { tile, rows: block.to_vec() })
+                left -= 1
+            }
+        }
+        match outcome {
+            .Changed { reason } => fail Stale { reason: reason.clone() },
+            .Failed { reason } => fail Shortfall { reason: reason.clone(), left },
+            _ => {},
+        }
+        start = end
+    }
+}

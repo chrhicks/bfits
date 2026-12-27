@@ -17,6 +17,8 @@ pub struct StageTimes {
 
 pub struct GaiaSummary {
     provider: Provider
+    catalogue: Option<str>
+    grid: Grid
     fallback_reason: Option<str>
     tiles: u64
     bands: u64
@@ -33,6 +35,8 @@ pub struct GaiaSummary {
 pub struct Finding {
     frame: bfits_bg.Frame
     optics: Optics
+    lens: Lens
+    choice: SourceChoice
     is_neutralized: bool
     is_offline: bool
     is_solved: bool
@@ -82,7 +86,7 @@ pub fn report_text(finding: Finding) -> str fails { std.json.Bad } {
     w.field_u64("width", finding.frame.width)
     w.field_u64("height", finding.frame.height)
     settings_fields(mut w, finding)?
-    curve_fields(mut w, finding.optics)?
+    curve_fields(mut w, finding.optics, finding.lens)?
     w.key("position")
     w.begin_object()
     w.field_str("source", if finding.is_solved { "solve" } else { "header" })
@@ -92,6 +96,17 @@ pub fn report_text(finding: Finding) -> str fails { std.json.Bad } {
     w.key("gaia")
     w.begin_object()
     w.field_str("source", finding.gaia.provider.label())
+    match finding.gaia.catalogue {
+        .Some(name) => w.field_str("catalogue", name),
+        .None => w.field_null("catalogue"),
+    }
+    w.key("grid")
+    w.begin_object()
+    number_field(mut w, "firstNm", finding.gaia.grid.first_nm)?
+    number_field(mut w, "lastNm", finding.gaia.grid.last_nm())?
+    number_field(mut w, "stepNm", finding.gaia.grid.step_nm)?
+    w.field_u64("points", finding.gaia.grid.points)
+    w.end_object()
     match finding.gaia.fallback_reason {
         .Some(reason) => w.field_str("fallbackReason", reason),
         .None => w.field_null("fallbackReason"),
@@ -165,6 +180,7 @@ priv fn settings_fields(mut w: std.json.Writer, finding: Finding) fails { std.js
     w.end_array()
     w.field_str("whiteReference", finding.optics.white)
     w.field_bool("backgroundNeutralized", finding.is_neutralized)
+    w.field_str("gaiaSource", finding.choice.label())
     w.field_bool("offline", finding.is_offline)
     w.field_u64("networkTimeoutSeconds", config.network_seconds)
     w.field_u64("targetStars", config.target_stars)
@@ -177,7 +193,7 @@ priv fn settings_fields(mut w: std.json.Writer, finding: Finding) fails { std.js
     w.end_object()
 }
 
-priv fn curve_fields(mut w: std.json.Writer, optics: Optics) fails { std.json.Bad } {
+priv fn curve_fields(mut w: std.json.Writer, optics: Optics, lens: Lens) fails { std.json.Bad } {
     w.key("curves")
     w.begin_array()
     for curve in optics.curves {
@@ -191,7 +207,7 @@ priv fn curve_fields(mut w: std.json.Writer, optics: Optics) fails { std.json.Ba
         w.end_object()
     }
     w.end_array()
-    numbers_field(mut w, "outsideSpectraShare", [optics.responses[0].outside_share, optics.responses[1].outside_share, optics.responses[2].outside_share])?
+    numbers_field(mut w, "outsideSpectraShare", [lens.responses[0].outside_share, lens.responses[1].outside_share, lens.responses[2].outside_share])?
 }
 
 priv fn star_fields(mut w: std.json.Writer, selection: Selection) fails { std.json.Bad } {

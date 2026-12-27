@@ -219,13 +219,14 @@ priv fn stamp(mut plane: Vec<f64>, shot: Shot, star: MadeStar, light: f64, sigma
     }
 }
 
-pub fn made_optics(curves: str, narrowband: Option<str>) -> Optics needs { std.sys.Fs } fails { Refusal, std.sys.IoError, cli.Usage } {
+pub fn made_optics(curves: str, narrowband: Option<str>) -> Lens needs { std.sys.Fs, std.tasks.Tasks } fails { Refusal, std.sys.IoError, cli.Usage } {
     let words: Vec<str> = ["in.fits", "--sensor", MADE_SENSOR, "--out", "out.fits"]
     if narrowband is .Some(bands) { for word in ["--narrowband", bands.clone()] { words.push(word.clone()) } }
-    optics_from(cli.parse<Spcc>(words)?, MADE_SENSOR, read_curves(curves)?, Config {})?
+    let folder = read_curves(curves, 2)?
+    optics_from(cli.parse<Spcc>(words)?, MADE_SENSOR, folder, Config {})?.lens_on(TABLE_GRID, Config {})?
 }
 
-pub fn write_scene(base: str, shot: Shot) -> Vec<MadeStar> needs { std.sys.Fs } fails { Refusal, bfits_bg.Refusal, std.sys.IoError, cli.Usage } {
+pub fn write_scene(base: str, shot: Shot) -> Vec<MadeStar> needs { std.sys.Fs, std.tasks.Tasks } fails { Refusal, bfits_bg.Refusal, std.sys.IoError, cli.Usage } {
     write_curves("$base/curves")?
     let optics = made_optics("$base/curves", .None)?
     let stars = made_stars(shot)?
@@ -368,4 +369,155 @@ pub fn files_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
     for entry in entries { names.push(entry.name.clone()) }
     std.slice.sort(mut names)
     names
+}
+
+pub const MADE_MIRROR: str = "https://stars.example/xp"
+pub const MADE_CATALOGUE: str = "made-catalogue"
+
+pub struct MadeCatalog {
+    tiles: Vec<u64>
+    stars: Vec<MadeStar>
+    name: str = MADE_CATALOGUE
+    first_nm: f64 = 336.0
+    step_nm: f64 = 4.0
+}
+
+pub fn xp_star(id: u64, ra_degrees: f64, dec_degrees: f64, thousandths: i64, flux: [f64]) -> Vec<u8> {
+    let peak = 0.0f64
+    for value in flux { peak = std.f64.max(peak, value) }
+    let height = (dec_degrees * 1_073_741_824.0 / 90.0).round()
+    let row = std.bytes.Bytes.new()
+    row.push_u64_le(id)
+    row.push_u32_le((ra_degrees * 4_294_967_296.0 / 360.0).round().to_u32())
+    row.push_u32_le((if height < 0.0 { height + 4_294_967_296.0 } else { height }).to_u32())
+    row.push_u16_le((if thousandths < 0 { thousandths + 65_536 } else { thousandths }).to_u16())
+    row.push_u16_le(0)
+    row.push_u32_le(peak.to_f32().to_bits())
+    for value in flux { row.push_byte((255.0 * (value / peak).sqrt()).round().to_u8()) }
+    row.view_of().to_vec()
+}
+
+pub fn xp_flux_of(star: MadeStar, nanometres: f64) -> f64 {
+    let place = (nanometres - 600.0) / 200.0
+    star.flux[20] * ((star.flux[40] / star.flux[0]).ln() / 2.0 * place + 0.15 * place * place).exp()
+}
+
+pub fn sealed(bytes: [u8]) -> Vec<u8> {
+    let end = bytes.len() - 32
+    let sum = std.crypto.sha256(bytes[0..end])
+    let whole = bytes[0..end].to_vec()
+    for byte in sum { whole.push(byte) }
+    whole
+}
+
+priv fn push_name(mut out: std.bytes.Bytes, name: str) {
+    let end = out.len() + 16
+    out.push_bytes(std.bytes.of_str(name))
+    out.resize(end, 0)
+}
+
+pub fn made_block(made: MadeCatalog, tile: u64, band: u64) -> Vec<u8> {
+    let mine: Vec<MadeStar> = []
+    for star in made.stars {
+        let thousandths = (star.magnitude * 1000.0).round()
+        let own: u64 = if thousandths < 13_000.0 { 0 } else if thousandths < 14_000.0 { 1 } else if thousandths <= 15_000.0 { 2 } else { 3 }
+        if own == band && tile_of_id(star.id, 5) == tile { mine.push(star.clone()) }
+    }
+    mine.sort_by { a, b => a.id.cmp(b.id) }
+    let block: Vec<u8> = []
+    for star in mine { block.append_move(xp_star(star.id, star.ra, star.dec, (star.magnitude * 1000.0).round().to_i64(), Vec.from_fn(172) { i => xp_flux_of(star, made.first_nm + made.step_nm * i.to_f64()) })) }
+    block
+}
+
+pub fn write_catalog(folder: str, made: MadeCatalog) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$folder/shards")?
+    let blocks: Vec<Vec<u8>> = []
+    for tile in made.tiles {
+        for band in 0u64..3 { blocks.push(made_block(made, tile, band)) }
+    }
+    let index = std.bytes.Bytes.new()
+    index.push_bytes(std.bytes.of_str("BFITSXI1"))
+    index.push_u32_le(1)
+    index.push_u16_le(2)
+    index.push_u16_le(5)
+    index.push_u32_le(12_288)
+    index.push_u32_le(3)
+    push_name(mut index, made.name)
+    index.resize(64, 0)
+    for tile in 0u64..12_288 {
+        let place = made.tiles.find_index({ one => one == tile })
+        for band in 0u64..3 {
+            if place is .Some(at) {
+                let block = blocks[at * 3 + band].view_of()
+                index.push_u32_le((block.len() / 196).to_u32())
+                index.push_u64_le(std.bytes.load_u64_le(std.crypto.sha256(block), 0))
+            } else {
+                index.push_u32_le(4_294_967_295)
+                index.push_u64_le(0)
+            }
+        }
+    }
+    index.resize(442_464, 0)
+    std.sys.Fs.write("$folder/index.bin", sealed(index.view_of()))?
+    let last: Option<u64> = .None
+    for tile in made.tiles {
+        let shard = tile / 64
+        if last == Option.Some(shard) { continue }
+        last = .Some(shard)
+        let head = std.bytes.Bytes.new()
+        let body: Vec<u8> = []
+        let counts: Vec<u32> = []
+        for own in shard * 64..(shard + 1) * 64 {
+            let place = made.tiles.find_index({ one => one == own })
+            for band in 0u64..3 {
+                if place is .Some(at) {
+                    counts.push((blocks[at * 3 + band].len() / 196).to_u32())
+                    body.append_move(blocks[at * 3 + band].clone())
+                } else { counts.push(4_294_967_295) }
+            }
+        }
+        head.push_bytes(std.bytes.of_str("BFITSXP1"))
+        for value in [1u32, 1024, 196] { head.push_u32_le(value) }
+        for value in [2u16, 5] { head.push_u16_le(value) }
+        head.push_u32_le(shard.to_u32())
+        for value in [3u16, 3] { head.push_u16_le(value) }
+        head.push_u32_le(made.first_nm.to_f32().to_bits())
+        head.push_u32_le(made.step_nm.to_f32().to_bits())
+        head.push_u32_le(172)
+        head.push_u32_le(1)
+        head.push_u64_le(body.len() / 196)
+        push_name(mut head, made.name)
+        for value in [60_536u16, 13_000, 14_000, 15_000] { head.push_u16_le(value) }
+        head.resize(96, 0)
+        for count in counts { head.push_u32_le(count) }
+        head.resize(1024, 0)
+        let file = sealed(head.view_of())
+        file.append_move(body)
+        std.sys.Fs.write("$folder/shards/${shard_name(shard)}", file)?
+    }
+}
+
+pub fn mirror_service(base: str, script: str) -> Config needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines: Vec<str> = [
+        "extra() { return 1; }",
+        "late() { case \"$$r\" in 0-*) return 1;; esac; [ $$n = 2 ] && touch \"$$base/stuck\"; [ -f \"$$base/stuck\" ]; }",
+        "n=0",
+        "serve() { n=$$((n + 1)); a=$${r%-*}; b=$${r#*-}; f=\"$$base/site/$${u#$MADE_MIRROR/}\"; printf '%s %s\\n' \"$$r\" \"$${u#$MADE_MIRROR/}\" >> \"$$base/pieces\"; extra && return; if [ ! -f \"$$f\" ]; then reply 404 text/html ''; exit 22; fi; tail -c +$$((a + 1)) \"$$f\" | head -c $$((b - a + 1)); reply 206 application/octet-stream '' \"bytes $$a-$$b/$$(wc -c < \"$$f\" | tr -d ' ')\"; }",
+        "site() { while [ $$# -gt 0 ]; do case \"$$1\" in --range) r=$$2; shift;; --url) u=$$2; shift; serve;; esac; shift; done; exit 0; }",
+        script.clone(),
+        "case \"$$*\" in *g-vo*) printf x >> \"$$base/gavo\"; table \"$$base/table.fits\";; *) site \"$$@\";; esac",
+    ]
+    let config = fake_service(base, std.text.join(lines, "\n"))?
+    Config { providers: [.Local, .Mirror, .Gavo], gaia_mirror: MADE_MIRROR, ..config }
+}
+
+pub fn pieces_asked(base: str) -> Vec<str> needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read("$base/pieces")
+    let asked: Vec<str> = []
+    let .Ok(bytes) = read else { return asked }
+    let text = bytes.to_str() ?? ""
+    for line in text.split("\n") {
+        if !line.is_empty() { asked.push(line.clone()) }
+    }
+    asked
 }

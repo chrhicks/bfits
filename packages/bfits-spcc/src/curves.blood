@@ -167,7 +167,7 @@ priv fn curve_entry(item: std.json.Value, file: str) -> Option<CurveEntry> {
     })
 }
 
-pub fn read_curves(folder: str) -> CurveFolder needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+pub fn read_curves(folder: str, workers: u64) -> CurveFolder needs { std.sys.Fs, std.tasks.Tasks } fails { Refusal, std.sys.IoError } {
     let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(folder))
     if !(found is .Ok(info) && info.kind is .Dir) { fail Refusal { reason: "the curve folder $folder does not exist. Give it with --spcc-db, or set $CURVES_VARIABLE" } }
     let paths: Vec<str> = []
@@ -176,24 +176,20 @@ pub fn read_curves(folder: str) -> CurveFolder needs { std.sys.Fs } fails { Refu
     }
     std.slice.sort(mut paths)
     let curves = CurveFolder { entries: [], unreadable_files: 0 }
-    for path in paths {
-        let file = std.path.file_name(path) ?? ""
-        let read = try entries_in(path, file)
-        match read {
-            .Ok(entries) => { for entry in entries { curves.entries.push(entry.clone()) } },
-            .Err(_) => { curves.unreadable_files += 1 },
+    let files = std.tasks.for_n_bounded(paths.len(), std.num.max(workers, 1)) { i => entries_in(paths[i]) }
+    for file in files {
+        match file {
+            .Some(entries) => { for entry in entries { curves.entries.push(entry.clone()) } },
+            .None => { curves.unreadable_files += 1 },
         }
     }
     if curves.entries.is_empty() { fail Refusal { reason: "the curve folder $folder holds no curves. Give another with --spcc-db, or set $CURVES_VARIABLE" } }
     curves
 }
 
-@derive(Copy)
-struct FileFault {}
-
-priv fn entries_in(path: str, file: str) -> Vec<CurveEntry> needs { std.sys.Fs } fails { FileFault } {
-    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail FileFault {} }
-    curve_entries(bytes, file) catch { std.json.Bad { .. } => fail FileFault {} }
+priv fn entries_in(path: str) -> Option<Vec<CurveEntry>> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(curve_entries(bytes, std.path.file_name(path) ?? "") catch { std.json.Bad { .. } => return .None })
 }
 
 priv fn is_hidden(path: str, folder: str) -> bool { path.starts_with(folder) && path[folder.len()..].contains("/.") }

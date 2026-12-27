@@ -21,7 +21,7 @@ test "spcc is listed with its options" {
         }
         let help = say("", "--help")?
         assert help.code == 0
-        for option in ["--sensor", "--sensor-type", "--filter", "--red-filter", "--green-filter", "--blue-filter", "--narrowband", "--wb-ref", "--bg-neutralize", "--no-bg-neutralize", "--spcc-db", "--gaia-cache", "--offline", "--network-timeout", "--min-stars", "--solve", "--catalog", "--json", "--preview", "--overwrite", "--threads", "--list-sensors", "--list-filters", "--list-wb-refs", "--out", "--hdu", "--no-trim"] { assert help.out.contains(option) }
+        for option in ["--sensor", "--sensor-type", "--filter", "--red-filter", "--green-filter", "--blue-filter", "--narrowband", "--wb-ref", "--bg-neutralize", "--no-bg-neutralize", "--spcc-db", "--gaia-cache", "--gaia-catalog", "--gaia-mirror", "--gaia-source", "--offline", "--network-timeout", "--min-stars", "--solve", "--catalog", "--json", "--preview", "--overwrite", "--threads", "--list-sensors", "--list-filters", "--list-wb-refs", "--out", "--hdu", "--no-trim"] { assert help.out.contains(option) }
     }
 }
 
@@ -100,5 +100,24 @@ test "a narrow stack with few stars is calibrated with a warning, unless more st
         assert asked.code == 3 && asked.err.contains("20 are needed")
         assert say(root, "$ASKED --out @bad.fits --min-stars 3")?.code == 2
         assert bfits_spcc.files_in(root) == ["cache", "curves", "few.fits", "in.fits"]
+    }
+}
+
+test "a local star catalogue takes the place of the star cache" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("bfits-spcc")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        let shot = bfits_spcc.Shot {}
+        let stars = bfits_spcc.write_scene(root, shot)?
+        std.sys.Fs.remove_tree("$root/cache")?
+        bfits_spcc.write_catalog("$root/stars", bfits_spcc.MadeCatalog { tiles: bfits_spcc.tiles_of(bfits_spcc.shot_map(shot)?, bfits_spcc.Config {}), stars })?
+        assert say(root, "$ASKED --out @none.fits")?.code == 1
+        let near = say(root, "$ASKED --out @out.fits --json - --gaia-catalog @stars --gaia-source local")?
+        assert near.code == 0
+        let report = bfits_spcc.report_in(near.out)?
+        assert report.get("gaia")?.get("source")?.as_str() == Option.Some("gaia-xp-local") && report.get("settings")?.get("gaiaSource")?.as_str() == Option.Some("local")
+        assert say(root, "$ASKED --out @bad.fits --gaia-source mirror")?.code == 2 && say(root, "$ASKED --out @bad.fits --gaia-mirror http://stars.example")?.code == 2
+        assert bfits_spcc.files_in(root) == ["curves", "in.fits", "out.fits", "stars"]
     }
 }

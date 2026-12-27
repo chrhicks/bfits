@@ -1,5 +1,6 @@
 namespace bfits_spcc
 
+const NOT_CACHED: str = "sky tiles are not in the star cache"
 const MILLISECONDS_PER_SECOND: u64 = 1000
 const NANOSECONDS_PER_MILLISECOND_WHOLE: u64 = 1_000_000
 const BYTES_PER_MEGABYTE: f64 = 1_000_000.0
@@ -13,6 +14,9 @@ struct Shortfall {
 
 pub struct Haul {
     provider: Provider
+    catalogue: Option<str>
+    grid: Grid
+    failed: Vec<Provider>
     fallback_reason: Option<str>
     tiles: u64
     bands: u64
@@ -24,6 +28,7 @@ pub struct Haul {
     faint_bands: u64
     network_ends_ns: Option<u64>
     is_cache_writable: bool
+    swept: Vec<str>
     in_picture: u64
     list: StarList
 }
@@ -32,7 +37,56 @@ pub struct StarSource {
     cache: str
     is_offline: bool
     kept: Vec<KeptFile>
+    catalog: Option<Catalog> = Option.None
+    choice: SourceChoice = SourceChoice.Auto
+    unsuited: Vec<Provider> = []
 }
+
+pub fn StarSource.providers(source: StarSource, config: Config) -> Vec<Provider> {
+    let providers: Vec<Provider> = []
+    for provider in config.providers {
+        if source.choice.only() is .Some(only) && only != provider || source.unsuited.contains(provider) { continue }
+        if provider is .Local && source.catalog.is_none() || provider is .Mirror && config.gaia_mirror.is_empty() { continue }
+        providers.push(provider)
+    }
+    providers
+}
+
+@derive(Copy)
+struct Stage {
+    provider: Provider
+    is_online: bool
+}
+
+priv fn stages_for(providers: [Provider], is_offline: bool) -> Vec<Stage> {
+    let stages: Vec<Stage> = []
+    for provider in providers {
+        if provider is .Local { stages.push(Stage { provider, is_online: false }) }
+        if provider is .Mirror {
+            stages.push(Stage { provider, is_online: false })
+            stages.push(Stage { provider, is_online: true })
+        }
+    }
+    for is_online in [false, true] {
+        for provider in providers {
+            if provider.keeps_tables() { stages.push(Stage { provider, is_online }) }
+        }
+    }
+    if is_offline { stages.retain { stage => !stage.is_online } }
+    stages
+}
+
+struct Found {
+    tiles: Vec<TileRows>
+    is_cache_read: bool
+}
+
+struct Progress {
+    haul: Haul
+    found: Found
+}
+
+priv fn new_progress(provider: Provider, tiles: u64) -> Progress { Progress { haul: Haul { provider, catalogue: .None, grid: provider.grid(), failed: [], fallback_reason: .None, tiles, bands: 0, requests: 0, from_cache: 0, fetched: 0, bytes_fetched: 0, magnitude_limit: 0.0, faint_bands: 0, network_ends_ns: .None, is_cache_writable: true, swept: [], in_picture: 0, list: StarList { stars: [], dropped: 0 } }, found: Found { tiles: [], is_cache_read: false } } }
 
 struct ShelfTile {
     tile: u64
@@ -46,117 +100,206 @@ struct Trip {
     bytes: u64
     chunks: Vec<MirrorChunk>
     shelf: Vec<ShelfTile>
+    atlas: Option<Atlas> = Option.None
+    has_renewed: bool = false
 }
 
 priv fn tell(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$PROGRAM_NAME: $text") }
 
-priv fn first_share_ns(config: Config) -> u64 { std.num.min(config.first_provider_seconds * NANOSECONDS_PER_SECOND, config.network_seconds * NANOSECONDS_PER_SECOND / config.first_provider_share) }
+priv fn share_ns(provider: Provider, config: Config) -> u64 {
+    let seconds = if provider is .Mirror { config.gaia_mirror_seconds } else { config.first_provider_seconds }
+    std.num.min(seconds * NANOSECONDS_PER_SECOND, config.network_seconds * NANOSECONDS_PER_SECOND / config.first_provider_share)
+}
 
 pub fn gather_stars(map: SkyMap, source: StarSource, config: Config) -> Haul needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { NetworkFault, Refusal } {
     let tiles = tiles_of(map, config)
+    let providers = source.providers(config)
     if !source.is_offline {
-        for provider in config.providers { guard_tiles(source.cache, provider, tiles, source.kept, config)? }
+        for provider in providers { guard_tiles(source.cache, provider, tiles, source.kept, config)? }
     }
     let trip = Trip { is_allowed: false, ends_ns: 0, requests: 0, bytes: 0, chunks: [], shelf: [] }
+    let progresses: Vec<Progress> = []
+    for provider in providers { progresses.push(new_progress(provider, tiles.len())) }
+    let stages = stages_for(providers, source.is_offline)
     let fewest = tiles.len()
-    for provider in config.providers {
-        return gather_from(map, tiles, provider, source, mut trip, config) catch {
-            Shortfall { left, .. } => {
-                fewest = std.num.min(fewest, left)
-                continue
-            },
-            Refusal { reason } => fail Refusal { reason },
-        }
-    }
-    if source.is_offline { fail NetworkFault { reason: "$fewest of ${tiles.len()} sky tiles are not in the star cache, and --offline forbids fetching them" } }
-    let started = std.sys.Clock.now()
-    let last_end = started + config.network_seconds * NANOSECONDS_PER_SECOND
-    let reasons: Vec<str> = []
     let left = tiles.len()
-    trip.is_allowed = true
-    for i in 0..config.providers.len() {
-        let provider = config.providers[i]
-        let is_last = i + 1 == config.providers.len()
-        trip.ends_ns = if is_last { last_end } else { std.num.min(last_end, std.sys.Clock.now() + first_share_ns(config)) }
-        let haul = gather_from(map, tiles, provider, source, mut trip, config) catch {
+    let reasons: Vec<str> = []
+    let untold = ""
+    let failed: Vec<Provider> = []
+    let last_end: Option<u64> = .None
+    for at in 0..stages.len() {
+        let stage = stages[at]
+        let host = stage.provider.host(config)
+        if stage.is_online {
+            let now = std.sys.Clock.now()
+            let end = last_end ?? (now + config.network_seconds * NANOSECONDS_PER_SECOND)
+            last_end = .Some(end)
+            trip.ends_ns = if at + 1 == stages.len() { end } else { std.num.min(end, now + share_ns(stage.provider, config)) }
+            if !untold.is_empty() { tell("$untold. Getting the star spectra from $host instead") }
+            untold = ""
+        }
+        trip.is_allowed = stage.is_online
+        let place = progresses.find_index({ one => one.haul.provider == stage.provider }) ?? 0
+        gather_from(map, tiles, source, mut progresses[place], mut trip, config) catch {
             Shortfall { reason, left: missing } => {
-                left = missing
-                if !reasons.contains(reason) { reasons.push(reason.clone()) }
-                if !is_last { tell("$reason. Getting the star spectra from ${config.providers[i + 1].host(config)} instead") }
+                if stage.is_online || stage.provider is .Local {
+                    left = missing
+                    untold = reason.clone()
+                    if !reasons.contains(reason) { reasons.push(reason.clone()) }
+                }
+                if stage.is_online { failed.push(stage.provider) } else if !(stage.provider is .Local) { fewest = std.num.min(fewest, missing) }
                 continue
             },
             Refusal { reason } => fail Refusal { reason },
         }
-        haul.network_ends_ns = .Some(last_end)
+        let haul = (progresses.swap_remove(place) catch { std.NotFound { .. } => continue }).haul
+        haul.requests = trip.requests
+        haul.bytes_fetched = trip.bytes
+        haul.failed = failed
+        haul.network_ends_ns = last_end
         if !reasons.is_empty() { haul.fallback_reason = .Some(std.text.join(reasons, ". ")) }
-        tell("got star spectra from ${provider.host(config)}: ${tiles.len()} sky tiles, ${haul.bands} brightness bands, ${haul.requests} requests, ${std.text.fmt_f64_fixed(haul.bytes_fetched.to_f64() / BYTES_PER_MEGABYTE, 1)} MB")
+        if stage.is_online { tell("got star spectra from $host: ${tiles.len()} sky tiles, ${haul.bands} brightness bands, ${haul.requests} requests, ${std.text.fmt_f64_fixed(haul.bytes_fetched.to_f64() / BYTES_PER_MEGABYTE, 1)} MB") }
         return haul
     }
-    fail NetworkFault { reason: "${std.text.join(reasons, ". ")}. $left sky tiles are still missing. Tiles that arrived are kept, so a later run goes on from there" }
+    let known = if reasons.is_empty() { "" } else { "${std.text.join(reasons, ". ")}. " }
+    if source.choice is .Local { fail NetworkFault { reason: "${std.text.join(reasons, ". ")}, and --gaia-source local allows no other source" } }
+    if source.is_offline { fail NetworkFault { reason: "$known$fewest of ${tiles.len()} sky tiles are not in the star cache, and --offline forbids fetching them" } }
+    fail NetworkFault { reason: "$known$left sky tiles are still missing. Tiles that arrived are kept, so a later run goes on from there" }
 }
 
-priv fn gather_from(map: SkyMap, tiles: [u64], provider: Provider, source: StarSource, mut trip: Trip, config: Config) -> Haul needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Shortfall, Refusal } {
-    let haul = Haul { provider, fallback_reason: .None, tiles: tiles.len(), bands: 0, requests: 0, from_cache: 0, fetched: 0, bytes_fetched: 0, magnitude_limit: 0.0, faint_bands: 0, network_ends_ns: .None, is_cache_writable: true, in_picture: 0, list: StarList { stars: [], dropped: 0 } }
-    for index in 0..config.band_edges_magnitude.len() {
-        gather_band(tiles, band_at(index, config), provider, source, mut haul, mut trip, config)?
-        haul.in_picture = count_inside(map, haul.list.stars, config)
-        if haul.in_picture >= config.target_stars { break }
+priv fn gather_from(map: SkyMap, tiles: [u64], source: StarSource, mut progress: Progress, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Shortfall, Refusal } {
+    while progress.haul.bands < config.band_edges_magnitude.len() {
+        gather_band(tiles, band_at(progress.haul.bands, config), progress.haul.provider, source, mut progress.haul, mut progress.found, mut trip, config) catch {
+            Stale { reason } => {
+                if trip.has_renewed { fail Shortfall { reason, left: tiles.len() } }
+                trip.has_renewed = true
+                tell("$reason. Getting its index again")
+                let swept = progress.haul.swept.clone()
+                let is_cache_writable = progress.haul.is_cache_writable
+                progress = new_progress(.Mirror, tiles.len())
+                progress.haul.swept = swept
+                progress.haul.is_cache_writable = is_cache_writable
+                trip.atlas = .Some(fetch_atlas(tiles, source, mut progress.haul, mut trip, config)?)
+                continue
+            },
+            Shortfall { reason, left } => fail Shortfall { reason, left },
+            Refusal { reason } => fail Refusal { reason },
+        }
+        progress.haul.in_picture = count_inside(map, progress.haul.list.stars, config)
+        if progress.haul.in_picture >= config.target_stars { break }
     }
-    haul.requests = trip.requests
-    haul.bytes_fetched = trip.bytes
-    haul.list.stars.sort_by { a, b => a.id.cmp(b.id) }
-    haul
+    progress.haul.list.stars.sort_by { a, b => a.id.cmp(b.id) }
 }
 
-priv fn gather_band(tiles: [u64], band: Band, provider: Provider, source: StarSource, mut haul: Haul, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Shortfall, Refusal } {
-    let known: Vec<TileRows> = []
-    let missing: Vec<u64> = []
-    for tile in tiles {
-        if provider is .Zenodo && trip.shelf.find_index({ one => one.tile == tile }) is .Some(at) {
-            haul.fetched += 1
-            known.push(TileRows { tile, rows: trip.shelf[at].bands[band.index].clone() })
-            continue
-        }
-        match read_tile(source.cache, provider, tile, band, config) {
-            .Some(rows) => {
-                haul.from_cache += 1
-                known.push(TileRows { tile, rows: rows.clone() })
-            },
-            .None => missing.push(tile),
-        }
+priv fn gather_band(tiles: [u64], band: Band, provider: Provider, source: StarSource, mut haul: Haul, mut found: Found, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Shortfall, Refusal, Stale } {
+    match provider {
+        .Local => take_local(tiles, band, source, mut haul, mut found, config)?,
+        .Mirror => take_blocks(tiles, band, source, mut haul, mut found, mut trip, config)?,
+        .Gavo | .Zenodo => take_tables(tiles, band, provider, source, mut haul, mut found, mut trip, config)?,
     }
-    if !missing.is_empty() {
-        if !trip.is_allowed { fail Shortfall { reason: "sky tiles are not in the star cache", left: missing.len() } }
-        match provider {
-            .Gavo => {
-                tell("getting star spectra from ${provider.host(config)}: ${missing.len()} sky tiles, magnitude ${bfits_bg.number_text(band.low)} to ${bfits_bg.number_text(band.high)}")
-                fetch_tiles(missing, band, source, mut known, mut haul, mut trip, config)?
-            },
-            .Zenodo => {
-                tell("getting star spectra from ${provider.host(config)}: ${missing.len()} sky tiles, all brightness bands")
-                fetch_pieces(missing, band, source, mut known, mut haul, mut trip, config)?
-            },
-        }
+    found.tiles.sort_by { a, b => a.tile.cmp(b.tile) }
+    for one in found.tiles {
+        if provider.keeps_tables() { read_stars(one.rows, mut haul.list) } else { read_block(one.rows, haul.grid, mut haul.list) }
     }
-    known.sort_by { a, b => a.tile.cmp(b.tile) }
-    for one in known { read_stars(one.rows, mut haul.list) }
+    found = Found { tiles: [], is_cache_read: false }
     haul.bands += 1
     haul.magnitude_limit = band.high
+}
+
+priv fn take_local(tiles: [u64], band: Band, source: StarSource, mut haul: Haul, mut found: Found, config: Config) needs { std.sys.Fs } fails { Shortfall, Refusal } {
+    let .Some(catalog) = source.catalog else { fail Shortfall { reason: "no local star catalogue is given", left: tiles.len() } }
+    let absent = catalog.index.absent_of(tiles)
+    if absent > 0 { fail Shortfall { reason: absent_text(catalog.index, tiles, "the local star catalogue"), left: absent } }
+    let read = catalog.read_tiles(tiles, band, config)?
+    haul.grid = read.grid ?? haul.grid
+    haul.catalogue = .Some(catalog.index.name.clone())
+    found.tiles = read.tiles
+}
+
+priv fn take_blocks(tiles: [u64], band: Band, source: StarSource, mut haul: Haul, mut found: Found, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { Shortfall, Refusal, Stale } {
+    if trip.atlas.is_none() { trip.atlas = if trip.is_allowed { Option.Some(fetch_atlas(tiles, source, mut haul, mut trip, config)?) } else { cached_atlas(source.cache, config) } }
+    let .Some(atlas) = trip.atlas.clone() else { fail Shortfall { reason: NOT_CACHED, left: tiles.len() } }
+    let absent = atlas.index.absent_of(tiles)
+    if absent > 0 {
+        let reason = absent_text(atlas.index, tiles, "the star catalogue of ${Provider.Mirror.host(config)}")
+        if trip.is_allowed && !atlas.is_fresh { fail Stale { reason } }
+        fail Shortfall { reason, left: absent }
+    }
+    haul.grid = atlas.grid
+    haul.catalogue = .Some(atlas.index.name.clone())
+    if !found.is_cache_read {
+        for tile in tiles {
+            if atlas.index.stars_of(tile, band.index) == 0 { found.tiles.push(TileRows { tile, rows: [] }) } else if read_cached_block(source.cache, atlas.index, tile, band, config) is .Some(rows) {
+                haul.from_cache += 1
+                found.tiles.push(TileRows { tile, rows })
+            }
+        }
+        found.is_cache_read = true
+    }
+    let missing = found.missing_of(tiles)
+    if missing.is_empty() { return }
+    if !trip.is_allowed { fail Shortfall { reason: NOT_CACHED, left: missing.len() } }
+    tell("getting star spectra from ${Provider.Mirror.host(config)}: ${missing.len()} sky tiles, magnitude ${bfits_bg.number_text(band.low)} to ${bfits_bg.number_text(band.high)}")
+    fetch_blocks(missing, band, source, atlas, mut found.tiles, mut haul, mut trip, config)?
+}
+
+priv fn Found.missing_of(found: Found, tiles: [u64]) -> Vec<u64> {
+    let known: Vec<u64> = []
+    for one in found.tiles { known.push(one.tile) }
+    std.slice.sort_u64(mut known)
+    let missing: Vec<u64> = []
+    let at: u64 = 0
+    for tile in tiles {
+        while at < known.len() && known[at] < tile { at += 1 }
+        if at == known.len() || known[at] != tile { missing.push(tile) }
+    }
+    missing
+}
+
+priv fn take_tables(tiles: [u64], band: Band, provider: Provider, source: StarSource, mut haul: Haul, mut found: Found, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Shortfall, Refusal } {
+    if !found.is_cache_read {
+        for tile in tiles {
+            if provider is .Zenodo && trip.shelf.find_index({ one => one.tile == tile }) is .Some(at) {
+                haul.fetched += 1
+                found.tiles.push(TileRows { tile, rows: trip.shelf[at].bands[band.index].clone() })
+                continue
+            }
+            if read_tile(source.cache, provider, tile, band, config) is .Some(rows) {
+                haul.from_cache += 1
+                found.tiles.push(TileRows { tile, rows })
+            }
+        }
+        found.is_cache_read = true
+    }
+    let missing = found.missing_of(tiles)
+    if missing.is_empty() { return }
+    if !trip.is_allowed { fail Shortfall { reason: NOT_CACHED, left: missing.len() } }
+    let host = provider.host(config)
+    if provider is .Zenodo {
+        tell("getting star spectra from $host: ${missing.len()} sky tiles, all brightness bands")
+        fetch_pieces(missing, band, source, mut found.tiles, mut haul, mut trip, config)?
+        return
+    }
+    tell("getting star spectra from $host: ${missing.len()} sky tiles, magnitude ${bfits_bg.number_text(band.low)} to ${bfits_bg.number_text(band.high)}")
+    fetch_tiles(missing, band, source, mut found.tiles, mut haul, mut trip, config)?
 }
 
 pub fn Haul.can_go_fainter(haul: Haul, config: Config) -> bool { haul.bands >= config.band_edges_magnitude.len() && haul.bands < band_total(config) }
 
 pub fn gather_fainter(map: SkyMap, source: StarSource, mut haul: Haul, is_needed: bool, config: Config) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Refusal } {
+    if source.choice.only() is .Some(only) && only != config.faint_provider { return .Some("--gaia-source ${source.choice.label()} allows no other source") }
+    if source.unsuited.contains(config.faint_provider) { return .Some("the spectra of ${config.faint_provider.host(config)} don't cover this sensor and filter") }
     let band = band_at(haul.bands, config)
     let host = config.faint_provider.host(config)
     let now = std.sys.Clock.now()
     let last_end = haul.network_ends_ns ?? (now + config.network_seconds * NANOSECONDS_PER_SECOND)
-    let ends_ns = if is_needed { last_end } else { std.num.min(last_end, now + first_share_ns(config)) }
-    let has_failed = haul.provider != config.faint_provider && haul.fallback_reason.is_some()
+    let ends_ns = if is_needed { last_end } else { std.num.min(last_end, now + share_ns(config.faint_provider, config)) }
+    let has_failed = haul.failed.contains(config.faint_provider)
     let trip = Trip { is_allowed: !source.is_offline && !has_failed, ends_ns, requests: 0, bytes: 0, chunks: [], shelf: [] }
     let fault: Option<str> = .None
-    gather_band(tiles_of(map, config), band, config.faint_provider, source, mut haul, mut trip, config) catch {
-        Shortfall { reason, .. } => { fault = .Some(if source.is_offline { "they are not in the star cache, and --offline forbids fetching them" } else if has_failed { "only $host has them, and it just failed" } else { reason.clone() }) },
+    let found = Found { tiles: [], is_cache_read: false }
+    gather_band(tiles_of(map, config), band, config.faint_provider, source, mut haul, mut found, mut trip, config) catch {
+        Shortfall { reason, .. } | Stale { reason } => { fault = .Some(if source.is_offline { "they are not in the star cache, and --offline forbids fetching them" } else if has_failed { "only $host has them, and it just failed" } else { reason.clone() }) },
         Refusal { reason } => fail Refusal { reason },
     }
     haul.requests += trip.requests
@@ -164,9 +307,16 @@ pub fn gather_fainter(map: SkyMap, source: StarSource, mut haul: Haul, is_needed
     if trip.requests > 0 { haul.network_ends_ns = .Some(last_end) }
     if fault.is_some() { return fault }
     haul.faint_bands += 1
+    haul.list.stars = each_star_once(haul.list.stars)
     haul.in_picture = count_inside(map, haul.list.stars, config)
-    haul.list.stars.sort_by { a, b => a.id.cmp(b.id) }
     .None
+}
+
+pub fn each_star_once(stars: [SpectrumStar]) -> Vec<SpectrumStar> {
+    let single = stars.to_vec()
+    single.sort_by { a, b => if a.id == b.id { b.grid.points.cmp(a.grid.points) } else { a.id.cmp(b.id) } }
+    single.dedup_by { a, b => a.id == b.id }
+    single
 }
 
 priv fn count_inside(map: SkyMap, stars: [SpectrumStar], config: Config) -> u64 {
@@ -258,7 +408,7 @@ priv fn take_table(file: [u8], group: [u64], band: Band, source: StarSource, mut
             trip.bytes += file.len()
             for one in split.tiles {
                 haul.fetched += 1
-                if haul.is_cache_writable { haul.is_cache_writable = store_tile(source.cache, .Gavo, one.tile, band, one.rows, source.kept, config)? }
+                if haul.is_cache_writable { haul.is_cache_writable = store_tile(source.cache, .Gavo, one.tile, band, one.rows, source.kept, mut haul.swept, config)? }
                 known.push(one.clone())
             }
             .Done
@@ -347,7 +497,7 @@ priv fn fetch_pieces(missing: [u64], band: Band, source: StarSource, mut known: 
             }
             let bands = rows_from_mirror(records, tile, owners[i], config) catch { TableFault { reason } => fail unusable(reason, left, config) }
             for index in 0..bands.len() {
-                if haul.is_cache_writable { haul.is_cache_writable = store_tile(source.cache, .Zenodo, tile, band_at(index, config), bands[index], source.kept, config)? }
+                if haul.is_cache_writable { haul.is_cache_writable = store_tile(source.cache, .Zenodo, tile, band_at(index, config), bands[index], source.kept, mut haul.swept, config)? }
             }
             haul.fetched += 1
             known.push(TileRows { tile, rows: bands[band.index].clone() })

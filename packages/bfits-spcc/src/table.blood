@@ -1,6 +1,7 @@
 namespace bfits_spcc
 
 pub const STAR_BYTES: u64 = 356
+pub const SPECTRUM_POINTS: u64 = 41
 const FLUX_AT: u64 = 28
 const FLUX_UNIT: str = "W.m**-2.nm**-1"
 const COLUMN_NAMES: [str; 6] = ["source_id", "ra", "dec", "phot_g_mean_mag", "flux", "flux_error"]
@@ -33,6 +34,7 @@ pub struct SpectrumStar {
     place: bfits_solve.SkyPoint
     magnitude: f64
     flux: Vec<f64>
+    grid: Grid
 }
 
 @derive(Copy)
@@ -138,7 +140,7 @@ pub fn read_stars(rows: [u8], mut list: StarList) {
             list.dropped += 1
             continue
         }
-        list.stars.push(SpectrumStar { id: id_at(rows, row), place: bfits_solve.SkyPoint { ra: ra * bfits_solve.DEGREE, dec: dec * bfits_solve.DEGREE }, magnitude: magnitude_at(rows, row), flux })
+        list.stars.push(SpectrumStar { id: id_at(rows, row), place: bfits_solve.SkyPoint { ra: ra * bfits_solve.DEGREE, dec: dec * bfits_solve.DEGREE }, magnitude: magnitude_at(rows, row), flux, grid: TABLE_GRID })
     }
 }
 

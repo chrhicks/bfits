@@ -2,31 +2,40 @@ namespace bfits_spcc
 
 const CACHE_FORMAT: u64 = 1
 const CACHE_HEAD_BLOCKS: u64 = 8
+const TABLE_ENDING: str = ".fits"
+const TILE_DIGITS: u64 = 5
 const TEMPORARY_MARK: str = ".blood-tmp-"
 const NANOSECONDS_PER_HOUR: i64 = 3_600_000_000_000
 
-pub fn cache_folders(cache: str, config: Config) -> Vec<str> {
-    let folders: Vec<str> = [cache.clone(), "$cache/v$CACHE_FORMAT"]
+pub fn cache_folders(cache: str, config: Config) -> Vec<str> needs { std.sys.Fs } {
+    let folders: Vec<str> = [cache.clone(), "$cache/v$CACHE_FORMAT", mirrors_folder(cache)]
+    folders.append_move(block_folders(cache, config))
     for provider in config.providers {
+        if !provider.keeps_tables() { continue }
         folders.push("$cache/v$CACHE_FORMAT/${provider.folder()}")
         folders.push(tile_folder(cache, provider, config.tile_level))
     }
     folders
 }
 
-pub fn tile_folders(cache: str, config: Config) -> Vec<str> {
-    let folders: Vec<str> = []
-    for provider in config.providers { folders.push(tile_folder(cache, provider, config.tile_level)) }
+pub fn tile_folders(cache: str, config: Config) -> Vec<str> needs { std.sys.Fs } {
+    let folders = block_folders(cache, config)
+    for provider in config.providers {
+        if !provider.keeps_tables() { continue }
+        folders.push(tile_folder(cache, provider, config.tile_level))
+    }
     folders
 }
 
 pub fn tile_folder(cache: str, provider: Provider, level: u64) -> str { "$cache/v$CACHE_FORMAT/${provider.folder()}/L$level" }
 
-pub fn tile_name(tile: u64, band: Band) -> str {
+pub fn tile_name(tile: u64, band: Band) -> str { "${tile_stem(tile, band)}$TABLE_ENDING" }
+
+pub fn tile_stem(tile: u64, band: Band) -> str {
     let digits = "$tile"
     let padded = ""
-    for _ in digits.len()..5 { padded.push("0") }
-    "$padded$digits-g${bfits_bg.number_text(band.high)}.fits"
+    for _ in digits.len()..TILE_DIGITS { padded.push("0") }
+    "$padded$digits-g${bfits_bg.number_text(band.high)}"
 }
 
 struct TileCard {
@@ -43,8 +52,8 @@ priv fn tile_cards(provider: Provider, tile: u64, band: Band, rows: u64, sum: st
         TileCard { name: "XPGMIN", value: .Number(bfits_bg.number_text(band.low)) },
         TileCard { name: "XPGMAX", value: .Number(bfits_bg.number_text(band.high)) },
         TileCard { name: "XPROWS", value: .Number("$rows") },
-        TileCard { name: "XPWAVE0", value: .Number(bfits_bg.number_text(SPECTRUM_FIRST_NM)) },
-        TileCard { name: "XPSTEP", value: .Number(bfits_bg.number_text(SPECTRUM_STEP_NM)) },
+        TileCard { name: "XPWAVE0", value: .Number(bfits_bg.number_text(TABLE_GRID.first_nm)) },
+        TileCard { name: "XPSTEP", value: .Number(bfits_bg.number_text(TABLE_GRID.step_nm)) },
         TileCard { name: "XPCOUNT", value: .Number("$SPECTRUM_POINTS") },
         TileCard { name: "XPSHA256", value: .Text(sum.clone()) },
     ]
@@ -92,13 +101,22 @@ pub fn read_tile(cache: str, provider: Provider, tile: u64, band: Band, config: 
 }
 
 pub fn guard_tiles(cache: str, provider: Provider, tiles: [u64], kept: [KeptFile], config: Config) needs { std.sys.Fs } fails { Refusal } {
-    let folder = tile_folder(cache, provider, config.tile_level)
+    if provider is .Local { return }
+    if provider is .Mirror {
+        for name in [XP_INDEX_NAME, ATLAS_HEAD_NAME] { guard_file(mirror_folder(cache, config), name, kept)? }
+    }
+    let folder = if provider is .Mirror { block_folder(cache, config) } else { tile_folder(cache, provider, config.tile_level) }
     for tile in tiles {
-        for index in 0..band_total(config) {
-            let checked = try kept_in_place_of(folder, tile_name(tile, band_at(index, config)), kept)
-            if checked is .Ok(.Some(label)) { fail kept_refusal(label) }
+        for index in 0..(if provider is .Mirror { config.band_edges_magnitude.len() } else { band_total(config) }) {
+            let band = band_at(index, config)
+            guard_file(folder, if provider is .Mirror { block_name(tile, band) } else { tile_name(tile, band) }, kept)?
         }
     }
+}
+
+priv fn guard_file(folder: str, name: str, kept: [KeptFile]) needs { std.sys.Fs } fails { Refusal } {
+    let checked = try kept_in_place_of(folder, name, kept)
+    if checked is .Ok(.Some(label)) { fail kept_refusal(label) }
 }
 
 priv fn kept_refusal(label: str) -> Refusal { Refusal { reason: "$label is where the star cache keeps its own files. It is never replaced or removed. Move it, or use another --gaia-cache folder" } }
@@ -112,31 +130,46 @@ priv fn kept_in_place_of(folder: str, name: str, kept: [KeptFile]) -> Option<str
     .None
 }
 
-pub fn store_tile(cache: str, provider: Provider, tile: u64, band: Band, rows: [u8], kept: [KeptFile], config: Config) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
-    let folder = tile_folder(cache, provider, config.tile_level)
-    let name = tile_name(tile, band)
-    write_tile(folder, name, tile_file(provider, tile, band, rows, config).view_of(), kept, config) catch {
+pub fn store_tile(cache: str, provider: Provider, tile: u64, band: Band, rows: [u8], kept: [KeptFile], mut swept: Vec<str>, config: Config) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Refusal } { store_file(tile_folder(cache, provider, config.tile_level), tile_name(tile, band), tile_file(provider, tile, band, rows, config).view_of(), kept, mut swept, config)? }
+
+pub fn store_file(folder: str, name: str, bytes: [u8], kept: [KeptFile], mut swept: Vec<str>, config: Config) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
+    write_file(folder, name, bytes, kept, mut swept, config) catch {
         std.sys.IoError { .. } => return false,
         Refusal { reason } => fail Refusal { reason },
     }
     true
 }
 
-priv fn write_tile(folder: str, name: str, bytes: [u8], kept: [KeptFile], config: Config) needs { std.sys.Fs, std.sys.Clock } fails { Refusal, std.sys.IoError } {
+priv fn write_file(folder: str, name: str, bytes: [u8], kept: [KeptFile], mut swept: Vec<str>, config: Config) needs { std.sys.Fs, std.sys.Clock } fails { Refusal, std.sys.IoError } {
     std.sys.Fs.make_dir_all(folder)?
     if kept_in_place_of(folder, name, kept)? is .Some(label) { fail kept_refusal(label) }
-    remove_leftovers(folder, name, kept, config)
+    if !swept.contains(folder) {
+        remove_leftovers(folder, kept, config)
+        swept.push(folder.clone())
+    }
     std.sys.Fs.write_durable("$folder/$name", bytes, .Stable)?
 }
 
 priv fn temporary_start(name: str) -> str { ".$name$TEMPORARY_MARK" }
 
-pub fn remove_leftovers(folder: str, name: str, kept: [KeptFile], config: Config) needs { std.sys.Fs, std.sys.Clock } {
+priv fn is_leftover(name: str) -> bool {
+    let mark = name.find(TEMPORARY_MARK) catch { std.NotFound { .. } => return false }
+    if !name.starts_with(".") || mark == 0 { return false }
+    let stem = name[1..mark]
+    if stem == XP_INDEX_NAME || stem == ATLAS_HEAD_NAME { return true }
+    if !(stem.ends_with(TABLE_ENDING) || stem.ends_with(BLOCK_ENDING)) || stem.len() <= TILE_DIGITS { return false }
+    for byte in std.bytes.of_str(stem)[0..TILE_DIGITS] {
+        if byte < '0' || byte > '9' { return false }
+    }
+    stem[TILE_DIGITS..].starts_with("-g")
+}
+
+pub fn remove_leftovers(folder: str, kept: [KeptFile], config: Config) needs { std.sys.Fs, std.sys.Clock } {
     let listed = try std.sys.Fs.list(folder)
     let .Ok(entries) = listed else { return }
     let oldest = std.sys.Clock.wall().ns - config.stale_temporary_hours * NANOSECONDS_PER_HOUR
     for entry in entries {
-        if !entry.name.starts_with(temporary_start(name)) { continue }
+        if !is_leftover(entry.name) { continue }
         let path = "$folder/${entry.name}"
         let found = try std.sys.Fs.lstat(path)
         let .Ok(info) = found else { continue }

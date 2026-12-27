@@ -2,12 +2,16 @@ namespace bfits_spcc
 
 @derive(Copy, Eq)
 pub enum Provider {
+    Local
+    Mirror
     Gavo
     Zenodo
 }
 
 pub fn Provider.label(provider: Provider) -> str {
     match provider {
+        .Local => "gaia-xp-local",
+        .Mirror => "gaia-xp-mirror",
         .Gavo => "gavo-gdr3spec",
         .Zenodo => "siril-xpsamp-zenodo",
     }
@@ -15,6 +19,8 @@ pub fn Provider.label(provider: Provider) -> str {
 
 pub fn Provider.folder(provider: Provider) -> str {
     match provider {
+        .Local => "local",
+        .Mirror => "mirror",
         .Gavo => "gavo",
         .Zenodo => "zenodo",
     }
@@ -22,7 +28,39 @@ pub fn Provider.folder(provider: Provider) -> str {
 
 pub fn Provider.host(provider: Provider, config: Config) -> str {
     match provider {
+        .Local => "the local star catalogue",
+        .Mirror => address_host(config.gaia_mirror),
         .Gavo => config.service_host.clone(),
         .Zenodo => config.mirror_host.clone(),
+    }
+}
+
+pub fn Provider.keeps_tables(provider: Provider) -> bool { provider is .Gavo || provider is .Zenodo }
+
+pub fn Provider.grid(provider: Provider) -> Grid { if provider.keeps_tables() { TABLE_GRID } else { XP_GRID } }
+
+@derive(Copy, Eq, cli.Value)
+pub enum SourceChoice {
+    Auto
+    Local
+    Mirror
+    Gavo
+    Zenodo
+}
+
+pub fn SourceChoice.only(choice: SourceChoice) -> Option<Provider> {
+    match choice {
+        .Auto => .None,
+        .Local => .Some(.Local),
+        .Mirror => .Some(.Mirror),
+        .Gavo => .Some(.Gavo),
+        .Zenodo => .Some(.Zenodo),
+    }
+}
+
+pub fn SourceChoice.label(choice: SourceChoice) -> str {
+    match choice.only() {
+        .Some(provider) => provider.folder(),
+        .None => "auto",
     }
 }
