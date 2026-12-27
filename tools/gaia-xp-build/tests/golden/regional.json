@@ -1,0 +1,207 @@
+{
+  "summary": {
+    "name": "regional-test",
+    "stars": 8,
+    "tiles": 3,
+    "shards": 1,
+    "bytes": 446379
+  },
+  "files": [
+    "LICENSE.txt",
+    "index.bin",
+    "manifest.json",
+    "shards",
+    "shards/008.xp"
+  ],
+  "manifest": {
+    "format": "bfits-xp",
+    "version": 1,
+    "name": "regional-test",
+    "gaiaRelease": 3,
+    "licence": {
+      "name": "CC BY-NC 3.0 IGO",
+      "url": "https://creativecommons.org/licenses/by-nc/3.0/igo/"
+    },
+    "credit": "This work has made use of data from the European Space Agency (ESA) mission Gaia (https://www.cosmos.esa.int/gaia), processed by the Gaia Data Processing and Analysis Consortium (DPAC, https://www.cosmos.esa.int/web/gaia/dpac/consortium). Funding for the DPAC has been provided by national institutions, in particular the institutions participating in the Gaia Multilateral Agreement.",
+    "citations": [
+      "Gaia Collaboration, T. Prusti et al. (2016), The Gaia mission, A&A 595, A1, https://doi.org/10.1051/0004-6361/201629272",
+      "Gaia Collaboration, A. Vallenari et al. (2023), Gaia Data Release 3: Summary of the content and survey properties, A&A 674, A1, https://doi.org/10.1051/0004-6361/202243940"
+    ],
+    "changes": "bfits changed the data: the sampled mean spectra of Gaia DR3 were fitted with 172 points every 4 nm from 336 to 1020 nm and stored with one byte per point, G was calculated from each spectrum, and the flux errors were left out.",
+    "wavelengths": {
+      "unit": "nm",
+      "first": 336,
+      "step": 4,
+      "points": 172,
+      "encoding": "square-root"
+    },
+    "bandEdges": [
+      -5,
+      13,
+      14,
+      15
+    ],
+    "coverage": {
+      "kind": "regional",
+      "tiles": [
+        539,
+        540,
+        543
+      ]
+    },
+    "stars": 8,
+    "starsWithoutLight": 1,
+    "starsAtBandLimit": 1,
+    "builder": "gaia-xp-build 1.1.0",
+    "esaFiles": 2,
+    "files": [
+      {
+        "name": "index.bin",
+        "bytes": 442464,
+        "sha256": "91f47000d147582da12030a55c1bb5d90ca81dbe306f49ffa6459212192ad8e1"
+      },
+      {
+        "name": "LICENSE.txt",
+        "bytes": 1323,
+        "sha256": "3fd962cad53321b0035ade0ddc6621c08da36964f3c4189915ba7206251d9ac3"
+      },
+      {
+        "name": "shards/008.xp",
+        "bytes": 2592,
+        "sha256": "a121a2603fe9b25eefc31ca5b6be21e5da73a59035316b2b43e5ee20ff009b9e"
+      }
+    ]
+  },
+  "indexSha256": "91f47000d147582da12030a55c1bb5d90ca81dbe306f49ffa6459212192ad8e1",
+  "presentBlocks": [
+    {
+      "tile": 539,
+      "band": 0,
+      "stars": 1,
+      "digest": "a0afbc9ce341cc04"
+    },
+    {
+      "tile": 539,
+      "band": 1,
+      "stars": 0,
+      "digest": "e3b0c44298fc1c14"
+    },
+    {
+      "tile": 539,
+      "band": 2,
+      "stars": 0,
+      "digest": "e3b0c44298fc1c14"
+    },
+    {
+      "tile": 540,
+      "band": 0,
+      "stars": 2,
+      "digest": "873e67c225203368"
+    },
+    {
+      "tile": 540,
+      "band": 1,
+      "stars": 3,
+      "digest": "46ba4b1d078d5ede"
+    },
+    {
+      "tile": 540,
+      "band": 2,
+      "stars": 2,
+      "digest": "c521775cd5793eaf"
+    },
+    {
+      "tile": 543,
+      "band": 0,
+      "stars": 0,
+      "digest": "e3b0c44298fc1c14"
+    },
+    {
+      "tile": 543,
+      "band": 1,
+      "stars": 0,
+      "digest": "e3b0c44298fc1c14"
+    },
+    {
+      "tile": 543,
+      "band": 2,
+      "stars": 0,
+      "digest": "e3b0c44298fc1c14"
+    }
+  ],
+  "shardHead": "42464954535850310100000000040000c40000000200050008000000030003000000a84300008040ac000000010000000800000000000000726567696f6e616c2d7465737400000078ecc832b036983a00000000000000000000000000000000",
+  "stars": [
+    {
+      "sourceId": "303984178754486273",
+      "tile": 539,
+      "rightAscension": 54.58400001749396,
+      "declination": 23.68999999947846,
+      "milliMagnitude": 11000,
+      "peak": 1.3200676022526473e-15,
+      "spectrum": "bebcbab9b7b5b4b2b1b0afadacabaaaaa9a8a8a7a7a7a7a7a7a7a8a8a9aaaaabacadaeb0b1b2b4b5b7b9babcbec0c2c3c5c7c9cbcdcfd1d3d5d7d9dbdcdee0e2e4e5e7e9eaecedeff0f2f3f4f5f6f7f8b1f2fcfbfcfdfdfefefffffffffffffffffefefefdfdfcfbfafaf9f8f7f6f5f3f2f1efeeedebe9e8e6e4e3e1dfdddbdad8d6d4d2d0cecccac8c6c4c2c0bfbdbbb9b8b6b5b3b2b0afaeadacabaaa9a9a8a8a7a7a7a7a7a7a8a8a9a9aa"
+    },
+    {
+      "sourceId": "303992974847508487",
+      "tile": 540,
+      "rightAscension": 54.7269999794662,
+      "declination": 23.76700001768768,
+      "milliMagnitude": 12250,
+      "peak": 4.1744202978547516e-16,
+      "spectrum": "bebcbab9b7b5b4b2b1b0afadacabaaaaa9a8a8a7a7a7a7a7a7a7a8a8a9aaaaabacadaeb0b1b2b4b5b7b9babcbec0c2c3c5c7c9cbcdcfd1d3d5d7d9dbdcdee0e2e4e5e7e9eaecedeff0f2f3f4f5f6f7f8b1f2fcfbfcfdfdfefefffffffffffffffffefefefdfdfcfbfafaf9f8f7f6f5f3f2f1efeeedebe9e8e6e4e3e1dfdddbdad8d6d4d2d0cecccac8c6c4c2c0bfbdbbb9b8b6b5b3b2b0afaeadacabaaa9a9a8a8a7a7a7a7a7a7a8a8a9a9aa"
+    },
+    {
+      "sourceId": "304353614661419011",
+      "tile": 540,
+      "rightAscension": 60.340000027790666,
+      "declination": 26.674000024795532,
+      "milliMagnitude": 12900,
+      "peak": 2.2940145664884933e-16,
+      "spectrum": "bebcbab9b7b5b4b2b1b0afadacabaaaaa9a8a8a7a7a7a7a7a7a7a8a8a9aaaaabacadaeb0b1b2b4b5b7b9babcbec0c2c3c5c7c9cbcdcfd1d3d5d7d9dbdcdee0e2e4e5e7e9eaecedeff0f2f3f4f5f6f7f8b1f2fcfbfcfdfdfefefffffffffffffffffefefefdfdfcfbfafaf9f8f7f6f5f3f2f1efeeedebe9e8e6e4e3e1dfdddbdad8d6d4d2d0cecccac8c6c4c2c0bfbdbbb9b8b6b5b3b2b0afaeadacabaaa9a9a8a8a7a7a7a7a7a7a8a8a9a9aa"
+    },
+    {
+      "sourceId": "304344818568396802",
+      "tile": 540,
+      "rightAscension": 60.202000038698316,
+      "declination": 26.6019999794662,
+      "milliMagnitude": 13400,
+      "peak": 1.4474253850892154e-16,
+      "spectrum": "bebcbab9b7b5b4b2b1b0afadacabaaaaa9a8a8a7a7a7a7a7a7a7a8a8a9aaaaabacadaeb0b1b2b4b5b7b9babcbec0c2c3c5c7c9cbcdcfd1d3d5d7d9dbdcdee0e2e4e5e7e9eaecedeff0f2f3f4f5f6f7f8b1f2fcfbfcfdfdfefefffffffffffffffffefefefdfdfcfbfafaf9f8f7f6f5f3f2f1efeeedebe9e8e6e4e3e1dfdddbdad8d6d4d2d0cecccac8c6c4c2c0bfbdbbb9b8b6b5b3b2b0afaeadacabaaa9a9a8a8a7a7a7a7a7a7a8a8a9a9aa"
+    },
+    {
+      "sourceId": "304432779498618886",
+      "tile": 540,
+      "rightAscension": 61.575999995693564,
+      "declination": 27.315999995917082,
+      "milliMagnitude": 13000,
+      "peak": 2.0927443180976006e-16,
+      "spectrum": "bebcbab9b7b5b4b2b1b0afadacabaaaaa9a8a8a7a7a7a7a7a7a7a8a8a9aaaaabacadaeb0b1b2b4b5b7b9babcbec0c2c3c5c7c9cbcdcfd1d3d5d7d9dbdcdee0e2e4e5e7e9eaecedeff0f2f3f4f5f6f7f8b1f2fcfbfcfdfdfefefffffffffffffffffefefefdfdfcfbfafaf9f8f7f6f5f3f2f1efeeedebe9e8e6e4e3e1dfdddbdad8d6d4d2d0cecccac8c6c4c2c0bfbdbbb9b8b6b5b3b2b0afaeadacabaaa9a9a8a8a7a7a7a7a7a7a8a8a9a9aa"
+    },
+    {
+      "sourceId": "304441575591641096",
+      "tile": 540,
+      "rightAscension": 61.71500002965331,
+      "declination": 27.38900000229478,
+      "milliMagnitude": 13701,
+      "peak": 1.097984391154067e-16,
+      "spectrum": "0000abbbb7b6b4b2b1b0afadacabaaaaa9a8a8a7a7a7a7a7a7a7a8a8a9aaaaabacadaeb0b1b2b4b5b7b9babcbec0c2c3c5c7c9cbcdcfd1d3d5d7d9dbdcdee0e2e4e5e7e9eaecedeff0f2f3f4f5f6f7f8b1f2fcfbfcfdfdfefefffffffffffffffffefefefdfdfcfbfafaf9f8f7f6f5f3f2f1efeeedebe9e8e6e4e3e1dfdddbdad8d6d4d2d0cecccac8c6c4c2c0bfbdbbb9b8b6b5b3b2b0afaeadacabaaa9a9a8a8a7a7a7a7a7a7a8a8a9a9aa"
+    },
+    {
+      "sourceId": "303992974847508481",
+      "tile": 540,
+      "rightAscension": 54.72099996171892,
+      "declination": 23.760999999940395,
+      "milliMagnitude": 14500,
+      "peak": 5.255283572341298e-17,
+      "spectrum": "bebcbab9b7b5b4b2b1b0afadacabaaaaa9a8a8a7a7a7a7a7a7a7a8a8a9aaaaabacadaeb0b1b2b4b5b7b9babcbec0c2c3c5c7c9cbcdcfd1d3d5d7d9dbdcdee0e2e4e5e7e9eaecedeff0f2f3f4f5f6f7f8b1f2fcfbfcfdfdfefefffffffffffffffffefefefdfdfcfbfafaf9f8f7f6f5f3f2f1efeeedebe9e8e6e4e3e1dfdddbdad8d6d4d2d0cecccac8c6c4c2c0bfbdbbb9b8b6b5b3b2b0afaeadacabaaa9a9a8a8a7a7a7a7a7a7a8a8a9a9aa"
+    },
+    {
+      "sourceId": "304371206847463429",
+      "tile": 540,
+      "rightAscension": 60.616000005975366,
+      "declination": 26.818000031635165,
+      "milliMagnitude": 15000,
+      "peak": 3.3036660605636966e-17,
+      "spectrum": "bebcbab9b7b5b4b2b1b0afadacabaaaaa9a8a8a7a7a7a7a7a7a7a8a8a9aaaaabacadaeb0b1b2b4b5b7b9babcbec0c2c3c5c7c9cbcdcfd1d3d5d7d9dbdcdee0e2e4e5e7e9eaecedeff0f2f3f4f5f6f7f8b1f2fcfbfcfdfdfefefffffffffffffffffefefefdfdfcfbfafaf9f8f7f6f5f3f2f1efeeedebe9e8e6e4e3e1dfdddbdad8d6d4d2d0cecccac8c6c4c2c0bfbdbbb9b8b6b5b3b2b0afaeadacabaaa9a9a8a8a7a7a7a7a7a7a8a8a9a9aa"
+    }
+  ]
+}
