@@ -1,0 +1,201 @@
+namespace bfits_catalog
+
+const FIRST_NAME: str = "XpSampledMeanSpectrum_000000-034600"
+const SECOND_NAME: str = "XpSampledMeanSpectrum_034601-035200"
+const GOLDEN_INDEX: str = "91f47000d147582da12030a55c1bb5d90ca81dbe306f49ffa6459212192ad8e1"
+const GOLDEN_SHARD: str = "a121a2603fe9b25eefc31ca5b6be21e5da73a59035316b2b43e5ee20ff009b9e"
+
+priv fn end_of_build(plan: BuildPlan, config: Config) -> Result<Summary, str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    try { Result.Ok(build_catalogue(plan, config)?) } catch {
+        BuildFault { reason } => .Err(reason),
+        Damaged { file, reason } => .Err("$file $reason"),
+        std.sys.IoError { path, .. } => .Err("io $path"),
+    }
+}
+
+test "a build writes the same bytes as the program it replaces" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-catalog")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_archive(base, made_files(), "")?
+        let plan = made_plan(base)
+        let summary = build_catalogue(plan, made_config(base))?
+        assert summary == Summary { name: "regional-test", stars: 8, tiles: 3, shards: 1, bytes: 446_379 }
+        assert verify_catalogue(plan.out, Config {})? == summary
+        assert hex_sha256(std.sys.Fs.read("${plan.out}/index.bin")?.view_of()) == GOLDEN_INDEX
+        assert hex_sha256(std.sys.Fs.read("${plan.out}/shards/008.xp")?.view_of()) == GOLDEN_SHARD
+        let manifest = std.sys.Fs.read_text("${plan.out}/manifest.json")?
+        assert manifest.starts_with("{\n  \"format\": \"bfits-xp\",\n  \"version\": 1,\n  \"name\": \"regional-test\",\n  \"gaiaRelease\": 3,\n  \"licence\": {\n    \"name\": \"CC BY-NC 3.0 IGO\",\n")
+        assert manifest.contains("  \"bandEdges\": [\n    -5,\n    13,\n    14,\n    15\n  ],\n  \"coverage\": {\n    \"kind\": \"regional\",\n    \"tiles\": [\n      539,\n      540,\n      543\n    ]\n  },\n  \"stars\": 8,\n  \"starsWithoutLight\": 1,\n  \"starsAtBandLimit\": 1,\n  \"builder\": \"bfits 1.2.0\",\n  \"esaFiles\": 2,\n  \"files\": [\n    {\n      \"name\": \"index.bin\",\n      \"bytes\": 442464,\n")
+        assert manifest.ends_with("\"sha256\": \"$GOLDEN_SHARD\"\n    }\n  ]\n}\n")
+        assert requests(base)? == ["$FIRST_NAME.csv.gz", "$SECOND_NAME.csv.gz", LISTING_NAME]
+        assert !std.sys.Fs.exists(plan.work)? && names_under(base)? == ["archive", "catalogue", "curl.sh", "hook.sh", "requests.txt", "words.txt"]
+        let words = std.sys.Fs.read_text("$base/words.txt")?
+        for word in ["-q --silent --fail --globoff --proto =https --tlsv1.2 --max-redirs 0 ", " --user-agent bfits/1.2 ", " --connect-timeout 10 ", " --speed-limit 1 --speed-time 60 ", " --max-time 3600 ", " --max-filesize 1073741824 ", " --url https://archive.example/xp/$FIRST_NAME.csv.gz\n"] { assert words.contains(word) }
+    }
+}
+
+test "a build leaves its neighbours alone and gives the usual permissions" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-catalog")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_archive(base, made_files(), "")?
+        let plan = made_plan(base)
+        let beside = "${plan.out}.unfinished"
+        std.sys.Fs.make_dir_all(beside)?
+        std.sys.Fs.write("$beside/tiles.txt", std.bytes.of_str("539,540\n543\n"))?
+        std.sys.Fs.write("$beside/notes.txt", std.bytes.of_str("mine"))?
+        std.sys.Fs.make_dir_all(plan.work)?
+        std.sys.Fs.write("${plan.work}/notes.txt", std.bytes.of_str("mine"))?
+        let summary = build_catalogue(BuildPlan { tiles: read_tiles(std.path.OsPath.from_str("$beside/tiles.txt"))?, ..plan.clone() }, made_config(base))?
+        assert summary.stars == 8 && names_under(beside)? == ["notes.txt", "tiles.txt"] && names_under(plan.work)? == ["notes.txt"]
+        assert std.sys.Fs.read_text("$beside/tiles.txt")? == "539,540\n543\n" && std.sys.Fs.read_text("$beside/notes.txt")? == "mine"
+        for path in [plan.out.clone(), "${plan.out}/shards"] { assert std.sys.Fs.stat(path)?.mode & 0o777 == std.sys.Fs.stat(beside)?.mode & 0o777 }
+        assert std.sys.Fs.stat("${plan.out}/index.bin")?.mode & 0o777 == std.sys.Fs.stat("$beside/notes.txt")?.mode & 0o777
+        assert names_under(base)? == ["archive", "catalogue", "catalogue.unfinished", "curl.sh", "hook.sh", "requests.txt", "words.txt", "work"]
+    }
+}
+
+test "a build whose last step fails removes only its own staging folder" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-catalog")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let plan = made_plan(base)
+        write_archive(base, made_files(), "mkdir -p \"$$base/catalogue\" && echo theirs > \"$$base/catalogue/late.txt\"")?
+        for name in ["staging-earlier", "unfinished"] {
+            std.sys.Fs.make_dir_all("${plan.out}.$name")?
+            std.sys.Fs.write("${plan.out}.$name/notes.txt", std.bytes.of_str("mine"))?
+        }
+        assert end_of_build(plan, made_config(base)) is .Err(reason) && reason.starts_with("the finished catalogue can't be moved to ") && reason.contains("not empty")
+        assert names_under(base)? == ["archive", "catalogue", "catalogue.staging-earlier", "catalogue.unfinished", "curl.sh", "hook.sh", "requests.txt", "words.txt", "work"]
+        for name in ["staging-earlier", "unfinished"] { assert std.sys.Fs.read_text("${plan.out}.$name/notes.txt")? == "mine" }
+        assert names_under(plan.out)? == ["late.txt"] && names_under(plan.work)? == ["$FIRST_NAME.part", "$SECOND_NAME.part"]
+    }
+}
+
+test "the whole sky has 192 shards and no absent tile" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-catalog")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_archive(base, made_files(), "")?
+        let plan = BuildPlan { tiles: every_tile(), ..made_plan(base) }
+        let summary = build_catalogue(plan, made_config(base))?
+        assert summary.stars == 11 && summary.tiles == TILE_COUNT && summary.shards == SHARD_COUNT && verify_catalogue(plan.out, Config { verify_workers: 1 })? == summary
+        assert !read_index_entries(std.sys.Fs.read("${plan.out}/index.bin")?.view_of()).counts.contains(NOT_IN_CATALOGUE)
+        assert std.sys.Fs.read_text("${plan.out}/manifest.json")?.contains("\"coverage\": {\n    \"kind\": \"all-sky\"\n  },")
+    }
+}
+
+test "a stopped build goes on from its parts, and a changed part is fetched again" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-catalog")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let plan = BuildPlan { concurrency: 1, ..made_plan(base) }
+        let config = made_config(base)
+        write_archive(base, made_files(), "[ \"$$name\" = $SECOND_NAME.csv.gz ] && status=404")?
+        assert end_of_build(plan, config) is .Err(reason) && reason == "ESA's archive did not deliver $SECOND_NAME.csv.gz: status 404. Finished parts are kept, so run the same command again"
+        assert !std.sys.Fs.exists(plan.out)? && requests(base)? == ["$FIRST_NAME.csv.gz", "$SECOND_NAME.csv.gz", LISTING_NAME] && names_under(plan.work)? == ["$FIRST_NAME.part"]
+
+        let part_file = "${plan.work}/$FIRST_NAME.part"
+        let part = std.sys.Fs.read(part_file)?
+        std.sys.Fs.write("${plan.work}/$SECOND_NAME.part.unfinished", std.bytes.of_str("cut off"))?
+        write_archive(base, made_files(), "")?
+        let whole = build_catalogue(plan, config)?
+        assert whole.stars == 8 && requests(base)? == ["$SECOND_NAME.csv.gz", LISTING_NAME] && !std.sys.Fs.exists(plan.work)?
+
+        let damaged_part = part.clone()
+        damaged_part[part.len() - 1] = part[part.len() - 1] ^ 1
+        std.sys.Fs.make_dir_all(plan.work)?
+        std.sys.Fs.write(part_file, damaged_part)?
+        write_archive(base, made_files(), "")?
+        let again = BuildPlan { out: "${plan.out}-again", ..plan.clone() }
+        assert build_catalogue(again, config)? == whole && requests(base)?.contains("$FIRST_NAME.csv.gz")
+        assert std.sys.Fs.read("${again.out}/manifest.json")? == std.sys.Fs.read("${plan.out}/manifest.json")?
+
+        std.sys.Fs.make_dir_all(plan.work)?
+        std.sys.Fs.write(part_file, part)?
+        let files = made_files()
+        files[0] = made_file("000000-034600", [made_star(34_560, 1, 11.0)])
+        write_archive(base, files, "")?
+        let renewed = build_catalogue(BuildPlan { out: "${plan.out}-renewed", ..plan.clone() }, config)?
+        assert renewed.stars == 5 && requests(base)?.contains("$FIRST_NAME.csv.gz")
+    }
+}
+
+test "a damaged or busy download is tried three times, and a missing file once" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-catalog")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let config = made_config(base)
+        let first = "[ \"$$name\" = $FIRST_NAME.csv.gz ]"
+        let run: u64 = 0
+        for (hook, tries, reason) in [
+            ("$first && [ $$tries -lt 3 ] && file=$$base/hook.sh", 3u64, ""),
+            ("$first && [ $$tries -lt 3 ] && status=503", 3, ""),
+            ("$first && [ $$tries -lt 3 ] && status=429 && wait=0", 3, ""),
+            ("$first && [ $$tries -lt 3 ] && exit 56", 3, ""),
+            ("$first && file=$$base/archive/$SECOND_NAME.csv.gz", 3, "it arrived damaged, its MD5 is not the one in the list of files"),
+            ("$first && status=500", 3, "status 500"),
+            ("$first && exit 7", 3, "it can't be reached, or the connection broke (curl error 7)"),
+            ("$first && exit 28", 3, "the download stalled or took too long"),
+            ("$first && status=403", 1, "status 403"),
+            ("$first && status=302", 1, "status 302"),
+            ("$first && exit 60", 1, "the certificate can't be checked (curl error 60)"),
+            ("$first && exit 63", 1, "it is too large"),
+            ("$first && exit 0", 1, "curl did not say how the download ended"),
+        ] {
+            run += 1
+            write_archive(base, made_files(), hook)?
+            let plan = BuildPlan { out: "$base/out-$run", work: "$base/work-$run", ..made_plan(base) }
+            let end = end_of_build(plan, config)
+            let asked: u64 = 0
+            for name in requests(base)? {
+                if name == "$FIRST_NAME.csv.gz" { asked += 1 }
+            }
+            assert asked == tries
+            if reason.is_empty() { assert end is .Ok(_) } else { assert end is .Err(found) && found == "ESA's archive did not deliver $FIRST_NAME.csv.gz: $reason. Finished parts are kept, so run the same command again" }
+        }
+        write_archive(base, made_files(), "[ $$tries -lt 3 ] && status=503")?
+        assert end_of_build(BuildPlan { out: "$base/late", ..made_plan(base) }, config) is .Ok(_)
+        write_archive(base, made_files(), "status=503")?
+        assert end_of_build(BuildPlan { out: "$base/never", ..made_plan(base) }, config) is .Err(found) && found.contains(LISTING_NAME) && requests(base)?.len() == 3
+        assert end_of_build(made_plan(base), Config { curl_program: "$base/absent", ..config.clone() }) is .Err(found) && found.contains("Install curl")
+        assert end_of_build(made_plan(base), Config { listing_most_bytes: 10, ..config }) is .Err(_)
+    }
+}
+
+test "a sound file that breaks a rule stops the build at once" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-catalog")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let plan = made_plan(base)
+        let text = made_table([made_star(34_560, 1, 11.0)])
+        let packed = packed_file("000000-034600", text)
+        let cut = MadeFile { name: packed.name.clone(), bytes: packed.bytes[0..packed.bytes.len() - 20].to_vec() }
+        let plain = MadeFile { name: packed.name.clone(), bytes: std.bytes.of_str(text) }
+        for (file, reason) in [
+            (made_file("000000-034600", [made_star(34_601, 1, 11.0)]), "line 4: star ${made_star_number(34_601, 1)} lies outside the cells of this file"),
+            (cut, "can't be unpacked: it is cut off"),
+            (plain, "can't be unpacked: it is not a gzip file"),
+        ] {
+            let files = made_files()
+            files[0] = file.clone()
+            write_archive(base, files, "")?
+            assert end_of_build(plan, made_config(base)) is .Err(found) && found == "$FIRST_NAME.csv.gz $reason. The checksum is right, so ESA's file differs from what this program expects"
+            assert !std.sys.Fs.exists(plan.out)?
+            let asked: u64 = 0
+            for name in requests(base)? {
+                if name == "$FIRST_NAME.csv.gz" { asked += 1 }
+            }
+            assert asked == 1
+        }
+        assert end_of_build(plan, Config { text_most_bytes: 100, ..made_config(base) }) is .Err(_)
+    }
+}

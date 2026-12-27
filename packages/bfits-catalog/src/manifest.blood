@@ -1,0 +1,214 @@
+namespace bfits_catalog
+
+pub const PROGRAM: str = "bfits 1.2.0"
+pub const MANIFEST_NAME: str = "manifest.json"
+pub const INDEX_NAME: str = "index.bin"
+pub const LICENCE_FILE: str = "LICENSE.txt"
+const FORMAT_NAME: str = "bfits-xp"
+const ENCODING_NAME: str = "square-root"
+const ALL_SKY: str = "all-sky"
+const REGIONAL: str = "regional"
+const SHA256_DIGITS: u64 = 64
+
+@derive(Eq)
+pub struct ManifestFile {
+    name: str
+    bytes: u64
+    sha256: str
+}
+
+pub struct Manifest {
+    name: str
+    tiles: Vec<u64>
+    stars: u64
+    stars_without_light: u64
+    stars_at_band_limit: u64
+    builder: str
+    esa_files: u64
+    files: Vec<ManifestFile>
+}
+
+pub fn encode_manifest(manifest: Manifest) -> str {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("format", FORMAT_NAME)
+    out.field_u64("version", FORMAT_VERSION.to_u64())
+    out.field_str("name", manifest.name)
+    out.field_u64("gaiaRelease", GAIA_RELEASE.to_u64())
+    out.key("licence")
+    out.begin_object()
+    out.field_str("name", LICENCE_NAME)
+    out.field_str("url", LICENCE_ADDRESS)
+    out.end_object()
+    out.field_str("credit", CREDIT)
+    out.key("citations")
+    out.begin_array()
+    for citation in CITATIONS { out.str(citation) }
+    out.end_array()
+    out.field_str("changes", CHANGES)
+    out.key("wavelengths")
+    out.begin_object()
+    out.field_str("unit", "nm")
+    out.field_u64("first", FIRST_WAVELENGTH)
+    out.field_u64("step", POINT_STEP)
+    out.field_u64("points", POINT_COUNT)
+    out.field_str("encoding", ENCODING_NAME)
+    out.end_object()
+    out.key("bandEdges")
+    out.begin_array()
+    for edge in BAND_EDGES { out.i64((edge / 1000).to_i64()) }
+    out.end_array()
+    out.key("coverage")
+    out.begin_object()
+    if manifest.tiles.len() == TILE_COUNT {
+        out.field_str("kind", ALL_SKY)
+    } else {
+        out.field_str("kind", REGIONAL)
+        out.key("tiles")
+        out.begin_array()
+        for tile in manifest.tiles { out.i64(tile.to_i64()) }
+        out.end_array()
+    }
+    out.end_object()
+    out.field_u64("stars", manifest.stars)
+    out.field_u64("starsWithoutLight", manifest.stars_without_light)
+    out.field_u64("starsAtBandLimit", manifest.stars_at_band_limit)
+    out.field_str("builder", manifest.builder)
+    out.field_u64("esaFiles", manifest.esa_files)
+    out.key("files")
+    out.begin_array()
+    for file in manifest.files {
+        out.begin_object()
+        out.field_str("name", file.name)
+        out.field_u64("bytes", file.bytes)
+        out.field_str("sha256", file.sha256)
+        out.end_object()
+    }
+    out.end_array()
+    out.end_object()
+    let text = std.json.Writer.finish(move out)
+    let pretty = std.json.format_pretty(text) ?? text.clone()
+    "$pretty\n"
+}
+
+priv fn broken(reason: str) -> Damaged { Damaged { file: MANIFEST_NAME, reason: reason.clone() } }
+
+priv fn text_at(value: std.json.Value, key: str) -> str fails { Damaged } {
+    let .Some(found) = value.get_view(key) else { fail broken("it has no \"$key\"") }
+    let .Some(text) = found.as_str() else { fail broken("\"$key\" is not a text") }
+    text
+}
+
+priv fn count_at(value: std.json.Value, key: str) -> u64 fails { Damaged } {
+    let .Some(found) = value.get_view(key) else { fail broken("it has no \"$key\"") }
+    let .Some(count) = found.as_u64() else { fail broken("\"$key\" is not a whole number") }
+    count
+}
+
+priv fn expect_text(value: std.json.Value, key: str, expected: str) fails { Damaged } {
+    if text_at(value, key)? != expected { fail broken("\"$key\" is not \"$expected\"") }
+}
+
+priv fn expect_count(value: std.json.Value, key: str, expected: u64) fails { Damaged } {
+    if count_at(value, key)? != expected { fail broken("\"$key\" is not $expected") }
+}
+
+pub fn decode_manifest(bytes: [u8]) -> Manifest fails { Damaged } {
+    let value = std.json.Value.parse_bytes(bytes) catch { _ => fail broken("it is not valid JSON") }
+    if !value.is_object() { fail broken("it is not a JSON object") }
+    expect_text(value, "format", FORMAT_NAME)?
+    expect_count(value, "version", FORMAT_VERSION.to_u64())?
+    expect_count(value, "gaiaRelease", GAIA_RELEASE.to_u64())?
+    let name = text_at(value, "name")?
+    if !is_catalogue_name(name) { fail broken("\"name\" is not 1 to $NAME_BYTES ASCII characters") }
+    check_licence(value)?
+    check_measures(value)?
+    Manifest {
+        name,
+        tiles: covered_tiles(value)?,
+        stars: count_at(value, "stars")?,
+        stars_without_light: count_at(value, "starsWithoutLight")?,
+        stars_at_band_limit: count_at(value, "starsAtBandLimit")?,
+        builder: text_at(value, "builder")?,
+        esa_files: count_at(value, "esaFiles")?,
+        files: listed_files(value)?,
+    }
+}
+
+priv fn check_licence(value: std.json.Value) fails { Damaged } {
+    let .Some(licence) = value.get_view("licence") else { fail broken("it has no \"licence\"") }
+    let _ = text_at(licence, "name")?
+    let _ = text_at(licence, "url")?
+    let _ = text_at(value, "credit")?
+    let _ = text_at(value, "changes")?
+    let .Some(citations) = value.get_view("citations") else { fail broken("it has no \"citations\"") }
+    if !citations.is_array() { fail broken("\"citations\" is not a list") }
+    for i in 0..citations.len() {
+        let .Some(citation) = citations.at_view(i) else { break }
+        if !citation.is_str() { fail broken("\"citations\" holds something else than texts") }
+    }
+}
+
+priv fn check_measures(value: std.json.Value) fails { Damaged } {
+    let .Some(waves) = value.get_view("wavelengths") else { fail broken("it has no \"wavelengths\"") }
+    expect_text(waves, "unit", "nm")?
+    expect_count(waves, "first", FIRST_WAVELENGTH)?
+    expect_count(waves, "step", POINT_STEP)?
+    expect_count(waves, "points", POINT_COUNT)?
+    expect_text(waves, "encoding", ENCODING_NAME)?
+    let .Some(edges) = value.get_view("bandEdges") else { fail broken("it has no \"bandEdges\"") }
+    let are_right = edges.is_array() && edges.len() == BAND_COUNT + 1
+    for i in 0..=BAND_COUNT {
+        if !are_right { break }
+        let .Some(edge) = edges.at_view(i) else { break }
+        are_right = (edge.as_f64() ?? f64.NAN) * 1000.0 == BAND_EDGES[i].to_f64()
+    }
+    if !are_right { fail broken("\"bandEdges\" are not -5, 13, 14 and 15") }
+}
+
+priv fn covered_tiles(value: std.json.Value) -> Vec<u64> fails { Damaged } {
+    let .Some(coverage) = value.get_view("coverage") else { fail broken("it has no \"coverage\"") }
+    let kind = text_at(coverage, "kind")?
+    if kind == ALL_SKY { return every_tile() }
+    if kind != REGIONAL { fail broken("\"coverage\" is neither $ALL_SKY nor $REGIONAL") }
+    let .Some(listed) = coverage.get_view("tiles") else { fail broken("\"coverage\" has no \"tiles\"") }
+    if !listed.is_array() { fail broken("\"tiles\" is not a list") }
+    let tiles: Vec<u64> = []
+    for i in 0..listed.len() {
+        let .Some(entry) = listed.at_view(i) else { break }
+        let .Some(tile) = entry.as_u64() else { fail broken("\"tiles\" holds something else than whole numbers") }
+        tiles.push(tile)
+    }
+    tiles
+}
+
+priv fn listed_files(value: std.json.Value) -> Vec<ManifestFile> fails { Damaged } {
+    let .Some(listed) = value.get_view("files") else { fail broken("it has no \"files\"") }
+    if !listed.is_array() { fail broken("\"files\" is not a list") }
+    let files: Vec<ManifestFile> = []
+    for i in 0..listed.len() {
+        let .Some(entry) = listed.at_view(i) else { break }
+        let name = text_at(entry, "name")?
+        if !is_catalogue_file(name) { fail broken("it lists a file that no catalogue has") }
+        let sha256 = text_at(entry, "sha256")?
+        if sha256.len() != SHA256_DIGITS || !std.enc.is_lower_hex(sha256) { fail broken("the checksum of $name is not a SHA-256") }
+        files.push(ManifestFile { name, bytes: count_at(entry, "bytes")?, sha256 })
+    }
+    files
+}
+
+priv fn is_catalogue_file(name: str) -> bool {
+    if name == INDEX_NAME || name == LICENCE_FILE { return true }
+    for shard in 0..SHARD_COUNT {
+        if name == shard_name(shard) { return true }
+    }
+    false
+}
+
+pub fn is_catalogue_name(name: str) -> bool {
+    if name.is_empty() || name.len() > NAME_BYTES { return false }
+    for byte in std.bytes.of_str(name) {
+        if byte < ' ' || byte > '~' { return false }
+    }
+    true
+}

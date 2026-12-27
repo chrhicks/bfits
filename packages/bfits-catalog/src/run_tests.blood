@@ -1,0 +1,111 @@
+namespace bfits_catalog
+
+priv fn at(path: str) -> std.path.OsPath { std.path.OsPath.from_str(path) }
+
+priv fn build_words(base: str) -> Build { Build { out: at("$base/catalogue"), work: at("$base/work"), tiles: Option.Some(at("539,540,543")), name: "regional-test", concurrency: 2, address: Option.None, network_timeout: 3600, silence_timeout: 60 } }
+
+struct Ended {
+    code: u8
+    out: str
+    err: str
+}
+
+priv fn ended(options: Catalog, config: Config, address: str) -> Ended needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Env.Test.set(ADDRESS_VARIABLE, address)
+        let code = run_with(options, config)
+        Ended { code, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+test "build and verify end with 0 and say what they found" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-catalog")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_archive(base, made_files(), "")?
+        let found = "regional-test is complete: 8 stars, 3 tiles, 1 shards, 446379 bytes. Every checksum matches\n"
+        std.sys.Fs.make_dir_all("$base/catalogue")?
+        let built = ended(.Build { args: build_words(base) }, made_config(base), "")?
+        assert built.code == EXIT_DONE && built.out == found && built.err.contains("2 of ESA's 3 files hold the 3 tiles")
+        let checked = ended(.Verify { args: Verify { folder: at("$base/catalogue") } }, Config {}, "")?
+        assert checked.code == EXIT_DONE && checked.out == found && checked.err.is_empty()
+
+        std.sys.Fs.remove("$base/catalogue/LICENSE.txt")?
+        let broken = ended(.Verify { args: Verify { folder: at("$base/catalogue") } }, Config {}, "")?
+        assert broken.code == EXIT_FAILED && broken.out.is_empty() && broken.err.contains("LICENSE.txt is damaged: it can't be read: no such file or folder")
+        assert ended(.Verify { args: Verify { folder: at("") } }, Config {}, "")?.code == EXIT_REFUSED
+
+        write_archive(base, made_files(), "status=404")?
+        let failed = ended(.Build { args: Build { out: at("$base/other"), ..build_words(base) } }, made_config(base), "")?
+        assert failed.code == EXIT_FAILED && failed.out.is_empty() && failed.err.contains("status 404") && !std.sys.Fs.exists("$base/other")?
+    }
+}
+
+test "the address comes from the option, then the variable, and only as https" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-catalog")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let given: Vec<(Option<str>, str, str)> = [
+            (Option.None, "", "https://archive.example/xp/"),
+            (Option.None, "https://variable.example/a/", "https://variable.example/a/"),
+            (Option.Some("https://option.example"), "https://variable.example/a", "https://option.example/"),
+            (Option.Some("https://option.example"), "http://variable.example", "https://option.example/"),
+        ]
+        for (address, variable, asked) in given {
+            write_archive(base, made_files(), "status=404")?
+            assert ended(.Build { args: Build { address: address.clone(), ..build_words(base) } }, made_config(base), variable)?.code == EXIT_FAILED
+            assert std.sys.Fs.read_text("$base/words.txt")?.contains(" --url $asked$LISTING_NAME\n")
+        }
+        std.sys.Fs.remove_tree("$base/work")?
+        for bad in ["http://127.0.0.1:8000", "http://archive.example/xp", "ftp://archive.example", "https://", "file:///tmp"] {
+            write_archive(base, made_files(), "")?
+            for (address, variable) in [(Option.Some(bad.clone()), ""), (Option<str>.None, bad.clone())] {
+                let refused = ended(.Build { args: Build { address: address.clone(), ..build_words(base) } }, made_config(base), variable)?
+                assert refused.code == EXIT_REFUSED && refused.err.contains("GAIA_XP_ADDRESS")
+            }
+            assert requests(base)?.is_empty() && !std.sys.Fs.exists("$base/work")?
+        }
+    }
+}
+
+test "an address is a plain https folder" {
+    for (given, expected) in [("https://archive.example", "https://archive.example"), ("https://archive.example:8443/a/b//", "https://archive.example:8443/a/b")] { assert checked_address(given)? == expected }
+    for bad in ["", "https:///", "https:///xp", "https://:80", "HTTPS://archive.example", "archive.example", " https://archive.example", "https://a@archive.example", "https://a:b@archive.example/x", "https://archive.example/?a", "https://archive.example/#a", "https://archive example/x", "https://archive.example/\n-o", "https://archive.example/é", "https://archive.example\\x", "-Kfile"] { assert (try checked_address(bad)) is .Err(Refusal { .. }) }
+}
+
+test "a build that can't work is refused before anything is fetched or made" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-catalog")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_archive(base, made_files(), "")?
+        std.sys.Fs.make_dir_all("$base/full")?
+        std.sys.Fs.write("$base/full/mine.txt", [1])?
+        let good = build_words(base)
+        let cases: Vec<(Build, str)> = [
+            (Build { name: "", ..good.clone() }, "--name"),
+            (Build { name: "seventeen-letters", ..good.clone() }, "--name"),
+            (Build { name: "sté", ..good.clone() }, "--name"),
+            (Build { concurrency: 0, ..good.clone() }, "--concurrency"),
+            (Build { concurrency: 65, ..good.clone() }, "--concurrency"),
+            (Build { network_timeout: 0, ..good.clone() }, "--network-timeout"),
+            (Build { silence_timeout: 86_401, ..good.clone() }, "--silence-timeout"),
+            (Build { tiles: Option.Some(at("12288")), ..good.clone() }, "--tiles"),
+            (Build { tiles: Option.Some(at("5-3")), ..good.clone() }, "--tiles"),
+            (Build { tiles: Option.Some(at("$base/absent.txt")), ..good.clone() }, "--tiles"),
+            (Build { out: at(""), ..good.clone() }, "--out is empty"),
+            (Build { out: at("$base/full"), ..good.clone() }, "already holds files"),
+            (Build { out: at("$base/full/mine.txt"), ..good.clone() }, "--out can't be used"),
+            (Build { work: at("$base/catalogue"), ..good.clone() }, "--work can't be --out"),
+            (Build { work: at("$base/catalogue/parts"), ..good.clone() }, "--work can't be --out"),
+            (Build { work: at("$base/other/../catalogue/parts"), ..good.clone() }, "--work can't be --out"),
+        ]
+        for (options, reason) in cases {
+            let refused = ended(.Build { args: options.clone() }, made_config(base), "")?
+            assert refused.code == EXIT_REFUSED && refused.out.is_empty() && refused.err.contains(reason)
+        }
+        assert requests(base)?.is_empty() && names_under(base)? == ["archive", "curl.sh", "full", "hook.sh", "requests.txt", "words.txt"] && names_under("$base/full")? == ["mine.txt"]
+    }
+}

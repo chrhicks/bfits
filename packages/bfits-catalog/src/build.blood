@@ -1,0 +1,71 @@
+namespace bfits_catalog
+
+const STAGING_TRIES: u64 = 8
+const STAGING_DIGITS: u64 = 12
+const STAGING_MODE: u32 = 0o700
+
+pub struct BuildPlan {
+    out: str
+    work: str
+    name: str
+    tiles: Vec<u64>
+    concurrency: u64
+}
+
+pub fn build_catalogue(plan: BuildPlan, config: Config) -> Summary needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { BuildFault, Damaged, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(plan.work)?
+    std.sys.Fs.make_dir_all(std.path.parent(plan.out) ?? "/")?
+    let listed = fetch_listing(config)?
+    let files = files_holding(listed.view_of(), plan.tiles.view_of())
+    say("${files.len()} of ESA's ${listed.len()} files hold the ${plan.tiles.len()} tiles")
+    let parts = collect_parts(plan.work, files.view_of(), plan.concurrency, config)?
+    let summary = publish(plan, parts, config)?
+    clear_work(plan.work, parts.view_of())
+    summary
+}
+
+priv fn publish(plan: BuildPlan, parts: Vec<Part>, config: Config) -> Summary needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { BuildFault, Damaged, std.sys.IoError } {
+    let parent = std.path.parent(plan.out) ?? "/"
+    let staging = new_staging(plan.out)?
+    defer drop_staging(staging)
+    let unfinished = std.path.join(staging, "catalogue")
+    assemble_catalogue(AssemblyPlan { folder: unfinished.clone(), name: plan.name.clone(), tiles: plan.tiles.clone(), parts: parts.clone() })?
+    let summary = verify_catalogue(unfinished, config)?
+    sync_folder(std.path.join(unfinished, "shards"))?
+    sync_folder(unfinished)?
+    try { std.sys.Fs.rename(unfinished, plan.out)? } catch { std.sys.IoError { kind, .. } => fail BuildFault { reason: "the finished catalogue can't be moved to ${plan.out}: ${io_reason(kind)}. Finished parts are kept, so run the same command again" } }
+    sync_folder(parent)?
+    summary
+}
+
+priv fn new_staging(out: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let attempt: u64 = 1
+    loop {
+        let (process, nonce) = std.sys.Fs.temp_seed(out)
+        let seed = hex_sha256(std.bytes.of_str("$out $process $nonce $attempt ${std.sys.Clock.now()}").view_of())
+        let path = "$out.staging-${seed[0..STAGING_DIGITS]}"
+        match (try std.sys.Fs.create_dir_mode(path, STAGING_MODE)) {
+            .Ok(_) => return path,
+            .Err(error) => {
+                if !(error.kind is .Exists) || attempt == STAGING_TRIES { fail error }
+            },
+        }
+        attempt += 1
+    }
+}
+
+priv fn drop_staging(staging: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if (try std.sys.Fs.remove_tree(staging)) is .Err(error) { say("$staging can't be removed: ${io_reason(error.kind)}. It is safe to delete") }
+}
+
+priv fn clear_work(work: str, parts: [Part]) needs { std.sys.Fs, std.sys.Stdio } {
+    for part in parts {
+        remove_own(part.path)
+        remove_own("${part.path}.unfinished")
+    }
+    if (try std.sys.Fs.list(work)) is .Ok(left) && left.is_empty() { remove_own(work) }
+}
+
+priv fn remove_own(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if (try std.sys.Fs.remove(path)) is .Err(error) && !(error.kind is .NotFound) { say("$path can't be removed: ${io_reason(error.kind)}. It is safe to delete") }
+}

@@ -1,0 +1,170 @@
+namespace bfits_catalog
+
+const LARGEST_DECLINATION: f64 = 90.0
+
+@derive(Eq)
+pub struct Summary {
+    name: str
+    stars: u64
+    tiles: u64
+    shards: u64
+    bytes: u64
+}
+
+pub fn Summary.text(summary: Summary) -> str { "${summary.name} is complete: ${summary.stars} stars, ${summary.tiles} tiles, ${summary.shards} shards, ${summary.bytes} bytes. Every checksum matches" }
+
+priv fn damaged(file: str, reason: str) -> Damaged { Damaged { file: file.clone(), reason: reason.clone() } }
+
+pub fn verify_catalogue(folder: str, config: Config) -> Summary needs { std.sys.Fs, std.tasks.Tasks } fails { Damaged } {
+    let manifest = decode_manifest(read_whole(folder, MANIFEST_NAME, config.manifest_most_bytes)?.view_of())?
+    let licence = read_whole(folder, LICENCE_FILE, config.manifest_most_bytes)?
+    let index_bytes = read_whole(folder, INDEX_NAME, INDEX_BYTES + 1)?
+    check_listed(manifest.files.view_of(), listed_as(LICENCE_FILE, licence.view_of()))?
+    check_listed(manifest.files.view_of(), listed_as(INDEX_NAME, index_bytes.view_of()))?
+    let index = checked_index(index_bytes.view_of(), manifest.name)?
+    let tiles: Vec<u64> = []
+    for tile in 0..TILE_COUNT {
+        if index.counts[block_of(tile, 0)] != NOT_IN_CATALOGUE { tiles.push(tile) }
+    }
+    if tiles != manifest.tiles { fail damaged(MANIFEST_NAME, "its tiles are not the ones in $INDEX_NAME") }
+    if manifest.stars != stars_in_blocks(index.counts.view_of()) { fail damaged(MANIFEST_NAME, "its number of stars is not the one in $INDEX_NAME") }
+    let shards = shards_of(tiles.view_of())
+    check_shards(folder, manifest, index, shards.view_of(), config.verify_workers)?
+    check_strays(folder, shards.view_of())?
+    if manifest.files.len() != shards.len() + 2 { fail damaged(MANIFEST_NAME, "it lists files that are not in this catalogue") }
+    let bytes: u64 = 0
+    for file in manifest.files { bytes += file.bytes }
+    Summary { name: manifest.name.clone(), stars: manifest.stars, tiles: tiles.len(), shards: shards.len(), bytes }
+}
+
+priv fn read_whole(folder: str, name: str, most_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Damaged } {
+    std.sys.Fs.read_regular_bounded(std.path.join(folder, name), most_bytes) catch { std.sys.IoError { kind, .. } => fail damaged(name, "it can't be read: ${io_reason(kind)}") }
+}
+
+priv fn listed_as(name: str, bytes: [u8]) -> ManifestFile { ManifestFile { name: name.clone(), bytes: bytes.len, sha256: hex_sha256(bytes) } }
+
+priv fn check_listed(files: [ManifestFile], found: ManifestFile) fails { Damaged } {
+    for file in files {
+        if file.name != found.name { continue }
+        if file == found { return }
+        break
+    }
+    fail damaged(found.name, "its size or checksum is not the one in $MANIFEST_NAME")
+}
+
+priv fn checked_index(bytes: [u8], name: str) -> CatalogueIndex fails { Damaged } {
+    if bytes.len != INDEX_BYTES { fail damaged(INDEX_NAME, "it does not have $INDEX_BYTES bytes") }
+    let index = read_index_entries(bytes)
+    if !std.bytes.eq(encode_index(name, index).view_of(), bytes) { fail damaged(INDEX_NAME, "its head or its checksum is wrong") }
+    for tile in 0..TILE_COUNT {
+        let absent: u64 = 0
+        let has_digest = false
+        for band in 0..BAND_COUNT {
+            if index.counts[block_of(tile, band)] == NOT_IN_CATALOGUE { absent += 1 }
+            for byte in index.digest(block_of(tile, band)) {
+                if byte != 0 { has_digest = true }
+            }
+        }
+        if absent != 0 && (absent != BAND_COUNT || has_digest) { fail damaged(INDEX_NAME, "tile $tile is only partly marked as not in this catalogue") }
+    }
+    index
+}
+
+priv fn check_shards(folder: str, manifest: Manifest, index: CatalogueIndex, shards: [u64], workers: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Damaged } {
+    let first_fault = std.sync.Atomic.new<u64>(shards.len)
+    let checked = std.tasks.for_n_bounded(shards.len, workers) { i =>
+        if first_fault.load(.Relaxed) < i { return Option<Damaged>.None }
+        match (try check_shard(folder, manifest, index, shards[i])) {
+            .Ok(_) => Option<Damaged>.None,
+            .Err(fault) => {
+                let lowest = first_fault.load(.Relaxed)
+                while i < lowest {
+                    let (seen, is_done) = first_fault.compare_exchange(lowest, i, .Relaxed, .Relaxed)
+                    if is_done { break }
+                    lowest = seen
+                }
+                Option.Some(fault)
+            },
+        }
+    }
+    for fault in move checked {
+        if fault is .Some(found) { fail Damaged { file: found.file.clone(), reason: found.reason.clone() } }
+    }
+}
+
+priv fn check_shard(folder: str, manifest: Manifest, index: CatalogueIndex, shard: u64) needs { std.sys.Fs } fails { Damaged } {
+    let name = shard_name(shard)
+    let fd = std.sys.Fs.open(std.path.join(folder, name), .ReadNonBlock) catch { std.sys.IoError { kind, .. } => fail damaged(name, "it can't be read: ${io_reason(kind)}") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let whole = std.crypto.Sha256.new()
+    let counts = index.shard_counts(shard)
+    let bytes = std.bytes.Bytes.new()
+    read_exactly(fd, name, 0, SHARD_HEAD_BYTES, mut bytes)?
+    whole.update(bytes.view_of())
+    if !std.bytes.eq(encode_shard_head(manifest.name, shard, counts).view_of(), bytes.view_of()) { fail damaged(name, "its head does not match $INDEX_NAME") }
+    let at = SHARD_HEAD_BYTES
+    for i in 0..BLOCKS_PER_SHARD {
+        if counts[i] == NOT_IN_CATALOGUE { continue }
+        let size = counts[i].to_u64() * STAR_BYTES
+        read_exactly(fd, name, at, size, mut bytes)?
+        whole.update(bytes.view_of())
+        let block = shard * BLOCKS_PER_SHARD + i
+        check_block(name, bytes.view_of(), block / BAND_COUNT, block % BAND_COUNT, index.digest(block))?
+        at += size
+    }
+    bytes.clear()
+    let beyond = std.sys.Fs.read_at(fd, at, 1, mut bytes) catch { std.sys.IoError { kind, .. } => fail damaged(name, "it can't be read: ${io_reason(kind)}") }
+    if beyond != 0 { fail damaged(name, "it is too long") }
+    check_listed(manifest.files.view_of(), ManifestFile { name: name.clone(), bytes: at, sha256: std.enc.hex_32(whole.finish()) })?
+}
+
+const READ_STEP_BYTES: u64 = 4_194_304
+
+priv fn read_exactly(fd: std.os.Fd, name: str, at: u64, size: u64, mut bytes: std.bytes.Bytes) needs { std.sys.Fs } fails { Damaged } {
+    bytes.clear()
+    while bytes.len() < size {
+        let wanted = std.num.min(size - bytes.len(), READ_STEP_BYTES)
+        let count = std.sys.Fs.read_at(fd, at + bytes.len(), wanted, mut bytes) catch { std.sys.IoError { kind, .. } => fail damaged(name, "it can't be read: ${io_reason(kind)}") }
+        if count == 0 { fail damaged(name, "it is too short") }
+    }
+}
+
+priv fn check_block(name: str, bytes: [u8], tile: u64, band: u64, digest: [u8]) fails { Damaged } {
+    let found = std.crypto.sha256(bytes)
+    if !std.bytes.eq(found[0..BLOCK_DIGEST_BYTES], digest) { fail damaged(name, "tile $tile band $band does not match $INDEX_NAME") }
+    check_stars(name, bytes, tile, band)?
+}
+
+pub fn check_stars(name: str, bytes: [u8], tile: u64, band: u64) fails { Damaged } {
+    let previous: Option<u64> = .None
+    for i in 0..bytes.len / STAR_BYTES {
+        let star = read_star(bytes, i * STAR_BYTES)
+        if previous is .Some(id) && star.source_id <= id { fail damaged(name, "the star numbers of tile $tile band $band do not rise at ${star.source_id}") }
+        if tile_of_star(star.source_id) != tile { fail damaged(name, "star ${star.source_id} is not in tile $tile band $band") }
+        let is_in_band = star.milli_magnitude >= BAND_EDGES[0] && star.milli_magnitude <= BAND_EDGES[BAND_COUNT] && band_of(star.milli_magnitude) == band
+        if !is_in_band || star.declination.abs() > LARGEST_DECLINATION || !star.peak.is_finite() || star.peak <= 0.0 || star.reserved != 0 { fail damaged(name, "star ${star.source_id} in tile $tile band $band has impossible values") }
+        previous = .Some(star.source_id)
+    }
+}
+
+priv fn check_strays(folder: str, shards: [u64]) needs { std.sys.Fs } fails { Damaged } {
+    let present: Vec<str> = []
+    for entry in move names_in(folder, "its folder")? { present.push(move entry) }
+    for entry in move names_in(std.path.join(folder, "shards"), "shards")? { present.push("shards/$entry") }
+    present.sort()
+    for name in present {
+        if name == MANIFEST_NAME || name == INDEX_NAME || name == LICENCE_FILE || name == "shards" { continue }
+        let is_expected = false
+        for shard in shards {
+            if name == shard_name(shard) { is_expected = true }
+        }
+        if !is_expected { fail damaged(name, "it does not belong to this catalogue") }
+    }
+}
+
+priv fn names_in(path: str, label: str) -> Vec<str> needs { std.sys.Fs } fails { Damaged } {
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { kind, .. } => fail damaged(label, "it can't be read: ${io_reason(kind)}") }
+    let names: Vec<str> = []
+    for entry in entries { names.push(entry.name.clone()) }
+    names
+}

@@ -1,0 +1,98 @@
+namespace bfits_catalog
+
+pub struct AssemblyPlan {
+    folder: str
+    name: str
+    tiles: Vec<u64>
+    parts: Vec<Part>
+}
+
+struct ShelfPart {
+    at: u64
+    table: StarTable
+}
+
+pub fn assemble_catalogue(plan: AssemblyPlan) needs { std.sys.Fs, std.sys.Stdio } fails { BuildFault, std.sys.IoError } {
+    let counts: Vec<u32> = Vec.filled(BLOCK_COUNT, NOT_IN_CATALOGUE)
+    for tile in plan.tiles {
+        for band in 0..BAND_COUNT { counts[block_of(tile, band)] = 0 }
+    }
+    let without_light: u64 = 0
+    let at_band_limit: u64 = 0
+    for part in plan.parts {
+        for tile in part.tiles {
+            if counts[block_of(tile.tile, 0)] == NOT_IN_CATALOGUE { continue }
+            for band in 0..BAND_COUNT { counts[block_of(tile.tile, band)] += tile.bands[band].to_u32() }
+            without_light += tile.without_light
+            at_band_limit += tile.at_band_limit
+        }
+    }
+    let index = CatalogueIndex { counts, digests: Vec.filled(BLOCK_COUNT * BLOCK_DIGEST_BYTES, 0) }
+    std.sys.Fs.make_dir_all(std.path.join(plan.folder, "shards"))?
+    let shelf: Vec<ShelfPart> = []
+    let shards: Vec<ManifestFile> = []
+    for shard in shards_of(plan.tiles.view_of()) { shards.push(write_shard(plan, shard, mut index, mut shelf)?) }
+    let files: Vec<ManifestFile> = [
+        write_small(plan.folder, INDEX_NAME, encode_index(plan.name, index).view_of())?,
+        write_small(plan.folder, LICENCE_FILE, std.bytes.of_str(licence_text()).view_of())?,
+    ]
+    files.append_move(move shards)
+    let manifest = Manifest {
+        name: plan.name.clone(),
+        tiles: plan.tiles.clone(),
+        stars: stars_in_blocks(index.counts.view_of()),
+        stars_without_light: without_light,
+        stars_at_band_limit: at_band_limit,
+        builder: PROGRAM,
+        esa_files: plan.parts.len(),
+        files,
+    }
+    let _ = write_small(plan.folder, MANIFEST_NAME, std.bytes.of_str(encode_manifest(manifest)).view_of())?
+}
+
+priv fn write_small(folder: str, name: str, bytes: [u8]) -> ManifestFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_and_sync(std.path.join(folder, name), bytes, .CreateNew)?
+    ManifestFile { name: name.clone(), bytes: bytes.len, sha256: hex_sha256(bytes) }
+}
+
+priv fn write_shard(plan: AssemblyPlan, shard: u64, mut index: CatalogueIndex, mut shelf: Vec<ShelfPart>) -> ManifestFile needs { std.sys.Fs, std.sys.Stdio } fails { BuildFault, std.sys.IoError } {
+    let name = shard_name(shard)
+    let fd = std.sys.Fs.open(std.path.join(plan.folder, name), .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let whole = std.crypto.Sha256.new()
+    let head = encode_shard_head(plan.name, shard, index.shard_counts(shard))
+    whole.update(head.view_of())
+    std.sys.Fs.write_all(fd, head.view_of())?
+    for tile in plan.tiles {
+        if tile / TILES_PER_SHARD != shard { continue }
+        fill_shelf(plan.parts.view_of(), tile, mut shelf)?
+        for band in 0..BAND_COUNT {
+            let block: Vec<u8> = []
+            for held in shelf { block.push_bytes(held.table.block(tile, band)) }
+            let digest = std.crypto.sha256(block.view_of())
+            let at = block_of(tile, band)
+            for i in 0..BLOCK_DIGEST_BYTES { index.digests[at * BLOCK_DIGEST_BYTES + i] = digest[i] }
+            whole.update(block.view_of())
+            std.sys.Fs.write_all(fd, block.view_of())?
+        }
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+    let stars = stars_in_blocks(index.shard_counts(shard))
+    say("$name: $stars stars")
+    ManifestFile { name, bytes: SHARD_HEAD_BYTES + STAR_BYTES * stars, sha256: std.enc.hex_32(whole.finish()) }
+}
+
+priv fn fill_shelf(parts: [Part], tile: u64, mut shelf: Vec<ShelfPart>) needs { std.sys.Fs } fails { BuildFault, std.sys.IoError } {
+    let kept = std.mem.take(mut shelf)
+    kept.retain({ held => parts[held.at].file.holds(tile) })
+    for i in 0..parts.len {
+        if !parts[i].file.holds(tile) || kept.any({ held => held.at == i }) { continue }
+        let bytes = read_part_bytes(parts[i].path)?
+        match decode_part(parts[i].file, bytes.view_of()) {
+            .Ok(table) => kept.push(ShelfPart { at: i, table }),
+            .Err(reason) => fail BuildFault { reason: "${parts[i].path}: $reason. Run the same command again" },
+        }
+    }
+    kept.sort_by({ (a: ShelfPart, b: ShelfPart) -> std.Ordering => a.at.cmp(b.at) })
+    shelf = move kept
+}

@@ -1,0 +1,232 @@
+namespace bfits_catalog
+
+const COLUMNS: str = "source_id,solution_id,ra,dec,flux,flux_error"
+const BEFORE_FLUX: str = ",\"["
+const BETWEEN_ARRAYS: str = "]\",\"["
+const AFTER_ERRORS: str = "]\""
+const NEWLINE: u8 = 10
+const LARGEST_EXPONENT: i64 = 60
+const EXPONENT_DIGITS_LIMIT: i64 = 1_000_000
+
+@derive(Copy, Eq)
+pub struct TileStars {
+    tile: u64
+    bands: [u64; 3]
+    without_light: u64
+    at_band_limit: u64
+}
+
+pub fn TileStars.stars(tile: TileStars) -> u64 { tile.bands[0] + tile.bands[1] + tile.bands[2] }
+
+pub struct StarTable {
+    tiles: Vec<TileStars>
+    stars: Vec<u8>
+}
+
+pub struct TableReader {
+    text: Vec<u8>
+    line: u64
+    fault: str
+    priv first_cell: u64
+    priv last_cell: u64
+    priv has_columns: bool
+    priv previous_id: Option<u64>
+    priv tiles: Vec<TileStars>
+    priv stars: Vec<u8>
+    priv fitter: Fitter
+    priv powers: Vec<f64>
+}
+
+pub fn TableReader.new(file: EsaFile) -> TableReader {
+    let powers: Vec<f64> = []
+    for exponent in -LARGEST_EXPONENT..=LARGEST_EXPONENT { powers.push(std.num.parse_f64("1e$exponent") ?? 0.0) }
+    TableReader { text: [], line: 0, fault: "", first_cell: file.first_cell, last_cell: file.last_cell, has_columns: false, previous_id: .None, tiles: [], stars: [], fitter: Fitter.new(), powers }
+}
+
+pub fn TableReader.read_lines(mut reader: TableReader) {
+    let text = std.mem.take(mut reader.text)
+    let start: u64 = 0
+    while reader.fault.is_empty() {
+        let end = std.bytes.find_byte(text.view_of(), start, text.len(), NEWLINE)
+        if end == text.len() { break }
+        reader.read_line(text[start..end])
+        start = end + 1
+    }
+    if reader.fault.is_empty() { text.consume(start) } else { text.clear() }
+    reader.text = move text
+}
+
+pub fn TableReader.finish(move reader: TableReader) -> StarTable fails { BuildFault } {
+    if reader.fault.is_empty() && !reader.text.is_empty() { reader.fault = "the last line is cut off" }
+    if reader.fault.is_empty() && !reader.has_columns { reader.fault = "there is no line with column names" }
+    if !reader.fault.is_empty() { fail BuildFault { reason: "line ${reader.line}: ${reader.fault}" } }
+    let stars = sorted_into_bands(reader.stars.view_of(), reader.tiles.view_of())
+    StarTable { tiles: reader.tiles.clone(), stars }
+}
+
+priv fn sorted_into_bands(stars: [u8], tiles: [TileStars]) -> Vec<u8> {
+    let sorted: Vec<u8> = Vec.with_capacity_u8(stars.len)
+    let start: u64 = 0
+    for tile in tiles {
+        let end = start + tile.stars() * STAR_BYTES
+        for band in 0..BAND_COUNT {
+            for star in 0..tile.stars() {
+                let at = start + star * STAR_BYTES
+                if band_of(read_star(stars, at).milli_magnitude) == band { sorted.push_bytes(stars[at..at + STAR_BYTES]) }
+            }
+        }
+        start = end
+    }
+    sorted
+}
+
+priv fn TableReader.read_line(mut reader: TableReader, line: [u8]) {
+    reader.line += 1
+    if line.len > 0 && line[0] == '#' { return }
+    if reader.has_columns {
+        reader.read_star_line(line)
+        return
+    }
+    if line.len == COLUMNS.len() && is_text_at(line, 0, COLUMNS) { reader.has_columns = true } else { reader.fault = "the columns are not $COLUMNS" }
+}
+
+priv fn TableReader.read_star_line(mut reader: TableReader, line: [u8]) {
+    let commas: [u64; 4] = [0; 4]
+    let from: u64 = 0
+    for i in 0..4 {
+        let comma = std.bytes.find_byte(line, from, line.len, ',')
+        if comma == line.len {
+            reader.fault = "it does not have six columns"
+            return
+        }
+        commas[i] = comma
+        from = comma + 1
+    }
+    let id = whole_number(line[0..commas[0]])
+    let right_ascension_read = decimal_number(line[commas[1] + 1..commas[2]])
+    let declination_read = decimal_number(line[commas[2] + 1..commas[3]])
+    let .Some(source_id) = id else {
+        reader.fault = "the star number or the position is not a number"
+        return
+    }
+    let .Some(right_ascension) = right_ascension_read else {
+        reader.fault = "the star number or the position is not a number"
+        return
+    }
+    let .Some(declination) = declination_read else {
+        reader.fault = "the star number or the position is not a number"
+        return
+    }
+    if reader.previous_id is .Some(previous) && source_id <= previous {
+        reader.fault = "the star numbers do not rise"
+        return
+    }
+    let cell = cell_of_star(source_id)
+    if cell < reader.first_cell || cell > reader.last_cell {
+        reader.fault = "star $source_id lies outside the cells of this file"
+        return
+    }
+    if right_ascension < 0.0 || right_ascension >= 360.0 || declination.abs() > 90.0 {
+        reader.fault = "star $source_id has an impossible position"
+        return
+    }
+    if !is_text_at(line, commas[3], BEFORE_FLUX) {
+        reader.fault = "the spectrum does not start where it should"
+        return
+    }
+    let samples: [f64; 343] = [0.0; 343]
+    let flux_end = reader.read_samples(line, commas[3] + BEFORE_FLUX.len(), mut samples)
+    if !reader.fault.is_empty() { return }
+    if !is_text_at(line, flux_end, BETWEEN_ARRAYS) || !is_text_at(line, line.len - AFTER_ERRORS.len(), AFTER_ERRORS) {
+        reader.fault = "the line does not end with two arrays"
+        return
+    }
+    reader.previous_id = .Some(source_id)
+    let tile = tile_of_star(source_id)
+    if reader.tiles.is_empty() || reader.tiles[reader.tiles.len() - 1].tile != tile { reader.tiles.push(TileStars { tile, bands: [0, 0, 0], without_light: 0, at_band_limit: 0 }) }
+    let last = reader.tiles.len() - 1
+    match pack_star(StarReading { source_id, right_ascension, declination, samples }, reader.fitter, mut reader.stars) {
+        .WithoutLight => reader.tiles[last].without_light += 1,
+        .Packed { band, is_at_limit } => {
+            reader.tiles[last].bands[band] += 1
+            if is_at_limit { reader.tiles[last].at_band_limit += 1 }
+        },
+    }
+}
+
+priv fn TableReader.read_samples(mut reader: TableReader, line: [u8], start: u64, mut samples: [f64; 343]) -> u64 {
+    let at = start
+    for sample in 0..SAMPLE_COUNT {
+        let is_negative = at < line.len && line[at] == '-'
+        if is_negative { at += 1 }
+        let mantissa: f64 = 0.0
+        let digits: u64 = 0
+        let decimals: i64 = 0
+        let has_point = false
+        while at < line.len {
+            let byte = line[at]
+            if byte >= '0' && byte <= '9' {
+                mantissa = mantissa * 10.0 + (byte - 48).to_f64()
+                digits += 1
+                if has_point { decimals += 1 }
+            } else if byte == '.' && !has_point {
+                has_point = true
+            } else {
+                break
+            }
+            at += 1
+        }
+        let exponent: i64 = 0
+        let has_exponent = true
+        if at < line.len && (line[at] == 'E' || line[at] == 'e') {
+            at += 1
+            let is_small = at < line.len && line[at] == '-'
+            if is_small || at < line.len && line[at] == '+' { at += 1 }
+            has_exponent = false
+            while at < line.len && line[at] >= '0' && line[at] <= '9' {
+                exponent = std.num.min(exponent * 10 + (line[at] - '0').to_i64(), EXPONENT_DIGITS_LIMIT)
+                has_exponent = true
+                at += 1
+            }
+            if is_small { exponent = -exponent }
+        }
+        let power = exponent - decimals
+        if digits == 0 || !has_exponent || power.abs() > LARGEST_EXPONENT {
+            reader.fault = "flux value ${sample + 1} of $SAMPLE_COUNT is not a number"
+            return at
+        }
+        let value = mantissa * reader.powers[(power + LARGEST_EXPONENT).to_u64()]
+        samples[sample] = if is_negative { -value } else { value }
+        let is_last = sample == SAMPLE_COUNT - 1
+        if at >= line.len || line[at] != (if is_last { ']' } else { ',' }) {
+            reader.fault = "the spectrum does not have exactly $SAMPLE_COUNT values"
+            return at
+        }
+        if !is_last { at += 1 }
+    }
+    at
+}
+
+priv fn digits_end(text: [u8], from: u64) -> u64 {
+    let at = from
+    while at < text.len && text[at] >= '0' && text[at] <= '9' { at += 1 }
+    at
+}
+
+priv fn decimal_number(text: [u8]) -> Option<f64> {
+    let whole_at: u64 = if text.len > 0 && text[0] == '-' { 1 } else { 0 }
+    let at = digits_end(text, whole_at)
+    if at == whole_at { return .None }
+    if at < text.len && text[at] == '.' {
+        let end = digits_end(text, at + 1)
+        if end == at + 1 { return .None }
+        at = end
+    }
+    if at < text.len && text[at] == 'E' {
+        let exponent_at = if at + 1 < text.len && text[at + 1] == '-' { at + 2 } else { at + 1 }
+        at = digits_end(text, exponent_at)
+        if at == exponent_at { return .None }
+    }
+    if at != text.len { return .None }
+    (try std.num.parse_f64_bytes(text)).ok()
+}

@@ -2,7 +2,7 @@ namespace bfits
 
 /// Measures raw FITS camera frames and draws previews of them.
 @derive(cli.Command)
-@cli.Command(name: "bfits", version: "1.1.0")
+@cli.Command(name: "bfits", version: "1.2.0")
 pub enum App {
     /// Measure one frame, and draw its preview in the same pass if asked.
     Analyze { args: Analyze },
@@ -20,6 +20,8 @@ pub enum App {
     Solve { args: bfits_solve.Solve },
     /// Give a colour stack true colours, from the Gaia spectra of its own stars.
     Spcc { args: bfits_spcc.Spcc },
+    /// Build or check a star catalogue for bfits spcc.
+    Catalog { args: bfits_catalog.Catalog },
 }
 
 @derive(cli.Command)
@@ -357,6 +359,7 @@ pub fn run(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
             .Background(args) => bfits_bg.run_background(args),
             .Solve(args) => bfits_solve.run_solve(args),
             .Spcc(args) => bfits_spcc.run_spcc(args),
+            .Catalog(args) => bfits_catalog.run_catalog(args),
         }
     } catch { usage => cli.report(usage) }
 }

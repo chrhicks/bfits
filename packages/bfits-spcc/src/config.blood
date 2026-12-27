@@ -26,7 +26,7 @@ pub struct Config {
     network_most_seconds: u64 = 86_400
     first_provider_seconds: u64 = 60
     first_provider_share: u64 = 2
-    user_agent: str = "bfits/1.1"
+    user_agent: str = "bfits/1.2"
     max_rows: u64 = 100_000
     max_reply_bytes: u64 = 40_000_000
     connect_seconds: u64 = 10

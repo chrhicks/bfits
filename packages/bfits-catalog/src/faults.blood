@@ -1,0 +1,31 @@
+namespace bfits_catalog
+
+const EXIT_DONE: u8 = 0
+const EXIT_FAILED: u8 = 1
+const EXIT_REFUSED: u8 = 2
+
+pub struct Refusal { reason: str }
+
+pub struct BuildFault { reason: str }
+
+pub struct Damaged {
+    file: str
+    reason: str
+}
+
+pub fn io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such file or folder",
+        .Denied => "permission denied",
+        .Exists => "it already exists",
+        .NotDir => "a part of the path is not a folder",
+        .IsDir => "it is a folder",
+        .Invalid => "the path or file is not valid",
+        .NotEmpty => "the folder is not empty",
+        .TimedOut => "it timed out",
+        .BrokenPipe => "the reader went away",
+        .UnexpectedEof => "the file ended early",
+        .WouldBlock => "it is busy",
+        .Other { code } => "system error $code",
+    }
+}

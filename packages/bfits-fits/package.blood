@@ -1,5 +1,5 @@
 Package {
     name: "bfits_fits"
-    version: "1.1.0"
+    version: "1.2.0"
     src: "src"
 }

@@ -1,0 +1,53 @@
+namespace bfits_catalog
+
+const TILES_MOST_BYTES: u64 = 4_194_304
+
+pub fn read_tiles(list_or_file: std.path.OsPath) -> Vec<u64> needs { std.sys.Fs } fails { Refusal } {
+    let text = list_or_file.to_str() catch { std.Malformed { .. } => fail tiles_refusal("its path is not valid UTF-8") }
+    if is_list(text) { return parse_tiles(text)? }
+    let bytes = std.sys.Fs.read_regular_bounded(text, TILES_MOST_BYTES) catch { std.sys.IoError { kind, .. } => fail tiles_refusal("\"$text\" is neither a list of tiles nor a file that can be read: ${io_reason(kind)}") }
+    parse_tiles(bytes.to_str() catch { _ => fail tiles_refusal("\"$text\" is not a text file") })?
+}
+
+priv fn tiles_refusal(reason: str) -> Refusal { Refusal { reason: "--tiles can't be used: $reason" } }
+
+priv fn is_blank(byte: u8) -> bool { byte == ' ' || byte == ',' || byte >= 9 && byte <= 13 }
+
+priv fn is_list(text: str) -> bool {
+    for byte in std.bytes.of_str(text) {
+        if !is_blank(byte) && byte != '-' && !(byte >= '0' && byte <= '9') { return false }
+    }
+    true
+}
+
+pub fn parse_tiles(text: str) -> Vec<u64> fails { Refusal } {
+    let is_wanted: Vec<bool> = Vec.filled(TILE_COUNT, false)
+    let bytes = std.bytes.of_str(text)
+    let at: u64 = 0
+    while at < bytes.len() {
+        if is_blank(bytes[at]) {
+            at += 1
+            continue
+        }
+        let start = at
+        while at < bytes.len() && !is_blank(bytes[at]) { at += 1 }
+        let word = bytes[start..at].to_str() ?? "?"
+        let .Some((first, last)) = tile_span(bytes[start..at]) else { fail tiles_refusal("\"$word\" is not a tile number or a span such as 536-539") }
+        if last < first || last >= TILE_COUNT { fail tiles_refusal("\"$word\" is not within 0 to ${TILE_COUNT - 1}") }
+        for tile in first..=last { is_wanted[tile] = true }
+    }
+    let tiles: Vec<u64> = []
+    for tile in 0..TILE_COUNT {
+        if is_wanted[tile] { tiles.push(tile) }
+    }
+    if tiles.is_empty() { fail tiles_refusal("it names no tile") }
+    tiles
+}
+
+priv fn tile_span(word: [u8]) -> Option<(u64, u64)> {
+    let hyphen = std.bytes.find_byte(word, 0, word.len, '-')
+    let .Some(first) = whole_number(word[0..hyphen]) else { return .None }
+    if hyphen == word.len { return .Some((first, first)) }
+    let .Some(last) = whole_number(word[hyphen + 1..word.len]) else { return .None }
+    .Some((first, last))
+}

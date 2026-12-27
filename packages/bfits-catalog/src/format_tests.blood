@@ -1,0 +1,68 @@
+namespace bfits_catalog
+
+const EMPTY_DIGEST: str = "e3b0c44298fc1c14"
+
+priv fn made_index() -> CatalogueIndex {
+    let index = CatalogueIndex { counts: Vec.filled(BLOCK_COUNT, NOT_IN_CATALOGUE), digests: Vec.filled(BLOCK_COUNT * BLOCK_DIGEST_BYTES, 0) }
+    let digest = std.crypto.sha256([])
+    for band in 0..BAND_COUNT {
+        index.counts[block_of(539, band)] = 0
+        for i in 0..BLOCK_DIGEST_BYTES { index.digests[block_of(539, band) * BLOCK_DIGEST_BYTES + i] = digest[i] }
+    }
+    index.counts[block_of(539, 2)] = 5
+    index
+}
+
+test "the licence text is the one that every catalogue carries" {
+    let text = std.bytes.of_str(licence_text())
+    assert text.len() == 1323 && hex_sha256(text.view_of()) == "3fd962cad53321b0035ade0ddc6621c08da36964f3c4189915ba7206251d9ac3"
+}
+
+test "the head of a shard has every field in its place" {
+    let index = made_index()
+    let head = encode_shard_head("sixteen-letters!", 8, index.shard_counts(8))
+    assert head.len() == SHARD_HEAD_BYTES
+    assert std.enc.hex_str(head[0..56]) == "42464954535850310100000000040000c40000000200050008000000030003000000a84300008040ac000000010000000500000000000000"
+    assert is_text_at(head.view_of(), 56, "sixteen-letters!") && std.enc.hex_str(head[72..96]) == "78ecc832b036983a00000000000000000000000000000000"
+    for i in 0..BLOCKS_PER_SHARD {
+        let expected = if i == 81 || i == 82 { 0u32 } else if i == 83 { 5 } else { NOT_IN_CATALOGUE }
+        assert std.bytes.load_u32_le(head.view_of(), 96 + 4 * i) == expected
+    }
+    for at in 864u64..992 { assert head[at] == 0 }
+    assert std.bytes.eq(std.crypto.sha256(head[0..992]), head[992..1024])
+}
+
+test "an index keeps absent and empty tiles apart" {
+    let index = made_index()
+    let bytes = encode_index("a", index)
+    assert bytes.len() == INDEX_BYTES && std.enc.hex_str(bytes[0..64]) == "42464954535849310100000002000500003000000300000061000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    let read = read_index_entries(bytes.view_of())
+    assert read.counts == index.counts && read.digests == index.digests && encode_index("a", read) == bytes
+    assert std.enc.hex_str(read.digest(block_of(539, 0))) == EMPTY_DIGEST && std.enc.hex_str(read.digest(block_of(538, 0))) == "0000000000000000"
+    assert std.bytes.load_u32_le(bytes.view_of(), 64 + 12 * block_of(538, 0)) == 0xffff_ffff && std.bytes.load_u32_le(bytes.view_of(), 64 + 12 * block_of(539, 0)) == 0
+    assert stars_in_blocks(read.counts.view_of()) == 5 && shard_name(8) == "shards/008.xp" && shard_name(191) == "shards/191.xp"
+}
+
+test "names have 1 to 16 characters" {
+    for (name, is_good) in [("a", true), ("sixteen-letters!", true), ("seventeen-letters", false), ("", false), ("caf\u{e9}", false), ("a\nb", false)] { assert is_catalogue_name(name) == is_good }
+}
+
+test "a part gives back what was put in, and any change is found" {
+    let file = EsaFile { stem: "XpSampledMeanSpectrum_034496-034700", md5: "0123456789abcdef0123456789abcdef", first_cell: 34_496, last_cell: 34_700 }
+    let reader = TableReader.new(file)
+    reader.text.push_bytes(std.bytes.of_str(made_table([made_star(34_496, 1, 12.0), made_star(34_601, 2, 14.5)])))
+    reader.read_lines()
+    let table = TableReader.finish(move reader)?
+    let bytes = encode_part(file, table)
+    assert is_text_at(bytes.view_of(), 0, "BFITSXPP") && bytes.len() == 72 + 2 * 24 + 2 * 196
+    let .Ok(read) = decode_part(file, bytes.view_of()) else { assert false }
+    assert read.tiles == table.tiles && read.stars == table.stars
+    assert read.block(540, 2) == table.stars[196..392] && read.block(540, 0).len == 0 && read.block(541, 0).len == 0
+    for (at, reason) in [(0u64, "it is not a part file of this version"), (8, "it is not a part file of this version"), (24, "it was made from another version of ESA's file"), (40, "its checksum is wrong"), (72, "its checksum is wrong"), (511, "its checksum is wrong"), (12, "its size is wrong"), (16, "its size is wrong")] {
+        let changed = bytes.clone()
+        changed[at] = changed[at] ^ 1
+        assert decode_part(file, changed.view_of()) is .Err(found) && found == reason
+    }
+    assert decode_part(file, bytes[0..71]) is .Err(_)
+    assert decode_part(EsaFile { last_cell: 34_500, ..file }, bytes.view_of()) is .Err(found) && found == "it has a tile that is not in ESA's file"
+}

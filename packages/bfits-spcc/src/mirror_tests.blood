@@ -103,7 +103,7 @@ test "several pieces go out in one curl run, each with all the limits" {
         for words in all_words(base)? {
             let pieces = times_in(words, "\n--url\n")
             assert words.starts_with("-q\n--fail-early\n") && (pieces == 2 || pieces == blocks) && times_in(words, "\n--next\n") == pieces - 1
-            for limit in ["\n--proto\n=https\n", "\n--max-redirs\n0\n", "\n--max-filesize\n", "\n--connect-timeout\n10\n", "\n--max-time\n20\n", "\n--tlsv1.2\n", "\n--globoff\n", "\n--fail\n", "\n--range\n", "\n--user-agent\nbfits/1.1\n"] { assert times_in(words, limit) == pieces }
+            for limit in ["\n--proto\n=https\n", "\n--max-redirs\n0\n", "\n--max-filesize\n", "\n--connect-timeout\n10\n", "\n--max-time\n20\n", "\n--tlsv1.2\n", "\n--globoff\n", "\n--fail\n", "\n--range\n", "\n--user-agent\nbfits/1.2\n"] { assert times_in(words, limit) == pieces }
             for banned in ["\n-L\n", "\n--location", "\n-k\n", "\n--insecure", "\n-H\n", "\n--header", "\n--referer", "\n--cookie", "\n--user\n", "\n-x\n", base.clone()] { assert !words.contains(banned) }
         }
         let batched = Config { gaia_mirror_pieces: 2, ..config.clone() }

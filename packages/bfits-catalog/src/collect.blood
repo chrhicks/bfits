@@ -1,0 +1,186 @@
+namespace bfits_catalog
+
+const PAUSE_STEP_MS: u64 = 100
+const MILLISECONDS_PER_SECOND: u64 = 1_000
+const LONGEST_GROWTH: u64 = 10
+const NOT_AS_EXPECTED: str = "The checksum is right, so ESA's file differs from what this program expects"
+
+enum Collected {
+    Done { part: Part }
+    Failed { reason: str }
+    Stopped
+}
+
+enum StarsEnd {
+    Read { table: StarTable }
+    Again { reason: str, wait_seconds: Option<u64> }
+    Failed { reason: str }
+    Stopped
+}
+
+priv fn undelivered(name: str, reason: str) -> str { "ESA's archive did not deliver $name: $reason. Finished parts are kept, so run the same command again" }
+
+pub fn fetch_listing(config: Config) -> Vec<EsaFile> needs { std.sys.Process, std.sys.Clock } fails { BuildFault } {
+    let stop = std.sync.Atomic.new(false)
+    let attempt: u64 = 1
+    loop {
+        let text: Vec<u8> = []
+        let end = fetch(LISTING_NAME, config.listing_most_bytes, config, stop) { bytes => text.push_bytes(bytes) }
+        match end {
+            .Arrived => return read_listing(text.view_of())?,
+            .Again { reason, wait_seconds } => {
+                if attempt >= config.tries { fail BuildFault { reason: undelivered(LISTING_NAME, reason) } }
+                pause(attempt, wait_seconds, config, stop)
+            },
+            .Failed { reason } => fail BuildFault { reason: undelivered(LISTING_NAME, reason) },
+            .Stopped => fail BuildFault { reason: undelivered(LISTING_NAME, "it was stopped") },
+        }
+        attempt += 1
+    }
+}
+
+priv fn pause(attempt: u64, wait_seconds: Option<u64>, config: Config, stop: std.sync.Atomic<bool>) needs { std.sys.Clock } {
+    let left = config.retry_pause_ms << std.num.min(attempt - 1, LONGEST_GROWTH)
+    if wait_seconds is .Some(seconds) { left = std.num.max(left, std.num.min(seconds, config.retry_after_most_seconds) * MILLISECONDS_PER_SECOND) }
+    while left > 0 && !stop.load(.Relaxed) {
+        let step = std.num.min(left, PAUSE_STEP_MS)
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        left -= step
+    }
+}
+
+pub fn collect_parts(work: str, files: [EsaFile], concurrency: u64, config: Config) -> Vec<Part> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { BuildFault } {
+    let stop = std.sync.Atomic.new(false)
+    let finished = std.sync.Atomic.new<u64>(0)
+    let collected = std.tasks.for_n_bounded(files.len, concurrency) { i =>
+        if stop.load(.Relaxed) { return Collected.Stopped }
+        let file = files[i]
+        let reused = reused_part(work, file)
+        let is_reused = reused is .Done { .. }
+        let end = if is_reused { reused } else { collect_part(work, file, config, stop) }
+        match end {
+            .Done { part } => {
+                let count = finished.fetch_add(1, .Relaxed) + 1
+                say("$count of ${files.len}: ${file.stem}, ${part.stars()} stars${if is_reused { ", already there" } else { "" }}")
+            },
+            .Failed { .. } => stop.store(true, .Relaxed),
+            .Stopped => {},
+        }
+        end
+    }
+    let parts: Vec<Part> = []
+    for one in collected {
+        if one is .Failed { reason } { fail BuildFault { reason: reason.clone() } }
+    }
+    for one in move collected {
+        if one is .Done { part } { parts.push(part.clone()) }
+    }
+    if parts.len() != files.len { fail BuildFault { reason: "the build was stopped" } }
+    parts
+}
+
+priv fn reused_part(work: str, file: EsaFile) -> Collected needs { std.sys.Fs, std.sys.Stdio } {
+    let path = part_path(work, file)
+    match (try read_part_bytes(path)) {
+        .Ok(bytes) => match decode_part(file, bytes.view_of()) {
+            .Ok(table) => .Done { part: Part { file: file.clone(), path, tiles: table.tiles.clone() } },
+            .Err(reason) => {
+                say("$path: $reason, so the file is fetched again")
+                .Stopped
+            },
+        },
+        .Err(error) => {
+            if !(error.kind is .NotFound) { say("$path: ${io_reason(error.kind)}, so the file is fetched again") }
+            .Stopped
+        },
+    }
+}
+
+priv fn collect_part(work: str, file: EsaFile, config: Config, stop: std.sync.Atomic<bool>) -> Collected needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let attempt: u64 = 1
+    loop {
+        match fetch_stars(file, config, stop) {
+            .Read { table } => return match (try write_part(work, file, table)) {
+                .Ok(part) => .Done { part },
+                .Err(error) => .Failed { reason: "${part_path(work, file)} can't be written: ${io_reason(error.kind)}" },
+            },
+            .Again { reason, wait_seconds } => {
+                if attempt >= config.tries { return .Failed { reason: undelivered(file.name(), reason) } }
+                pause(attempt, wait_seconds, config, stop)
+            },
+            .Failed { reason } => return .Failed { reason: reason.clone() },
+            .Stopped => return .Stopped,
+        }
+        attempt += 1
+    }
+}
+
+priv fn fetch_stars(file: EsaFile, config: Config, stop: std.sync.Atomic<bool>) -> StarsEnd needs { std.sys.Clock, std.sys.Process } {
+    let md5 = Md5.new()
+    let gunzip = Gunzip.new(config)
+    let reader = TableReader.new(file)
+    let end = fetch(file.name(), config.file_most_bytes, config, stop) { bytes =>
+        md5.update(bytes)
+        gunzip.push(bytes, mut reader)
+    }
+    match end {
+        .Arrived => {},
+        .Again { reason, wait_seconds } => return .Again { reason: reason.clone(), wait_seconds },
+        .Failed { reason } => return .Failed { reason: undelivered(file.name(), reason) },
+        .Stopped => return .Stopped,
+    }
+    if Md5.finish_hex(move md5) != file.md5 { return .Again { reason: "it arrived damaged, its MD5 is not the one in the list of files", wait_seconds: .None } }
+    gunzip.finish(mut reader)
+    if !gunzip.fault.is_empty() { return .Failed { reason: "${file.name()} can't be unpacked: ${gunzip.fault}. $NOT_AS_EXPECTED" } }
+    match (try TableReader.finish(move reader)) {
+        .Ok(table) => .Read { table },
+        .Err(BuildFault { reason }) => .Failed { reason: "${file.name()} $reason. $NOT_AS_EXPECTED" },
+    }
+}
+
+struct Gunzip {
+    decoder: std.compress.gzip.Decoder
+    step_bytes: u64
+    fault: str
+}
+
+priv fn Gunzip.new(config: Config) -> Gunzip {
+    Gunzip { decoder: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: config.text_most_bytes }), step_bytes: config.text_step_bytes, fault: "" }
+}
+
+priv fn Gunzip.push(mut gunzip: Gunzip, bytes: [u8], mut reader: TableReader) {
+    if !gunzip.fault.is_empty() { return }
+    let next = bytes
+    loop {
+        let (_, produced) = gunzip.decoder.push_bounded(next, gunzip.step_bytes, mut reader.text) catch { error => {
+            gunzip.fault = gzip_reason(error)
+            return
+        } }
+        reader.read_lines()
+        if produced == 0 { return }
+        next = bytes[0..0]
+    }
+}
+
+priv fn Gunzip.finish(mut gunzip: Gunzip, mut reader: TableReader) {
+    while gunzip.fault.is_empty() {
+        let produced = gunzip.decoder.finish_bounded(gunzip.step_bytes, mut reader.text) catch { error => {
+            gunzip.fault = gzip_reason(error)
+            return
+        } }
+        reader.read_lines()
+        if produced == 0 { return }
+    }
+}
+
+priv fn gzip_reason(error: std.compress.gzip.Error) -> str {
+    match error {
+        .BadMagic => "it is not a gzip file",
+        .Truncated => "it is cut off",
+        .ChecksumMismatch => "its gzip checksum is wrong",
+        .OutputTooLarge => "its text is too large",
+        _ => "its gzip data is broken",
+    }
+}
+
+pub fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bfits catalog: $text") }

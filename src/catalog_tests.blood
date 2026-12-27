@@ -1,0 +1,72 @@
+namespace bfits.catalog_tests
+
+struct Said { code: u8, out: str, err: str }
+
+priv fn say(words: Vec<str>) -> Said needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
+        let code = bfits.run(words)
+        Said { code, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+test "catalog is listed with its two commands and their options" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert say(["--help"])?.out.contains("catalog") && say(["--version"])?.out.contains("1.2.0")
+        let group = say(["catalog", "--help"])?
+        assert group.code == 0 && group.out.contains("build") && group.out.contains("verify")
+        let build = say(["catalog", "build", "--help"])?
+        assert build.code == 0
+        for option in ["--out", "--work", "--tiles", "--name", "--concurrency", "--address", "--network-timeout", "--silence-timeout", "gaia-dr3-xp-v1", "GAIA_XP_ADDRESS"] { assert build.out.contains(option) }
+        assert say(["catalog", "verify", "--help"])?.code == 0
+    }
+}
+
+test "a catalog command that lacks something is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("bfits-catalog")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        let cases: Vec<Vec<str>> = [["build"], ["build", "--out", "$root/out"], ["build", "--work", "$root/work"], ["verify"], ["mend"]]
+        for case in cases {
+            let words: Vec<str> = ["catalog"]
+            for word in case { words.push(word.clone()) }
+            assert say(words)?.code == 2
+        }
+        let plain = say(["catalog", "build", "--out", "$root/out", "--work", "$root/work", "--tiles", "539", "--address", "http://127.0.0.1:9"])?
+        assert plain.code == 2 && plain.err.contains("https://")
+        let absent = say(["catalog", "verify", "$root/none"])?
+        assert absent.code == 1 && absent.err.contains("manifest.json is damaged")
+        assert std.sys.Fs.list(root)?.is_empty()
+    }
+}
+
+test "spcc's reader takes a catalogue that this program built" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.r#test.TempDir.with_prefix("bfits-catalog")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let root = folder.path().clone()
+        bfits_catalog.write_archive(root, bfits_catalog.made_files(), "")?
+        provide { std.sys.Stdio.Capture } {
+            let summary = bfits_catalog.build_catalogue(bfits_catalog.made_plan(root), bfits_catalog.made_config(root))?
+            assert summary.stars == 8
+        }
+        let checked = say(["catalog", "verify", "$root/catalogue"])?
+        assert checked.code == 0 && checked.out == "regional-test is complete: 8 stars, 3 tiles, 1 shards, 446379 bytes. Every checksum matches\n"
+
+        let catalog = bfits_spcc.open_catalog("$root/catalogue")?
+        let index = bfits_spcc.read_index(std.sys.Fs.read("$root/catalogue/index.bin")?)?
+        assert index.holds(539) && index.holds(540) && index.holds(543) && !index.holds(541) && index.absent_of([539, 541, 542]) == 2
+        let stars: u64 = 0
+        for band in 0u64..3 {
+            for tile in [539u64, 540, 543] { stars += index.stars_of(tile, band) }
+        }
+        assert stars == 8
+        let _ = catalog
+
+        let damaged = std.sys.Fs.read("$root/catalogue/shards/008.xp")?
+        damaged[2000] = damaged[2000] ^ 1
+        std.sys.Fs.write("$root/catalogue/shards/008.xp", damaged)?
+        let refused = say(["catalog", "verify", "$root/catalogue"])?
+        assert refused.code == 1 && refused.out.is_empty() && refused.err.contains("shards/008.xp is damaged")
+    }
+}

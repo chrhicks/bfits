@@ -1,0 +1,110 @@
+namespace bfits_catalog
+
+const ADDRESS_VARIABLE: str = "GAIA_XP_ADDRESS"
+const ADDRESS_START: str = "https://"
+const ADDRESS_REFUSED: str = "?#@\\\"'<>`{}|^"
+const MOST_CONCURRENCY: u64 = 64
+const MOST_SECONDS: u64 = 86_400
+
+pub fn run_catalog(options: Catalog) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } { run_with(options, Config {}) }
+
+pub fn run_with(options: Catalog, config: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    try {
+        let summary = match options {
+            .Build { args } => {
+                let settings = build_config(args, config)?
+                build_catalogue(build_plan(args)?, settings)?
+            },
+            .Verify { args } => verify_catalogue(path_text("the catalogue folder", args.folder)?, config)?,
+        }
+        std.sys.Stdio.write_out("${summary.text()}\n")?
+        EXIT_DONE
+    } catch {
+        Refusal { reason } => {
+            say(reason)
+            EXIT_REFUSED
+        },
+        BuildFault { reason } => {
+            say(reason)
+            EXIT_FAILED
+        },
+        Damaged { file, reason } => {
+            say("$file is damaged: $reason")
+            EXIT_FAILED
+        },
+        std.sys.IoError { kind, path } => {
+            say("$path: ${io_reason(kind)}")
+            EXIT_FAILED
+        },
+    }
+}
+
+priv fn path_text(label: str, path: std.path.OsPath) -> str fails { Refusal } {
+    let text = path.to_str() catch { std.Malformed { .. } => fail Refusal { reason: "the path of $label is not valid UTF-8" } }
+    if text.is_empty() { fail Refusal { reason: "the path of $label is empty" } }
+    text
+}
+
+priv fn build_config(options: Build, config: Config) -> Config needs { std.sys.Env, std.sys.Fs } fails { Refusal } {
+    let given = options.address.clone() ?? std.sys.Env.var_non_empty(ADDRESS_VARIABLE) ?? config.address.clone()
+    for (label, seconds) in [("--network-timeout", options.network_timeout), ("--silence-timeout", options.silence_timeout)] {
+        if seconds == 0 || seconds > MOST_SECONDS { fail Refusal { reason: "$label must be from 1 to $MOST_SECONDS seconds" } }
+    }
+    Config { address: checked_address(given)?, curl_program: found_curl(config), file_seconds: options.network_timeout, silent_seconds: options.silence_timeout, ..config.clone() }
+}
+
+pub fn checked_address(given: str) -> str fails { Refusal } {
+    let end = given.len()
+    while end > 0 && given[..end].ends_with("/") { end -= 1 }
+    let address = given[..end].clone()
+    if !given.starts_with(ADDRESS_START) || address.len() <= ADDRESS_START.len() { fail Refusal { reason: "the address of ESA's files must start with $ADDRESS_START and a host name. Check --address or $ADDRESS_VARIABLE" } }
+    let refused = std.bytes.of_str(ADDRESS_REFUSED)
+    for byte in std.bytes.of_str(address) {
+        if byte <= ' ' || byte > '~' || std.bytes.find_byte(refused.view_of(), 0, refused.len(), byte) != refused.len() { fail Refusal { reason: "the address of ESA's files must be a plain folder address, without a user name, password, ? or #. Check --address or $ADDRESS_VARIABLE" } }
+    }
+    if address[ADDRESS_START.len()..].starts_with("/") || address[ADDRESS_START.len()..].starts_with(":") { fail Refusal { reason: "the address of ESA's files has no host name. Check --address or $ADDRESS_VARIABLE" } }
+    address
+}
+
+priv fn build_plan(options: Build) -> BuildPlan needs { std.sys.Fs } fails { Refusal } {
+    if !is_catalogue_name(options.name) { fail Refusal { reason: "--name must be 1 to $NAME_BYTES printable ASCII characters" } }
+    if options.concurrency == 0 || options.concurrency > MOST_CONCURRENCY { fail Refusal { reason: "--concurrency must be from 1 to $MOST_CONCURRENCY" } }
+    let tiles = if options.tiles is .Some(given) { read_tiles(given)? } else { every_tile() }
+    let out = standing_path("--out", path_text("--out", options.out)?)?
+    let work = standing_path("--work", path_text("--work", options.work)?)?
+    if work == out || work.starts_with("$out/") { fail Refusal { reason: "--work can't be --out or a folder inside it" } }
+    check_vacant(out)?
+    BuildPlan { out, work, name: options.name.clone(), tiles, concurrency: options.concurrency }
+}
+
+priv fn standing_path(label: str, text: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    let missing: Vec<str> = []
+    let base = std.path.normalize(text)
+    loop {
+        match (try std.path.resolve(base)) {
+            .Ok(found) => {
+                let path = found
+                for i in 0..missing.len() { path = std.path.join(path, missing[missing.len() - 1 - i]) }
+                return path
+            },
+            .Err(error) => {
+                if !(error.kind is .NotFound) { fail Refusal { reason: "$label can't be used: ${io_reason(error.kind)}" } }
+                if (try std.sys.Fs.lstat(base)) is .Ok(_) { fail Refusal { reason: "$label is a link that points to nothing" } }
+                missing.push(std.path.file_name(base) catch { _ => fail Refusal { reason: "$label needs a folder name" } })
+                let parent = std.path.parent(base) ?? ""
+                base = if parent.is_empty() { "." } else { parent }
+            },
+        }
+    }
+}
+
+priv fn check_vacant(out: str) needs { std.sys.Fs } fails { Refusal } {
+    match (try std.sys.Fs.list(out)) {
+        .Ok(entries) => {
+            if !entries.is_empty() { fail Refusal { reason: "$out already holds files. A finished catalogue never changes, so choose another folder" } }
+        },
+        .Err(error) => {
+            if !(error.kind is .NotFound) { fail Refusal { reason: "--out can't be used: ${io_reason(error.kind)}" } }
+        },
+    }
+}

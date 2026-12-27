@@ -1,0 +1,97 @@
+namespace bfits_catalog
+
+pub const SAMPLE_COUNT: u64 = 343
+pub const POINT_COUNT: u64 = 172
+pub const FIRST_WAVELENGTH: u64 = 336
+pub const POINT_STEP: u64 = 4
+const SAMPLE_STEP: f64 = 2.0
+const PLANCK: f64 = 6.62607015e-34
+const LIGHT_SPEED: f64 = 299_792_458.0
+const NANOMETRES_PER_METRE: f64 = 1.0e9
+const FULL_BYTE: f64 = 255.0
+const NEIGHBOUR_SHARE: f64 = 0.5
+const DIAGONAL: f64 = 1.5
+const EDGE_DIAGONAL: f64 = 1.25
+const OFF_DIAGONAL: f64 = 0.25
+
+pub struct Fitter {
+    pivots: [f64; 172]
+    ratios: [f64; 172]
+    photon_weights: [f64; 343]
+}
+
+pub fn Fitter.new() -> Fitter {
+    let pivots: [f64; 172] = [0.0; 172]
+    let ratios: [f64; 172] = [0.0; 172]
+    let ratio = 0.0
+    for point in 0..POINT_COUNT {
+        let is_edge = point == 0 || point == POINT_COUNT - 1
+        let pivot = (if is_edge { EDGE_DIAGONAL } else { DIAGONAL }) - OFF_DIAGONAL * ratio
+        ratio = OFF_DIAGONAL / pivot
+        pivots[point] = pivot
+        ratios[point] = ratio
+    }
+    Fitter { pivots, ratios, photon_weights: photon_weights() }
+}
+
+priv fn photon_weights() -> [f64; 343] {
+    let weights: [f64; 343] = [0.0; 343]
+    let first = FIRST_WAVELENGTH.to_f64()
+    let last = first + SAMPLE_STEP * (SAMPLE_COUNT - 1).to_f64()
+    let scale = G_APERTURE_SQUARE_METRES / (PLANCK * LIGHT_SPEED * NANOMETRES_PER_METRE)
+    for i in 0..G_WAVELENGTHS {
+        let wavelength = G_FIRST_WAVELENGTH + G_WAVELENGTH_STEP * i.to_f64()
+        if wavelength < first || wavelength > last { continue }
+        let is_edge = wavelength == first || wavelength == last
+        let photons = scale * wavelength * G_TRANSMISSIVITY[i] * G_WAVELENGTH_STEP * (if is_edge { 0.5 } else { 1.0 })
+        let position = (wavelength - first) / SAMPLE_STEP
+        let sample = std.num.min(position.floor().to_u64(), SAMPLE_COUNT - 2)
+        let share = position - sample.to_f64()
+        weights[sample] += photons * (1.0 - share)
+        weights[sample + 1] += photons * share
+    }
+    weights
+}
+
+pub fn Fitter.points(fitter: Fitter, samples: [f64; 343]) -> [f64; 172] {
+    let points: [f64; 172] = [0.0; 172]
+    let previous = 0.0
+    for point in 0..POINT_COUNT {
+        let at = 2 * point
+        let below = if point == 0 { 0.0 } else { samples[at - 1] }
+        let above = if point == POINT_COUNT - 1 { 0.0 } else { samples[at + 1] }
+        previous = (samples[at] + NEIGHBOUR_SHARE * (below + above) - OFF_DIAGONAL * previous) / fitter.pivots[point]
+        points[point] = previous
+    }
+    for back in 1..POINT_COUNT {
+        let point = POINT_COUNT - 1 - back
+        previous = points[point] - fitter.ratios[point] * previous
+        points[point] = previous
+    }
+    points
+}
+
+pub fn Fitter.magnitude(fitter: Fitter, samples: [f64; 343]) -> Option<f64> {
+    let electrons = 0.0
+    for sample in 0..SAMPLE_COUNT { electrons += fitter.photon_weights[sample] * samples[sample] }
+    if !(electrons > 0.0) || !electrons.is_finite() { return .None }
+    .Some(G_ZERO_POINT - 2.5 * electrons.log10())
+}
+
+pub fn peak_of(points: [f64; 172]) -> f32 {
+    let peak = 0.0
+    for point in points {
+        if point > peak { peak = point }
+    }
+    peak.to_f32()
+}
+
+pub fn pack_point(flux: f64, peak: f32) -> u8 {
+    let light = if flux > 0.0 { flux } else { 0.0 }
+    std.num.min(FULL_BYTE, rounded(FULL_BYTE * (light / peak.to_f64()).sqrt())).to_u8()
+}
+
+pub fn rounded(value: f64) -> f64 {
+    let below = value.floor()
+    if value - below >= 0.5 { below + 1.0 } else { below }
+}

@@ -1,0 +1,98 @@
+namespace bfits_catalog
+
+pub const FORMAT_VERSION: u32 = 1
+pub const GAIA_RELEASE: u16 = 3
+pub const SHARD_HEAD_BYTES: u64 = 1024
+pub const INDEX_BYTES: u64 = 442_464
+pub const BLOCK_DIGEST_BYTES: u64 = 8
+pub const BLOCKS_PER_SHARD: u64 = 192
+pub const BLOCK_COUNT: u64 = 36_864
+pub const NOT_IN_CATALOGUE: u32 = 0xffff_ffff
+pub const NAME_BYTES: u64 = 16
+const SHARD_MAGIC: str = "BFITSXP1"
+const INDEX_MAGIC: str = "BFITSXI1"
+const SQUARE_ROOT_ENCODING: u32 = 1
+const DIGEST_BYTES: u64 = 32
+const SHARD_COUNTS_AT: u64 = 96
+const INDEX_HEAD_BYTES: u64 = 64
+const INDEX_ENTRY_BYTES: u64 = 12
+
+pub struct CatalogueIndex {
+    counts: Vec<u32>
+    digests: Vec<u8>
+}
+
+pub fn block_of(tile: u64, band: u64) -> u64 { tile * BAND_COUNT + band }
+
+pub fn stars_in_block(count: u32) -> u64 { if count == NOT_IN_CATALOGUE { 0 } else { count.to_u64() } }
+
+pub fn stars_in_blocks(counts: [u32]) -> u64 {
+    let stars: u64 = 0
+    for count in counts { stars += stars_in_block(count) }
+    stars
+}
+
+pub fn shard_name(shard: u64) -> str { "shards/${shard / 100}${shard / 10 % 10}${shard % 10}.xp" }
+
+pub fn CatalogueIndex.shard_counts(index: CatalogueIndex, shard: u64) -> [u32] from { index } { index.counts[shard * BLOCKS_PER_SHARD..(shard + 1) * BLOCKS_PER_SHARD] }
+
+pub fn CatalogueIndex.digest(index: CatalogueIndex, block: u64) -> [u8] from { index } { index.digests[block * BLOCK_DIGEST_BYTES..(block + 1) * BLOCK_DIGEST_BYTES] }
+
+priv fn push_zeros(mut bytes: Vec<u8>, until: u64) { bytes.resize_u8(until, 0) }
+
+pub fn encode_shard_head(name: str, shard: u64, counts: [u32]) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity_u8(SHARD_HEAD_BYTES)
+    bytes.push_str(SHARD_MAGIC)
+    bytes.push_u32_le(FORMAT_VERSION)
+    bytes.push_u32_le(SHARD_HEAD_BYTES.to_u32())
+    bytes.push_u32_le(STAR_BYTES.to_u32())
+    bytes.push_u16_le(SHARD_LEVEL)
+    bytes.push_u16_le(TILE_LEVEL)
+    bytes.push_u32_le(shard.to_u32())
+    bytes.push_u16_le(GAIA_RELEASE)
+    bytes.push_u16_le(BAND_COUNT.to_u16())
+    bytes.push_u32_le(FIRST_WAVELENGTH.to_f32().to_bits())
+    bytes.push_u32_le(POINT_STEP.to_f32().to_bits())
+    bytes.push_u32_le(POINT_COUNT.to_u32())
+    bytes.push_u32_le(SQUARE_ROOT_ENCODING)
+    bytes.push_u64_le(stars_in_blocks(counts))
+    bytes.push_str(name)
+    push_zeros(mut bytes, 72)
+    for edge in BAND_EDGES { bytes.push_u16_le(edge.to_u16()) }
+    push_zeros(mut bytes, SHARD_COUNTS_AT)
+    for count in counts { bytes.push_u32_le(count) }
+    push_zeros(mut bytes, SHARD_HEAD_BYTES - DIGEST_BYTES)
+    let digest = std.crypto.sha256(bytes.view_of())
+    bytes.push_bytes(digest)
+    bytes
+}
+
+pub fn encode_index(name: str, index: CatalogueIndex) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity_u8(INDEX_BYTES)
+    bytes.push_str(INDEX_MAGIC)
+    bytes.push_u32_le(FORMAT_VERSION)
+    bytes.push_u16_le(SHARD_LEVEL)
+    bytes.push_u16_le(TILE_LEVEL)
+    bytes.push_u32_le(TILE_COUNT.to_u32())
+    bytes.push_u32_le(BAND_COUNT.to_u32())
+    bytes.push_str(name)
+    push_zeros(mut bytes, INDEX_HEAD_BYTES)
+    for block in 0..BLOCK_COUNT {
+        bytes.push_u32_le(index.counts[block])
+        bytes.push_bytes(index.digest(block))
+    }
+    let digest = std.crypto.sha256(bytes.view_of())
+    bytes.push_bytes(digest)
+    bytes
+}
+
+pub fn read_index_entries(bytes: [u8]) -> CatalogueIndex {
+    let counts: Vec<u32> = []
+    let digests: Vec<u8> = []
+    for block in 0..BLOCK_COUNT {
+        let at = INDEX_HEAD_BYTES + INDEX_ENTRY_BYTES * block
+        counts.push(std.bytes.load_u32_le(bytes, at))
+        digests.push_bytes(bytes[at + 4..at + INDEX_ENTRY_BYTES])
+    }
+    CatalogueIndex { counts, digests }
+}

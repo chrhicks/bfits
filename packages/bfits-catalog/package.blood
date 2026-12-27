@@ -1,0 +1,6 @@
+Package {
+    name: "bfits_catalog"
+    version: "1.2.0"
+    entry: "bfits_catalog.main"
+    src: "src"
+}

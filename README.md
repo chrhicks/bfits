@@ -2,8 +2,9 @@
 
 Astrophotography FITS processing in [Blood](https://github.com/anomalyco/blood):
 frame measurement, stretched previews, calibrated deep-sky stacking, full-resolution
-incremental live stacking, sky background extraction, plate solving, and
-spectrophotometric colour calibration in one native binary.
+incremental live stacking, sky background extraction, plate solving,
+spectrophotometric colour calibration, and the Gaia star catalogue it uses, in one
+native binary.
 No daemon, no temporary FITS files, and no external imaging dependencies.
 
 ## Build
@@ -30,8 +31,9 @@ other tools. `solve` and `spcc` also need the files under [Data](#data).
 
 ## Data
 
-Two folders of data are optional: one for `solve`, one for `spcc`. Every other
-command works without them, and `bfits` never writes to them.
+These folders of data are optional: a star catalogue for `solve`, and curves and star
+spectra for `spcc`. Every other command works without them. `solve` and `spcc` only
+read them.
 
 ### Star catalogue for `solve`
 
@@ -68,9 +70,10 @@ the folder it looked in. If `XDG_DATA_HOME` is set, the default is
 
 These need no setup: `spcc` downloads the spectra of a field on its first run and
 keeps them. A `bfits-xp` version 1 catalogue is better, on this computer or on a
-web server:
+web server. You already have `bfits`, so just run:
 
 ```sh
+bfits catalog build --out /path/to/gaia-xp --work /path/to/gaia-xp-work
 export BFITS_GAIA_CATALOG=/path/to/gaia-xp
 bfits spcc stack-solved.fit --sensor "Sony IMX571" --gaia-source local --out colour.fit
 ```
@@ -78,8 +81,8 @@ bfits spcc stack-solved.fit --sensor "Sony IMX571" --gaia-source local --out col
 It holds the Gaia DR3 spectra down to G 15, every 4 nm from 336 to 1020 nm. GAVO
 has one point every 10 nm, which is too coarse for narrow filters: on a dual-band
 test stack that put red off by about 1%, and the catalogue takes this error away.
-There is no public mirror yet. [`tools/gaia-xp-build`](tools/gaia-xp-build/README.md)
-builds the catalogue, for the whole sky or for some tiles, from ESA's files.
+There is no public mirror yet. The whole sky takes 6.8 GB once it is built, and
+[`--tiles`](#catalog) builds only the part you need.
 
 The star data is ESA's, under [CC BY-NC 3.0 IGO](https://creativecommons.org/licenses/by-nc/3.0/igo/):
 commercial use needs ESA's permission. This covers the data, not `bfits`. Pictures
@@ -268,8 +271,31 @@ bfits spcc --list-sensors
 - `--gaia-catalog <DIR>` (or `BFITS_GAIA_CATALOG`) names a folder with a `bfits-xp` catalogue, see [Star spectra](#star-spectra-for-spcc). It is only read. `--gaia-mirror <URL>` (or `BFITS_GAIA_MIRROR`) names the same files on an `https` server that answers range requests.
 - `--gaia-source auto|local|mirror|gavo|zenodo` picks where spectra come from. `auto` (default) tries the local catalogue, the mirror, GAVO and Zenodo in this order. Any other choice uses only that source. The output names the source that was used.
 - Without a catalogue or a mirror, spectra come from the GAVO data centre in Heidelberg. If GAVO fails or times out, `spcc` falls back to Siril's published Gaia XP catalogue on Zenodo (record `17988559`, Knagg-Baugh, Richard, Melis, Cass; CC BY-NC 3.0 IGO). Narrow fields with few bright stars also get fainter spectra, G 15 up to and including 17.65, from GAVO only. Without them `spcc` goes on with the brighter stars and warns.
-- Downloads go through `curl` on `PATH` (with `/usr/bin/curl` fallback) and may take `--network-timeout` seconds in total (default `120`). Requests hold sky tile numbers, brightness limits and file names only, under `bfits/1.1`. What was downloaded stays in `--gaia-cache <DIR>` (or `BFITS_GAIA_CACHE`, default `bfits/gaia-xp` in your cache folder), so later runs need no network. `--offline` never asks.
+- Downloads go through `curl` on `PATH` (with `/usr/bin/curl` fallback) and may take `--network-timeout` seconds in total (default `120`). Requests hold sky tile numbers, brightness limits and file names only, under `bfits/1.2`. What was downloaded stays in `--gaia-cache <DIR>` (or `BFITS_GAIA_CACHE`, default `bfits/gaia-xp` in your cache folder), so later runs need no network. `--offline` never asks.
 - Exit codes: `0` written, `3` too few stars or no position found, `2` bad arguments, names, paths or picture, `1` reading, writing or the network failed.
+
+### `catalog`
+
+Build the star catalogue for `spcc` from the Gaia DR3 sampled mean spectra in ESA's
+archive, or check one:
+
+```sh
+bfits catalog build --out gaia-xp --work gaia-xp-work
+bfits catalog build --out gaia-xp-m33 --work gaia-xp-work --tiles 536-539,549,560-561 --name gaia-xp-m33
+bfits catalog verify gaia-xp
+```
+
+- `--out <DIR>` must be absent or empty. A finished catalogue never changes.
+- `--work <DIR>` keeps one finished part per ESA file. After a stop, the same command goes on from there. The parts are deleted once the finished catalogue has been read back and every checksum matches.
+- `--tiles <SPEC|FILE>` takes HEALPix level 5 numbers (nested order, 0 to 12287) and spans, or a file that lists them. Only the ESA files that hold those tiles are downloaded: 10 of 3,386 for 24 tiles in five regions. Without it, the whole sky is built.
+- `--name <NAME>` is the name inside the files, 1 to 16 ASCII characters (default `gaia-dr3-xp-v1`).
+- `--concurrency <N>` files are handled at the same time (default `8`). One file may take `--network-timeout` seconds (default `3600`), and a download that is silent for `--silence-timeout` seconds (default `60`) is tried again.
+- `--address <URL>` (or `GAIA_XP_ADDRESS`) names another `https` folder with the same files as ESA's.
+- Downloads go through `curl`. Requests hold file names only, under `bfits/1.2`. Every file is checked against ESA's own MD5 list.
+- The catalogue is put together in a new folder beside `--out`, named after it with `.staging-` and random characters, and moved into place when it is complete. Only that folder is removed when a build ends. A build that was killed can leave it behind, and it is then safe to delete.
+- `verify` reads every byte: the checksums in `manifest.json`, the index, the head of each shard, and each star's number, place, brightness and peak. It prints the number of stars, tiles, shards and bytes.
+- Each catalogue carries ESA's licence, credit and citations in `LICENSE.txt` and `manifest.json`, see [Star spectra](#star-spectra-for-spcc). Keep both files when you pass a catalogue on. The brightness of a star is worked out with the G curve of ESA's [Gaia EDR3 passbands](https://www.cosmos.esa.int/web/gaia/edr3-passbands) (Riello et al. 2021, [A&A 649, A3](https://doi.org/10.1051/0004-6361/202039587)).
+- Exit codes: `0` built or sound, `2` bad arguments or paths, `1` damaged, or reading, writing or the network failed.
 
 ## Performance
 
@@ -289,6 +315,7 @@ float RGB stacks:
 | `solve` (1 raw frame, hinted TAN-SIP / TAN) | 39 / 34 ms | 94 MiB | 0 | 51/51 solved; 0.25 px corner error |
 | `solve` (313 MB float32 RGB stack, blind) | 107 ms | 350 MiB | 0 | 0.25–0.35″ RMS; 204 ms with `--out` |
 | `spcc` (313 MB float32 RGB stack, spectra in the cache) | 0.8 s | 326 MiB | 0 | 1,219 stars on M 33; 4.7 s with one thread. The first run of a field also downloads 2–3 MB |
+| `catalog verify` (whole sky, 34.5 million stars, 6.8 GB) | 1.0 s | — | 0 | 12 s when the files are not in the filesystem cache |
 
 ## Input, output, and safety
 
@@ -330,16 +357,17 @@ bfits stack lights/ --out stack.fit \
 
 ## Workspace
 
-The repository is a five-package Blood workspace (`workspace.blood`) with no
+The repository is a six-package Blood workspace (`workspace.blood`) with no
 dependencies beyond Blood's standard library, its `image` package and `mallopt`
 from glibc, which keeps `stack` within `--max-mem`. Only the first
-`spcc` run of a field needs another program, `curl`:
+`spcc` run of a field and `catalog build` need another program, `curl`:
 
 - `src/` — root `bfits` package (`analyze`, `preview`, `batch`, `stack`, `livestack`, CLI dispatch, FITS I/O, calibration, registration, warping, Winsorized clipping, and tests).
-- `packages/bfits-fits/` — `bfits_fits` FITS container library (multi-extension files, tile decompression, row reads, overscan trimming), used by all other packages.
+- `packages/bfits-fits/` — `bfits_fits` FITS container library (multi-extension files, tile decompression, row reads, overscan trimming), used by every package that reads pictures.
 - `packages/bfits-bg/` — standalone `bfits_bg` library and CLI package wired into `bfits background` (`bfits_bg.run_background`), usable independently inside any Blood workspace.
 - `packages/bfits-solve/` — standalone `bfits_solve` plate solver, wired into `bfits solve` (`bfits_solve.run_solve`).
 - `packages/bfits-spcc/` — standalone `bfits_spcc` colour calibration, wired into `bfits spcc` (`bfits_spcc.run_spcc`).
+- `packages/bfits-catalog/` — standalone `bfits_catalog` star catalogue builder and checker, wired into `bfits catalog` (`bfits_catalog.run_catalog`).
 
 ## License
 

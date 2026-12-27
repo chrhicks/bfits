@@ -1,0 +1,21 @@
+namespace bfits_catalog
+
+pub fn replace_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let unfinished = "$path.unfinished"
+    write_and_sync(unfinished, bytes, .Truncate)?
+    std.sys.Fs.rename(unfinished, path)?
+}
+
+pub fn write_and_sync(path: str, bytes: [u8], how: std.sys.OpenHow) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, how)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+pub fn sync_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))? }
+
+pub fn hex_sha256(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    std.enc.hex_32(digest)
+}

@@ -1,0 +1,122 @@
+namespace bfits_catalog
+
+priv fn near(value: f64, expected: f64, error: f64) -> bool { (value - expected).abs() <= error }
+
+priv fn narrow_lines() -> [f64; 343] {
+    sampled({ wavelength =>
+        let hydrogen = (wavelength - 656.3) / 5.0
+        let oxygen = (wavelength - 500.7) / 5.0
+        1.0e-15 * (1.0 + 0.3 * (wavelength / 120.0).sin()) * (1.0 - 0.4 * (-(hydrogen * hydrogen)).exp() - 0.3 * (-(oxygen * oxygen)).exp())
+    })
+}
+
+priv fn line_between(points: [f64; 172], sample: u64) -> f64 {
+    if sample % 2 == 0 { points[sample / 2] } else { (points[(sample - 1) / 2] + points[(sample + 1) / 2]) / 2.0 }
+}
+
+priv fn unpacked(byte: u8, peak: f32) -> f64 {
+    let share = byte.to_f64() / 255.0
+    peak.to_f64() * share * share
+}
+
+test "the embedded G passband is ESA's" {
+    let sum = 0.0
+    let highest = 0.0
+    for value in G_TRANSMISSIVITY {
+        sum += value
+        highest = std.num.max(highest, value)
+    }
+    assert G_TRANSMISSIVITY[0] == 2.37366962e-08 && G_TRANSMISSIVITY[16] == 0.0565974619 && G_TRANSMISSIVITY[730] == 0.00241251048
+    assert near(sum, 317.3251505351168, 0.000000001) && highest == 0.718591257
+}
+
+test "the fit gives back a curve that is straight between the points" {
+    let points = Fitter.new().points(sampled({ wavelength => 3.0 + (wavelength - 600.0).abs() / 100.0 }))
+    for i in 0..POINT_COUNT { assert near(points[i], 3.0 + (336.0 + 4.0 * i.to_f64() - 600.0).abs() / 100.0, 0.000000000001) }
+}
+
+test "the fit leaves no error that any point could still reduce" {
+    let samples = sampled({ wavelength => 1.0 + (wavelength * 1.7).sin() + (wavelength / 31.0).cos() })
+    let points = Fitter.new().points(samples)
+    let errors: Vec<f64> = []
+    for i in 0..SAMPLE_COUNT { errors.push(line_between(points, i) - samples[i]) }
+    for i in 0..POINT_COUNT {
+        let below = if i == 0 { 0.0 } else { errors[2 * i - 1] }
+        let above = if i == POINT_COUNT - 1 { 0.0 } else { errors[2 * i + 1] }
+        assert near(errors[2 * i] + (below + above) / 2.0, 0.0, 0.000000000001)
+    }
+}
+
+test "the fit keeps the light around narrow lines, which picking every second value does not" {
+    let samples = narrow_lines()
+    let points = Fitter.new().points(samples)
+    let picked: [f64; 172] = [0.0; 172]
+    for i in 0..POINT_COUNT { picked[i] = samples[2 * i] }
+    for centre in [656u64, 500] {
+        let truth = 0.0
+        let fitted = 0.0
+        let rough = 0.0
+        for i in 0..SAMPLE_COUNT {
+            let wavelength = 336 + 2 * i
+            if wavelength < centre - 20 || wavelength > centre + 20 { continue }
+            truth += samples[i]
+            fitted += line_between(points, i)
+            rough += line_between(picked, i)
+        }
+        let error = (fitted / truth - 1.0).abs()
+        assert error < 0.0002 && (rough / truth - 1.0).abs() > error
+    }
+}
+
+test "one byte per point stays within half a square-root step" {
+    let points = Fitter.new().points(narrow_lines())
+    let peak = peak_of(points)
+    let largest: u8 = 0
+    for point in points {
+        let byte = pack_point(point, peak)
+        largest = std.num.max(largest, byte)
+        assert near((unpacked(byte, peak) / peak.to_f64()).sqrt(), (point / peak.to_f64()).sqrt(), 0.5 / 255.0 + 0.0000001)
+    }
+    assert largest == 255
+    assert pack_point(-1.0e-18, 1.0e-16) == 0 && pack_point(0.0, 1.0) == 0 && pack_point(1.0, 1.0) == 255 && pack_point(1.1, 1.0) == 255
+    assert pack_point(0.25, 1.0) == 128 && pack_point(0.01, 1.0) == 26
+}
+
+test "halves round upwards on both sides of zero" {
+    let cases: Vec<(f64, f64)> = [(2.5, 3.0), (-2.5, -2.0), (2.4, 2.0), (-2.6, -3.0), (0.49999999999999994, 0.0), (0.0, 0.0), (-0.5, 0.0)]
+    for (value, expected) in cases { assert rounded(value) == expected }
+}
+
+test "G agrees with the AB zero point that ESA gives for the same filter" {
+    let flat: f64 = 3631.0e-26 * 10.0f64.pow(-0.4 * 12.0)
+    let samples = sampled({ wavelength => flat * 299_792_458.0 / (wavelength * 1.0e-9) / (wavelength * 1.0e-9) / 1.0e9 })
+    assert near(Fitter.new().magnitude(samples) ?? 0.0, 12.0 + 25.6873668671 - 25.8010446445, 0.005)
+}
+
+test "G rises by 2.5 for a tenth of the light, and no light has none" {
+    let fitter = Fitter.new()
+    let bright = narrow_lines()
+    let faint = bright
+    for i in 0..SAMPLE_COUNT { faint[i] = bright[i] / 10.0 }
+    assert near((fitter.magnitude(faint) ?? 0.0) - (fitter.magnitude(bright) ?? 0.0), 2.5, 0.000000000001)
+    assert fitter.magnitude([0.0; 343]).is_none() && fitter.magnitude([-1.0; 343]).is_none() && fitter.magnitude([f64.INFINITY; 343]).is_none()
+}
+
+priv fn packed(magnitude: f64, right_ascension: f64, declination: f64) -> (PackedStar, Packing) {
+    let out: Vec<u8> = []
+    let packing = pack_star(StarReading { source_id: 7, right_ascension, declination, samples: samples_of(made_flux(magnitude).view_of()) }, Fitter.new(), mut out)
+    (read_star(out.view_of(), 0), packing)
+}
+
+test "a star is packed to its limits, and a dark one is left out" {
+    let fitter = Fitter.new()
+    let (faint, faint_packing) = packed(15.004, 0.0, 90.0)
+    assert faint.milli_magnitude == 15000 && faint_packing == Packing.Packed { band: 2, is_at_limit: true } && faint.declination == 90.0
+    let (bright, bright_packing) = packed(-6.0, 359.99999999999, -90.0)
+    assert bright.milli_magnitude == -5000 && bright_packing == Packing.Packed { band: 0, is_at_limit: true } && bright.declination == -90.0 && bright.right_ascension == 0.0
+    let (edge, edge_packing) = packed(15.0, 180.0, 0.0)
+    assert edge.milli_magnitude == 15000 && edge_packing == Packing.Packed { band: 2, is_at_limit: false } && edge.right_ascension == 180.0 && edge.source_id == 7
+    let out: Vec<u8> = []
+    assert pack_star(StarReading { source_id: 7, right_ascension: 0.0, declination: 0.0, samples: [0.0; 343] }, fitter, mut out) == Packing.WithoutLight && out.is_empty()
+    for (level, band) in [(-5000i16, 0u64), (12999, 0), (13000, 1), (13999, 1), (14000, 2), (15000, 2)] { assert band_of(level) == band }
+}

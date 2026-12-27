@@ -1,0 +1,8 @@
+namespace bfits_catalog
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    try {
+        let options = cli.parse<Catalog>(std.os.args())?
+        provide { std.tasks.PoolTasks } { run_catalog(options) }
+    } catch { u => cli.report(u) }
+}

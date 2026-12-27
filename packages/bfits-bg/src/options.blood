@@ -2,7 +2,7 @@ namespace bfits_bg
 
 /// Flatten the sky background of a finished stack.
 @derive(cli.Command)
-@cli.Command(name: "bfits-bg", version: "1.1.0")
+@cli.Command(name: "bfits-bg", version: "1.2.0")
 pub struct Background {
     @cli.Command(positional: true, help: "Finished stack: 32-bit float FITS or .fits.fz, 1 or 3 planes")
     input: std.path.OsPath,

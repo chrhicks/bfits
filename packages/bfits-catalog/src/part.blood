@@ -1,0 +1,92 @@
+namespace bfits_catalog
+
+const PART_MAGIC: str = "BFITSXPP"
+const PART_VERSION: u32 = 1
+const PART_HEAD_BYTES: u64 = 72
+const PART_TILE_BYTES: u64 = 24
+const PART_MD5_AT: u64 = 24
+const PART_DIGEST_AT: u64 = 40
+const PART_MOST_BYTES: u64 = 4_294_967_296
+
+pub struct Part {
+    file: EsaFile
+    path: str
+    tiles: Vec<TileStars>
+}
+
+pub fn Part.stars(part: Part) -> u64 {
+    let stars: u64 = 0
+    for tile in part.tiles { stars += tile.stars() }
+    stars
+}
+
+pub fn part_path(work: str, file: EsaFile) -> str { std.path.join(work, "${file.stem}.part") }
+
+pub fn encode_part(file: EsaFile, table: StarTable) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for tile in table.tiles {
+        body.push_u32_le(tile.tile.to_u32())
+        for stars in tile.bands { body.push_u32_le(stars.to_u32()) }
+        body.push_u32_le(tile.without_light.to_u32())
+        body.push_u32_le(tile.at_band_limit.to_u32())
+    }
+    body.push_bytes(table.stars.view_of())
+    let bytes: Vec<u8> = Vec.with_capacity_u8(PART_HEAD_BYTES + body.len())
+    bytes.push_str(PART_MAGIC)
+    bytes.push_u32_le(PART_VERSION)
+    bytes.push_u32_le(table.tiles.len().to_u32())
+    bytes.push_u32_le((table.stars.len() / STAR_BYTES).to_u32())
+    bytes.push_u32_le(0)
+    let _ = bytes.push_hex_decoded(file.md5) ?? 0
+    bytes.push_bytes(std.crypto.sha256(body.view_of()))
+    bytes.push_bytes(body.view_of())
+    bytes
+}
+
+pub fn decode_part(file: EsaFile, bytes: [u8]) -> Result<StarTable, str> {
+    if bytes.len < PART_HEAD_BYTES || !is_text_at(bytes, 0, PART_MAGIC) || std.bytes.load_u32_le(bytes, 8) != PART_VERSION { return .Err("it is not a part file of this version") }
+    if std.enc.hex_str(bytes[PART_MD5_AT..PART_DIGEST_AT]) != file.md5 { return .Err("it was made from another version of ESA's file") }
+    let digest = std.crypto.sha256(bytes[PART_HEAD_BYTES..bytes.len])
+    if !std.bytes.eq(digest, bytes[PART_DIGEST_AT..PART_HEAD_BYTES]) { return .Err("its checksum is wrong") }
+    let tile_count = std.bytes.load_u32_le(bytes, 12).to_u64()
+    let star_count = std.bytes.load_u32_le(bytes, 16).to_u64()
+    if bytes.len != PART_HEAD_BYTES + tile_count * PART_TILE_BYTES + star_count * STAR_BYTES { return .Err("its size is wrong") }
+    let tiles: Vec<TileStars> = []
+    let stars: u64 = 0
+    for i in 0..tile_count {
+        let at = PART_HEAD_BYTES + i * PART_TILE_BYTES
+        let tile = TileStars {
+            tile: std.bytes.load_u32_le(bytes, at).to_u64(),
+            bands: [std.bytes.load_u32_le(bytes, at + 4).to_u64(), std.bytes.load_u32_le(bytes, at + 8).to_u64(), std.bytes.load_u32_le(bytes, at + 12).to_u64()],
+            without_light: std.bytes.load_u32_le(bytes, at + 16).to_u64(),
+            at_band_limit: std.bytes.load_u32_le(bytes, at + 20).to_u64(),
+        }
+        if tile.tile >= TILE_COUNT || !file.holds(tile.tile) { return .Err("it has a tile that is not in ESA's file") }
+        stars += tile.stars()
+        tiles.push(tile)
+    }
+    if stars != star_count { return .Err("its number of stars is wrong") }
+    .Ok(StarTable { tiles, stars: bytes[PART_HEAD_BYTES + tile_count * PART_TILE_BYTES..bytes.len].to_vec() })
+}
+
+pub fn write_part(work: str, file: EsaFile, table: StarTable) -> Part needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = part_path(work, file)
+    replace_file(path, encode_part(file, table).view_of())?
+    Part { file: file.clone(), path, tiles: table.tiles.clone() }
+}
+
+pub fn read_part_bytes(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_regular_bounded(path, PART_MOST_BYTES)?
+}
+
+pub fn StarTable.block(table: StarTable, tile: u64, band: u64) -> [u8] from { table } {
+    let star: u64 = 0
+    for one in table.tiles {
+        if one.tile == tile {
+            for brighter in 0..band { star += one.bands[brighter] }
+            return table.stars[star * STAR_BYTES..(star + one.bands[band]) * STAR_BYTES]
+        }
+        star += one.stars()
+    }
+    table.stars[0..0]
+}

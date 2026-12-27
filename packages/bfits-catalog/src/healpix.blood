@@ -1,0 +1,34 @@
+namespace bfits_catalog
+
+pub const CELL_COUNT: u64 = 786_432
+pub const TILE_COUNT: u64 = 12_288
+pub const SHARD_COUNT: u64 = 192
+pub const TILES_PER_SHARD: u64 = 64
+pub const SHARD_LEVEL: u16 = 2
+pub const TILE_LEVEL: u16 = 5
+const CELLS_PER_TILE: u64 = 64
+const CELL_SHIFT: u64 = 43
+const TILE_SHIFT: u64 = 49
+
+pub fn cell_of_star(source_id: u64) -> u64 { source_id >> CELL_SHIFT }
+
+pub fn tile_of_star(source_id: u64) -> u64 { source_id >> TILE_SHIFT }
+
+pub fn first_cell_of(tile: u64) -> u64 { tile * CELLS_PER_TILE }
+
+pub fn last_cell_of(tile: u64) -> u64 { tile * CELLS_PER_TILE + CELLS_PER_TILE - 1 }
+
+pub fn every_tile() -> Vec<u64> {
+    let tiles: Vec<u64> = []
+    for tile in 0..TILE_COUNT { tiles.push(tile) }
+    tiles
+}
+
+pub fn shards_of(tiles: [u64]) -> Vec<u64> {
+    let shards: Vec<u64> = []
+    for tile in tiles {
+        let shard = tile / TILES_PER_SHARD
+        if shards.is_empty() || shards[shards.len() - 1] != shard { shards.push(shard) }
+    }
+    shards
+}

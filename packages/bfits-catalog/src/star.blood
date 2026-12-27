@@ -1,0 +1,67 @@
+namespace bfits_catalog
+
+pub const STAR_BYTES: u64 = 196
+pub const BAND_COUNT: u64 = 3
+pub const BAND_EDGES: [i16; 4] = [-5000, 13000, 14000, 15000]
+const SPECTRUM_AT: u64 = 24
+const RIGHT_ASCENSION_STEPS: f64 = 4_294_967_296.0
+const RIGHT_ASCENSION_TURN: u64 = 4_294_967_296
+const DECLINATION_STEPS: f64 = 1_073_741_824.0
+const MILLIMAGNITUDES: f64 = 1000.0
+
+pub struct StarReading {
+    source_id: u64
+    right_ascension: f64
+    declination: f64
+    samples: [f64; 343]
+}
+
+@derive(Copy, Eq)
+pub enum Packing {
+    Packed { band: u64, is_at_limit: bool }
+    WithoutLight
+}
+
+pub fn band_of(milli_magnitude: i16) -> u64 {
+    if milli_magnitude < BAND_EDGES[1] { return 0 }
+    if milli_magnitude < BAND_EDGES[2] { 1 } else { 2 }
+}
+
+pub fn pack_star(star: StarReading, fitter: Fitter, mut out: Vec<u8>) -> Packing {
+    let points = fitter.points(star.samples)
+    let peak = peak_of(points)
+    let .Some(magnitude) = fitter.magnitude(star.samples) else { return .WithoutLight }
+    if !(peak > 0.0) || !peak.is_finite() { return .WithoutLight }
+    let measured = rounded(magnitude * MILLIMAGNITUDES)
+    let limited = std.num.min(BAND_EDGES[BAND_COUNT].to_f64(), std.num.max(BAND_EDGES[0].to_f64(), measured))
+    let declination = rounded(star.declination / 90.0 * DECLINATION_STEPS)
+    out.push_u64_le(star.source_id)
+    out.push_u32_le((rounded(star.right_ascension / 360.0 * RIGHT_ASCENSION_STEPS).to_u64() % RIGHT_ASCENSION_TURN).to_u32())
+    out.push_u32_le(std.num.min(DECLINATION_STEPS, std.num.max(-DECLINATION_STEPS, declination)).to_i32().to_u32())
+    out.push_u16_le(limited.to_i16().to_u16())
+    out.push_u16_le(0)
+    out.push_u32_le(peak.to_bits())
+    for point in points { out.push_byte(pack_point(point, peak)) }
+    .Packed { band: band_of(limited.to_i16()), is_at_limit: limited != measured }
+}
+
+@derive(Copy)
+pub struct PackedStar {
+    source_id: u64
+    right_ascension: f64
+    declination: f64
+    milli_magnitude: i16
+    reserved: u16
+    peak: f32
+}
+
+pub fn read_star(bytes: [u8], at: u64) -> PackedStar {
+    PackedStar {
+        source_id: std.bytes.load_u64_le(bytes, at),
+        right_ascension: std.bytes.load_u32_le(bytes, at + 8).to_f64() / RIGHT_ASCENSION_STEPS * 360.0,
+        declination: std.bytes.load_i32_le(bytes, at + 12).to_f64() / DECLINATION_STEPS * 90.0,
+        milli_magnitude: std.bytes.load_i16_le(bytes, at + 16),
+        reserved: std.bytes.load_u16_le(bytes, at + 18),
+        peak: f32.from_bits(std.bytes.load_u32_le(bytes, at + 20)),
+    }
+}

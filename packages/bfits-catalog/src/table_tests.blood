@@ -1,0 +1,81 @@
+namespace bfits_catalog
+
+priv fn made_esa_file() -> EsaFile { EsaFile { stem: "XpSampledMeanSpectrum_034601-035200", md5: "", first_cell: 34_601, last_cell: 35_200 } }
+
+priv fn table_of(text: str, step: u64) -> StarTable fails { BuildFault } {
+    let reader = TableReader.new(made_esa_file())
+    let bytes = std.bytes.of_str(text)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + step, bytes.len())
+        reader.text.push_bytes(bytes[at..end])
+        reader.read_lines()
+        at = end
+    }
+    TableReader.finish(move reader)?
+}
+
+priv fn fault_of(text: str) -> str {
+    try {
+        let _ = table_of(text, 777)?
+        "accepted"
+    } catch { BuildFault { reason } => reason }
+}
+
+priv fn with_flux(flux: str) -> str { "source_id,solution_id,ra,dec,flux,flux_error\n${made_star_number(34_601, 1)},1,10.5,-3.25,\"[$flux]\",\"[$flux]\"\n" }
+
+test "the same stars come out however the bytes of a table arrive" {
+    let text = made_table([made_star(34_601, 1, 14.2), made_star(34_601, 5, 12.0), made_star(34_620, 1, 13.0), made_star(34_700, 1, 13.5)])
+    let whole = table_of(text, 1_000_000)?
+    assert whole.tiles == [TileStars { tile: 540, bands: [1, 1, 1], without_light: 0, at_band_limit: 0 }, TileStars { tile: 542, bands: [0, 1, 0], without_light: 0, at_band_limit: 0 }]
+    let numbers: Vec<u64> = []
+    for i in 0..whole.stars.len() / STAR_BYTES { numbers.push(read_star(whole.stars.view_of(), i * STAR_BYTES).source_id) }
+    assert numbers == [made_star_number(34_601, 5), made_star_number(34_620, 1), made_star_number(34_601, 1), made_star_number(34_700, 1)]
+    for step in [1u64, 13, 4096] {
+        let pieces = table_of(text, step)?
+        assert pieces.stars == whole.stars && pieces.tiles == whole.tiles
+    }
+}
+
+test "a table that differs from what is expected is refused with its line" {
+    let good = made_table([made_star(34_601, 1, 12.0), made_star(34_602, 1, 13.0)])
+    let short = made_star(34_601, 1, 12.0)
+    short.flux.truncate(342)
+    let long = made_star(34_601, 1, 12.0)
+    long.flux.push(1.0e-16)
+    let outside = "star ${made_star_number(34_600, 1)} lies outside the cells of this file"
+    let nowhere = "star ${made_star_number(34_601, 1)} has an impossible position"
+    for (text, reason) in [
+        (good.clone(), "accepted"),
+        (made_table([made_star(34_602, 1, 13.0), made_star(34_601, 1, 12.0)]), "line 5: the star numbers do not rise"),
+        (made_table([made_star(34_601, 1, 13.0), made_star(34_601, 1, 13.0)]), "line 5: the star numbers do not rise"),
+        (made_table([made_star(34_600, 1, 12.0)]), "line 4: $outside"),
+        (made_table([short]), "line 4: the spectrum does not have exactly 343 values"),
+        (made_table([long]), "line 4: the spectrum does not have exactly 343 values"),
+        (good.replace("\"[", "\"[NaN,"), "line 4: flux value 1 of 343 is not a number"),
+        (good.replace("source_id,", "id,"), "line 3: the columns are not source_id,solution_id,ra,dec,flux,flux_error"),
+        (good[..good.len() - 100].clone(), "line 4: the last line is cut off"),
+        (made_table([MadeStar { declination: 91.0, ..made_star(34_601, 1, 12.0) }]), "line 4: $nowhere"),
+        (made_table([MadeStar { right_ascension: 360.0, ..made_star(34_601, 1, 12.0) }]), "line 4: $nowhere"),
+        (good.replace("]\",\"[", "]\" \"["), "line 4: the line does not end with two arrays"),
+        (good.replace(",\"[", ",[["), "line 4: the spectrum does not start where it should"),
+        (good.replace("${made_star_number(34_601, 1)}", "12x"), "line 4: the star number or the position is not a number"),
+        ("source_id,solution_id,ra,dec,flux,flux_error\n1,2,3\n", "line 2: it does not have six columns"),
+        ("", "line 0: there is no line with column names"),
+        ("# only\n", "line 1: there is no line with column names"),
+    ] { assert fault_of(text) == reason }
+}
+
+test "flux values are read in every notation, and strange ones are refused" {
+    let zeros: Vec<str> = []
+    for _ in 0u64..342 { zeros.push("0.0") }
+    let rest = std.text.join(zeros, ",")
+    for value in ["1.5E-16", "1.5e-16", "0.00000000000000015", "15E-17"] { assert fault_of(with_flux("$value,$rest")) == "accepted" }
+    for value in ["+1", "-", "", ".", "1E", "1E-", "1.2.3", "1E61", "1E-61", "1E99999999999999999999", "nan"] { assert fault_of(with_flux("$value,$rest")) != "accepted" }
+}
+
+test "positions are plain decimal numbers" {
+    let good: Vec<(str, f64)> = [("1", 1.0), ("-0.5", -0.5), ("4.5E-5", 0.000045), ("2E1", 20.0)]
+    for (text, value) in good { assert decimal_number(std.bytes.of_str(text).view_of()) == Option.Some(value) }
+    for text in ["", "-", "+1", "1.", ".5", "1e5", "1E", "1E+5", "1 ", "inf"] { assert decimal_number(std.bytes.of_str(text).view_of()).is_none() }
+}

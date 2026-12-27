@@ -1,0 +1,139 @@
+namespace bfits_catalog
+
+const MADE_STAR_NUMBER_STEP: u64 = 8_796_093_022_208
+const MADE_SOLUTION: str = "4545469030156206081"
+const MADE_CURL: str = "for word; do url=$$word; done\nname=$${url##*/}\nprintf '%s\\n' \"$$*\" >> \"$$base/words.txt\"\nprintf '%s\\n' \"$$name\" >> \"$$base/requests.txt\"\ntries=$$(grep -c -x -F \"$$name\" \"$$base/requests.txt\")\nstatus=200\nfile=$$base/archive/$$name\nwait=\n. \"$$base/hook.sh\"\nif [ $$status = 200 ] && [ ! -f \"$$file\" ]; then status=404; fi\nif [ $$status = 200 ]; then cat \"$$file\"; fi\nprintf '\\nbfits-status %s\\nbfits-wait %s\\n' \"$$status\" \"$$wait\" >&2\n[ $$status -lt 400 ] || exit 22\n"
+
+pub struct MadeStar {
+    source_id: u64
+    right_ascension: f64
+    declination: f64
+    flux: Vec<f64>
+}
+
+pub struct MadeFile {
+    name: str
+    bytes: Vec<u8>
+}
+
+pub fn made_star_number(cell: u64, count: u64) -> u64 { cell * MADE_STAR_NUMBER_STEP + count }
+
+pub fn samples_of(flux: [f64]) -> [f64; 343] {
+    let samples: [f64; 343] = [0.0; 343]
+    for i in 0..std.num.min(flux.len, SAMPLE_COUNT) { samples[i] = flux[i] }
+    samples
+}
+
+pub fn sampled(flux: f64 -> f64) -> [f64; 343] {
+    let samples: [f64; 343] = [0.0; 343]
+    for i in 0..SAMPLE_COUNT { samples[i] = flux(336.0 + 2.0 * i.to_f64()) }
+    samples
+}
+
+priv fn made_shape() -> [f64; 343] {
+    sampled({ wavelength =>
+        let line = (wavelength - 656.3) / 2.5
+        1.0e-16 * (1.0 + 0.4 * (wavelength / 90.0).sin()) * (1.0 - 0.5 * (-(line * line)).exp())
+    })
+}
+
+pub fn made_flux(magnitude: f64) -> Vec<f64> {
+    let shape = made_shape()
+    let own = Fitter.new().magnitude(shape) ?? 0.0
+    let scale = 10.0f64.pow(-0.4 * (magnitude - own))
+    let flux: Vec<f64> = []
+    for value in shape { flux.push(std.num.parse_f64(flux_text(value * scale)) ?? 0.0) }
+    flux
+}
+
+pub fn made_star(cell: u64, count: u64, magnitude: f64) -> MadeStar {
+    let cells = cell.to_f64()
+    let counts = count.to_f64()
+    let turn = cells * 0.137 + counts * 0.001
+    let height = cells * 0.071 + counts * 0.001
+    MadeStar { source_id: made_star_number(cell, count), right_ascension: turn - 360.0 * (turn / 360.0).floor(), declination: height - 180.0 * (height / 180.0).floor() - 90.0, flux: made_flux(magnitude) }
+}
+
+pub fn flux_text(value: f64) -> str {
+    if value == 0.0 { return "0.0" }
+    let exponent = value.abs().log10().floor().to_i64() - 7
+    let digits = (value.abs() * (std.num.parse_f64("1e${-exponent}") ?? 0.0)).round().to_u64()
+    while digits % 10 == 0 {
+        digits = digits / 10
+        exponent += 1
+    }
+    "${if value < 0.0 { "-" } else { "" }}${digits}E$exponent"
+}
+
+pub fn made_table(stars: Vec<MadeStar>) -> str {
+    let text = "# %ECSV 1.0\n# ---\nsource_id,solution_id,ra,dec,flux,flux_error\n"
+    for star in stars {
+        let values: Vec<str> = []
+        for value in star.flux { values.push(flux_text(value)) }
+        let flux = std.text.join(values, ",")
+        text.push("${star.source_id},$MADE_SOLUTION,${star.right_ascension},${star.declination},\"[$flux]\",\"[$flux]\"\n")
+    }
+    text
+}
+
+pub fn made_file(cells: str, stars: Vec<MadeStar>) -> MadeFile { packed_file(cells, made_table(stars)) }
+
+pub fn packed_file(cells: str, text: str) -> MadeFile { MadeFile { name: "XpSampledMeanSpectrum_$cells.csv.gz", bytes: std.compress.gzip.compress(std.bytes.of_str(text).view_of()) } }
+
+pub fn made_files() -> Vec<MadeFile> {
+    let partly_negative = made_star(34_611, 8, 13.7)
+    for i in 0..4 { partly_negative.flux[i] = -partly_negative.flux[i] / 10.0 }
+    [
+        made_file("000000-034600", [made_star(34_559, 1, 11.0), made_star(34_560, 1, 14.5), made_star(34_560, 7, 12.25), made_star(34_600, 2, 13.4)]),
+        made_file("034601-035200", [
+            made_star(34_601, 3, 12.9),
+            MadeStar { flux: Vec.filled(SAMPLE_COUNT, 0.0), ..made_star(34_602, 4, 12.0) },
+            made_star(34_603, 5, 15.004),
+            made_star(34_610, 6, 12.9997),
+            partly_negative,
+            made_star(34_700, 1, 14.0),
+        ]),
+        made_file("035201-786431", [made_star(35_300, 1, 10.0), made_star(786_431, 1, 9.5)]),
+    ]
+}
+
+pub fn made_listing(files: Vec<MadeFile>) -> str {
+    let text = ""
+    for file in files {
+        let md5 = Md5.new()
+        md5.update(file.bytes.view_of())
+        text.push("${Md5.finish_hex(move md5)}  ${file.name}\n")
+    }
+    text
+}
+
+pub fn write_archive(base: str, files: Vec<MadeFile>, hook: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree("$base/archive")?
+    std.sys.Fs.make_dir_all("$base/archive")?
+    for file in files { std.sys.Fs.write("$base/archive/${file.name}", file.bytes)? }
+    std.sys.Fs.write("$base/archive/$LISTING_NAME", std.bytes.of_str(made_listing(files)))?
+    std.sys.Fs.write("$base/hook.sh", std.bytes.of_str("$hook\n"))?
+    std.sys.Fs.write("$base/requests.txt", [])?
+    std.sys.Fs.write("$base/words.txt", [])?
+    std.sys.Fs.write("$base/curl.sh", std.bytes.of_str("base='$base'\n$MADE_CURL"))?
+}
+
+pub fn made_config(base: str) -> Config { Config { address: "https://archive.example/xp", curl_program: "/bin/sh", curl_first_words: ["$base/curl.sh"], retry_pause_ms: 1, text_step_bytes: 1000 } }
+
+pub fn requests(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let names: Vec<str> = []
+    for line in std.sys.Fs.read_text("$base/requests.txt")?.split("\n") {
+        if !line.is_empty() { names.push(line.clone()) }
+    }
+    names.sort()
+    names
+}
+
+pub fn made_plan(base: str) -> BuildPlan { BuildPlan { out: "$base/catalogue", work: "$base/work", name: "regional-test", tiles: [539, 540, 543], concurrency: 2 } }
+
+pub fn names_under(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(folder)? { names.push(entry.name.clone()) }
+    names.sort()
+    names
+}

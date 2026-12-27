@@ -3,6 +3,7 @@ packages/*/.blood/
 /bfits
 /bfits.new
 packages/bfits-bg/bfits-bg
+packages/bfits-catalog/bfits-catalog
 packages/bfits-solve/bfits-solve
 packages/bfits-spcc/bfits-spcc
 bench/

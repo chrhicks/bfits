@@ -1,0 +1,37 @@
+namespace bfits_catalog
+
+/// Build or check a star catalogue for bfits spcc.
+@derive(cli.Command)
+@cli.Command(name: "bfits-catalog", version: "1.2.0")
+pub enum Catalog {
+    /// Build a star catalogue from ESA's Gaia DR3 spectra.
+    Build { args: Build },
+    /// Check every byte of a finished star catalogue.
+    Verify { args: Verify },
+}
+
+@derive(cli.Command)
+pub struct Build {
+    @cli.Command(help: "Folder of the finished catalogue. It must be absent or empty", value_name: "DIR")
+    out: std.path.OsPath,
+    @cli.Command(help: "Folder for one finished part per ESA file. The same command goes on from there after a stop. The parts are deleted once the catalogue is checked", value_name: "DIR")
+    work: std.path.OsPath,
+    @cli.Command(help: "HEALPix level 5 tiles, such as 527,536-539, or a file that lists them. If absent, the whole sky", value_name: "SPEC|FILE")
+    tiles: Option<std.path.OsPath>,
+    @cli.Command(help: "Name inside the catalogue files, 1 to 16 ASCII characters", default: "gaia-dr3-xp-v1", value_name: "NAME")
+    name: str,
+    @cli.Command(help: "ESA files handled at the same time, from 1 to 64", default: "8", value_name: "N", section: "Download options")
+    concurrency: u64,
+    @cli.Command(help: "Folder with ESA's sampled mean spectra, as an https:// address. GAIA_XP_ADDRESS is used if absent, then ESA's own archive", value_name: "URL", section: "Download options")
+    address: Option<str>,
+    @cli.Command(help: "Longest time for one ESA file", default: "3600", value_name: "SECONDS", section: "Download options")
+    network_timeout: u64,
+    @cli.Command(help: "Longest time without a byte before a download is tried again", default: "60", value_name: "SECONDS", section: "Download options")
+    silence_timeout: u64,
+}
+
+@derive(cli.Command)
+pub struct Verify {
+    @cli.Command(positional: true, help: "Folder of the catalogue. It is only read", value_name: "DIR")
+    folder: std.path.OsPath,
+}

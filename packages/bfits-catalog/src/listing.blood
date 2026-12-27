@@ -1,0 +1,86 @@
+namespace bfits_catalog
+
+pub const LISTING_NAME: str = "_MD5SUM.txt"
+const FILE_START: str = "XpSampledMeanSpectrum_"
+const FILE_END: str = ".csv.gz"
+const MD5_DIGITS: u64 = 32
+const CELL_DIGITS: u64 = 6
+const SHOWN_CHARACTERS: u64 = 100
+
+pub struct EsaFile {
+    stem: str
+    md5: str
+    first_cell: u64
+    last_cell: u64
+}
+
+pub fn EsaFile.name(file: EsaFile) -> str { "${file.stem}$FILE_END" }
+
+pub fn EsaFile.holds(file: EsaFile, tile: u64) -> bool { file.first_cell <= last_cell_of(tile) && file.last_cell >= first_cell_of(tile) }
+
+pub fn files_holding(files: [EsaFile], tiles: [u64]) -> Vec<EsaFile> {
+    let holding: Vec<EsaFile> = []
+    let next: u64 = 0
+    for file in files {
+        while next < tiles.len && last_cell_of(tiles[next]) < file.first_cell { next += 1 }
+        if next < tiles.len && file.holds(tiles[next]) { holding.push(file.clone()) }
+    }
+    holding
+}
+
+pub fn read_listing(bytes: [u8]) -> Vec<EsaFile> fails { BuildFault } {
+    let text = bytes.to_str() catch { _ => fail listing_fault("it is not text") }
+    let files: Vec<EsaFile> = []
+    let next_cell: u64 = 0
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        let .Some(file) = read_row(std.bytes.of_str(line).view_of()) else { fail listing_fault("it has an unexpected line, \"${shown(line)}\"") }
+        if file.first_cell != next_cell || file.last_cell < file.first_cell { fail listing_fault("cell $next_cell should start the file that starts at cell ${file.first_cell}") }
+        next_cell = file.last_cell + 1
+        files.push(move file)
+    }
+    if next_cell != CELL_COUNT { fail listing_fault("it ends before cell $next_cell of $CELL_COUNT") }
+    files
+}
+
+priv fn listing_fault(reason: str) -> BuildFault { BuildFault { reason: "ESA's list of files can't be used: $reason" } }
+
+priv fn shown(line: str) -> str {
+    let kept: Vec<u8> = []
+    for byte in std.bytes.of_str(line) {
+        if kept.len() == SHOWN_CHARACTERS { break }
+        kept.push_byte(if byte >= ' ' && byte <= '~' { byte } else { '?' })
+    }
+    kept.to_str() ?? ""
+}
+
+priv fn read_row(line: [u8]) -> Option<EsaFile> {
+    let start = "  $FILE_START"
+    let first_at = MD5_DIGITS + start.len()
+    let last_at = first_at + CELL_DIGITS + 1
+    let end_at = last_at + CELL_DIGITS
+    if line.len != end_at + FILE_END.len() { return .None }
+    for byte in line[0..MD5_DIGITS] {
+        if !(byte >= '0' && byte <= '9' || byte >= 'a' && byte <= 'f') { return .None }
+    }
+    if !is_text_at(line, MD5_DIGITS, start) || line[last_at - 1] != '-' || !is_text_at(line, end_at, FILE_END) { return .None }
+    let .Some(first_cell) = whole_number(line[first_at..first_at + CELL_DIGITS]) else { return .None }
+    let .Some(last_cell) = whole_number(line[last_at..end_at]) else { return .None }
+    let md5 = line[0..MD5_DIGITS].to_str() ?? ""
+    let cells = line[first_at..end_at].to_str() ?? ""
+    .Some(EsaFile { stem: "$FILE_START$cells", md5, first_cell, last_cell })
+}
+
+pub fn is_text_at(bytes: [u8], at: u64, text: str) -> bool {
+    at + text.len() <= bytes.len && std.bytes.eq(bytes[at..at + text.len()], std.bytes.of_str(text).view_of())
+}
+
+pub fn whole_number(bytes: [u8]) -> Option<u64> {
+    if bytes.len == 0 || bytes.len > 19 { return .None }
+    let number: u64 = 0
+    for byte in bytes {
+        if byte < '0' || byte > '9' { return .None }
+        number = number * 10 + (byte - '0').to_u64()
+    }
+    .Some(number)
+}
