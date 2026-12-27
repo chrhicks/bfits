@@ -1,0 +1,12 @@
+namespace bfits_solve
+
+test "private text leaves every text card, and the note does not repeat it" {
+    for name in TEXT_CARDS {
+        for text in ["33.45N 112.07W", "20200101T123456", "someone@example.org"] {
+            let metadata = kept_metadata([Card { name: name.clone(), value: .Text(text.clone()) }])
+            assert metadata.cards.is_empty() && metadata.notes.len() == 1 && !metadata.notes[0].contains(text)
+        }
+        let kept = kept_metadata([Card { name: name.clone(), value: .Text("M 42") }])
+        assert kept.cards.len() == 1 && kept.notes.is_empty()
+    }
+}

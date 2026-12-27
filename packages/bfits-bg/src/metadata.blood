@@ -47,7 +47,7 @@ priv fn index_after(name: str, prefix: str, most: u64) -> Option<u64> {
     let digits = std.bytes.of_str(name)
     let value: u64 = 0
     for i in prefix.len()..digits.len() {
-        if !is_digit(digits[i]) { return .None }
+        if !bfits_fits.is_digit(digits[i]) { return .None }
         value = value * 10 + (digits[i] - '0').to_u64()
     }
     if value <= most { .Some(value) } else { .None }
@@ -112,7 +112,7 @@ pub fn kept_metadata(cards: [Card]) -> Metadata {
             },
             .Text(text) => {
                 if !is_listed(TEXT_CARDS, name) { continue }
-                if text_is_private(text) { notes.push("$name was left out: its text may name a place, a time or a file") } else { kept.push(cards[i].clone()) }
+                if bfits_fits.text_is_private(text) { notes.push("$name was left out: its text may name a place, a time or a file") } else { kept.push(cards[i].clone()) }
             },
             _ => {},
         }
@@ -186,7 +186,7 @@ priv fn sky_card_is_valid(card: Card, kind: SkyCard) -> bool {
         },
         .Text(text) => {
             if kind is .SkyFrame { return is_listed(SKY_FRAMES, text) }
-            if !(kind is .AxisText) || text_is_private(text) { return false }
+            if !(kind is .AxisText) || bfits_fits.text_is_private(text) { return false }
             index_after(card.name, "CUNIT", PIXEL_AXES).is_none() || is_listed(ANGLE_UNITS, text)
         },
         _ => false,

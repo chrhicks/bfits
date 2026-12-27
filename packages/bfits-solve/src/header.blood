@@ -117,7 +117,7 @@ pub fn card_value(field: [u8]) -> CardValue {
     let token = ascii_text(field[at..end])
     if token == "T" { return .Logical(true) }
     if token == "F" { return .Logical(false) }
-    if number_value(token).is_some() { .Number(token) } else { .Unusable }
+    if bfits_fits.number_value(token).is_some() { .Number(token) } else { .Unusable }
 }
 
 priv fn quoted_value(field: [u8]) -> CardValue {
@@ -139,21 +139,6 @@ priv fn quoted_value(field: [u8]) -> CardValue {
     .Text(ascii_text(text.view_of()))
 }
 
-pub fn number_value(text: str) -> Option<f64> {
-    let has_digit = false
-    for c in std.bytes.of_str(text) {
-        if is_digit(c) { has_digit = true } else if !(c == '+' || c == '-' || c == '.' || c == 'E' || c == 'D' || c == 'e' || c == 'd') { return .None }
-    }
-    if !has_digit { return .None }
-    let plain = text.replace("D", "E").replace("d", "e")
-    let unsigned = if plain.starts_with("+") { plain.replace("+", "") } else { plain }
-    let parsed = try std.num.parse_f64(unsigned)
-    let .Ok(value) = parsed else { return .None }
-    if value.is_finite() { .Some(value) } else { .None }
-}
-
-pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
-
 pub fn find_card(cards: [Card], name: str) -> Option<u64> {
     for i in 0..cards.len() {
         if cards[i].name == name { return .Some(i) }
@@ -164,7 +149,7 @@ pub fn find_card(cards: [Card], name: str) -> Option<u64> {
 pub fn card_number(cards: [Card], name: str) -> Option<f64> {
     let .Some(at) = find_card(cards, name) else { return .None }
     match cards[at].value {
-        .Number(text) => number_value(text),
+        .Number(text) => bfits_fits.number_value(text),
         _ => .None,
     }
 }

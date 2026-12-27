@@ -58,10 +58,6 @@ test "card values follow the FITS rules" {
     assert card_value(std.bytes.of_str("   T")) == CardValue.Logical(true)
     assert card_value(std.bytes.of_str("   nonsense")) == CardValue.Unusable
     assert card_value(std.bytes.of_str(" 'open")) == CardValue.Unusable
-    assert number_value("1.5D2") == Option.Some(150.0)
-    assert number_value("+2") == Option.Some(2.0)
-    assert number_value("nan").is_none()
-    assert number_value("").is_none()
 }
 
 test "ROWORDER is read without regard to case or outer spaces" {

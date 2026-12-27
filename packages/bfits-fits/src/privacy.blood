@@ -1,4 +1,4 @@
-namespace bfits_solve
+namespace bfits_fits
 
 const PATH_SEPARATORS_MAX: u64 = 1
 const PRIVATE_DECIMALS: u64 = 3

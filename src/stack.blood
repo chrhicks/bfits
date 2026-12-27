@@ -151,7 +151,7 @@ priv fn produce(args: bfits.Stack, choices: Choices, mut watch: bfits.timing.Wat
     }
     let costs = bfits.stack_report.Costs { plan, work: done.stack.work, reused: done.reused }
     let report = report(args, facts, finish, move done)
-    bfits.paths.write_report(args.json, "${std.json.encode(report)}\n")?
+    if args.json.is_some() { bfits.paths.write_report(args.json, "${std.json.encode(report)}\n")? }
     Outcome { report, costs }
 }
 

@@ -1,31 +1,13 @@
-namespace bfits_bg
+namespace bfits_fits
 
-priv fn kept_text(name: str, text: str) -> Metadata { kept_metadata([Card { name: name.clone(), value: .Text(text.clone()) }]) }
-
-priv fn stays_in_every_text_card(text: str) -> bool {
-    for name in TEXT_CARDS {
-        let metadata = kept_text(name, text)
-        if metadata.cards.len() != 1 || !metadata.notes.is_empty() { return false }
-    }
-    true
-}
-
-priv fn goes_from_every_text_card(text: str) -> bool {
-    for name in TEXT_CARDS {
-        let metadata = kept_text(name, text)
-        if !metadata.cards.is_empty() || metadata.notes.len() != 1 || metadata.notes[0].contains(text) { return false }
-    }
-    true
-}
-
-test "files, addresses, times and plain coordinates go" {
+test "files, addresses, times and plain coordinates are private" {
     for text in [
         "/data/night/M42.fits", "C:\\data\\M42", "someone@example.org", "~/stack", "22:15:30",
         "33.4484 -112.0740", "33.45 -112.07", "33.45_-112.07", "(33.45)(-112.07)", "33d26m54s", "33\u{b0}27'",
-    ] { assert goes_from_every_text_card(text) }
+    ] { assert text_is_private(text) }
 }
 
-test "coordinates marked with a hemisphere go" {
+test "coordinates marked with a hemisphere are private" {
     for text in [
         "33.45N 112.07W", "33.45N, 112.07W", "33.45N/112.07W", "33.45N112.07W", "33.45N_112.07W", "33.45 N 112.07 W",
         "N33.45 W112.07", "N 33.45 W 112.07", "N33.45W112.07", "n33.45 w112.07", "33.45n 112.07w", "33.45s 151.20e",
@@ -33,22 +15,22 @@ test "coordinates marked with a hemisphere go" {
         "33N 112W", "33 N 112 W", "N33 W112", "33N112W", "3327N 11204W", "332700N 1120400W", "33 27 N 112 04 W",
         "33\u{b0}27'N", "33\u{b0}N 112\u{b0}W", "33\u{b0} 27' N", "N33\u{b0}27'", "33*27'N", "33d27mN", "33d27m54sN", "33 deg 27 min N", "33d27'54\"N",
         "33.45 North 112.07 West", "Lat 33.45 Lon -112.07", "lat=33 lon=-112", "M 42 33.45N 112.07W", "Cam (33.45N 112.07W)",
-    ] { assert goes_from_every_text_card(text) }
+    ] { assert text_is_private(text) }
 }
 
-test "dates and compact timestamps go" {
+test "dates and compact timestamps are private" {
     for text in [
         "20200101", "20200101123456", "202001011234", "2020010112345678", "20200101_123456", "20200101T123456", "20200101T123456Z",
         "20200101-123456", "20200101 123456", "M42_20200101123456", "IMG20200101123456", "19991231235959", "31122020235959", "12312020235959",
         "2020-01-01", "2020-01-01T12:34:56", "2020_01_01", "M42_2020_01_01", "2020.01.01", "2020/01/01", "2020 01 01",
-    ] { assert goes_from_every_text_card(text) }
+    ] { assert text_is_private(text) }
 }
 
-test "names of targets, cameras and filters stay" {
+test "names of targets, cameras and filters are not private" {
     for text in [
         "M 33", "M33", "M 42", "IC 1396", "IC 1396A", "IC 434", "NGC 7000", "NGC 7635", "SH2-155", "Sh2-155", "Great Orion Nebula",
         "Abell 2151", "Barnard 33", "LDN 1622", "W5", "N44", "S 155", "NGC 6992 E", "East Veil NGC 6992", "PN G75.5+1.7", "TIC 261136679", "Gaia DR3 4295806720",
         "ZWO CCD ASI2600MC Pro", "Example Cam 2600MC", "QHY268M", "EOS 5D Mark II", "NexStar 8SE",
         "Dual band", "Ha/OIII", "HaOIII 3nm", "L-eXtreme", "L-eXtreme 2in", "L-Pro 2\"", "UHC-S 1.25\"", "SII 6.5nm", "S-II 3.5nm", "ADU",
-    ] { assert stays_in_every_text_card(text) }
+    ] { assert !text_is_private(text) }
 }

@@ -211,7 +211,7 @@ pub fn Answer.report(answer: Answer) -> std.json.Value fails { std.json.Bad } { 
 
 pub fn number_at(report: std.json.Value, name: str) -> f64 fails { NotFound } {
     match report.get(name)? {
-        .Number(number) => number_value(number.text) ?? std.f64.NAN,
+        .Number(number) => bfits_fits.number_value(number.text) ?? std.f64.NAN,
         _ => std.f64.NAN,
     }
 }

@@ -41,7 +41,7 @@ pub fn kept_metadata(cards: [Card]) -> Metadata {
             },
             .Text(text) => {
                 if !is_listed(TEXT_CARDS, name) { continue }
-                if text_is_private(text) { notes.push("$name was left out: its text may name a place, a time or a file") } else { kept.push(cards[i].clone()) }
+                if bfits_fits.text_is_private(text) { notes.push("$name was left out: its text may name a place, a time or a file") } else { kept.push(cards[i].clone()) }
             },
             _ => {},
         }
