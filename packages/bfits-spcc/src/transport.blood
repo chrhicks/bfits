@@ -38,7 +38,8 @@ pub enum Reply {
 pub fn query_text(tiles: [u64], band: Band, level: u64) -> str {
     let ranges: Vec<str> = []
     for tile in tiles { ranges.push("g.source_id between ${first_id_of(tile, level)} and ${last_id_of(tile, level)}") }
-    let limits = "g.phot_g_mean_mag >= ${bfits_bg.number_text(band.low)} and g.phot_g_mean_mag < ${bfits_bg.number_text(band.high)}"
+    let below = if band.is_last { "<=" } else { "<" }
+    let limits = "g.phot_g_mean_mag >= ${bfits_bg.number_text(band.low)} and g.phot_g_mean_mag $below ${bfits_bg.number_text(band.high)}"
     "select s.source_id, g.ra, g.dec, g.phot_g_mean_mag, s.flux, s.flux_error from gdr3spec.spectra as s join gaia.dr3lite as g on s.source_id = g.source_id where (${std.text.join(ranges, " or ")}) and $limits"
 }
 

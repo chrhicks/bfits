@@ -41,6 +41,14 @@ test "the picture is chosen in a fixed order, and --hdu picks by number or name"
     assert picture.notes.len() == 1
     assert picture.notes[0].contains("HDU 2 (SCI) is read") && picture.notes[0].contains("HDU 1 (ERR), HDU 3 (SCI)") && picture.notes[0].contains("--hdu")
     assert open_picture(joined([empty_primary([]), small_plain(0).extension("SCI")]), Ask {})?.notes.is_empty()
+    for ask in [Ask {}, Ask { hdu: .Some("0") }] {
+        let first = open_picture(filled, ask)?
+        assert first.has_others && first.notes == ["the picture in HDU 0 is read. Other pictures are in HDU 1 (SCI), and --hdu picks one"]
+    }
+    for alone in [small_plain(0).file(), joined([small_plain(0).file(), table_part("CAT")])] {
+        let only = open_picture(alone, Ask {})?
+        assert !only.has_others && only.notes.is_empty()
+    }
 }
 
 test "a wrong --hdu names the pictures the file holds" {

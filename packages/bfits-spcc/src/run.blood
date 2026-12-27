@@ -97,7 +97,7 @@ priv fn calibrate(options: Spcc, base: Config) -> u8 needs { std.sys.Fs, std.sys
     let warnings: Vec<Warning> = optics.warnings.clone()
     if filter_card_warning(options, header.cards) is .Some(warning) { warnings.push(warning) }
     let picture_end = if picture.is_in_place() { frame.data_at + frame.data_bytes() } else { picture.data_end }
-    if picture.index == 0 && file.len() - picture_end >= bfits_bg.BLOCK_BYTES { say("only the first image of the file is read") }
+    if picture.index == 0 && !picture.has_others && file.len() - picture_end >= bfits_bg.BLOCK_BYTES { say("only the first image of the file is read") }
     let workers = bfits_bg.Workers { requested: options.threads, effective: std.num.min(options.threads, std.num.max(std.tasks.Tasks.width(), 1)) }
     for note in picture.notes { say(note) }
     let unpacked: Vec<u8> = if picture.is_in_place() { [] } else { picture.unpacked(file, workers.effective) catch { bfits_fits.Fault { reason } => fail Refusal { reason } } }

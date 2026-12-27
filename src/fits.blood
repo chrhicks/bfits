@@ -90,10 +90,11 @@ pub fn Header.needs_look(header: Header) -> bool { header.stored != .Integers ||
 
 pub fn Header.pixels(header: Header, data: [u8]) -> [u8] from { data } { data[header.data_at..header.data_at + header.data_len] }
 
-pub fn Header.of_light(header: Header, data: [u8]) -> Header fails { Refusal } {
-    if header.stored == .Integers { return header.of_integers(data)? }
+pub fn Header.of_light(header: Header, data: [u8]) -> Header fails { Refusal } { header.as_light(header.extent(header.pixels(data)))? }
+
+pub fn Header.as_light(header: Header, found: Extent) -> Header fails { Refusal } {
+    if header.stored == .Integers { return header.as_integers(found)? }
     let seen = header
-    let found = extent(header.pixels(data))
     if found.missing == header.width * header.height { fail Refusal.NothingFinite }
     if found.largest > BRIGHTEST_COUNT { fail Refusal.TooBright }
     seen.stored = if found.largest <= BRIGHTEST_OF_ONE { .NormalisedFloats } else { .Floats }
@@ -102,16 +103,24 @@ pub fn Header.of_light(header: Header, data: [u8]) -> Header fails { Refusal } {
     seen
 }
 
-pub fn Header.of_calibration(header: Header, data: [u8]) -> Header fails { Refusal } {
-    if header.stored == .Integers { return header.of_integers(data)? }
+pub fn Header.of_calibration(header: Header, data: [u8]) -> Header fails { Refusal } { header.as_calibration(header.extent(header.pixels(data)))? }
+
+pub fn Header.as_calibration(header: Header, found: Extent) -> Header fails { Refusal } {
+    if header.stored == .Integers { return header.as_integers(found)? }
+    if found.missing > 0 { fail Refusal.BlankPixels }
     let seen = header
-    seen.stored = if largest_float(header.pixels(data))? <= 1.0 { .NormalisedFloats } else { .Floats }
+    seen.stored = if found.largest <= 1.0 { .NormalisedFloats } else { .Floats }
     seen
 }
 
-priv fn Header.of_integers(header: Header, data: [u8]) -> Header fails { Refusal } {
-    if header.samples == .Signed && bfits.kernel.has_negative(header.pixels(data)) { fail Refusal.NegativePixels }
+priv fn Header.as_integers(header: Header, found: Extent) -> Header fails { Refusal } {
+    if found.has_negative { fail Refusal.NegativePixels }
     header
+}
+
+pub fn Header.extent(header: Header, pixels: [u8]) -> Extent {
+    if header.stored == .Integers { return Extent { has_negative: header.samples == .Signed && bfits.kernel.has_negative(pixels), ..Extent.empty() } }
+    extent_of_floats(pixels)
 }
 
 @derive(Copy)
@@ -125,11 +134,19 @@ priv fn floats_laid_out(cards: [u8], room: Room) -> Header fails { Refusal } {
 }
 
 @derive(Copy)
-struct Extent { largest: f32, missing: u64 }
+pub struct Extent {
+    priv largest: f32
+    priv missing: u64
+    priv has_negative: bool
+}
+
+pub fn Extent.empty() -> Extent { Extent { largest: -std.f32.MAX, missing: 0, has_negative: false } }
+
+pub fn Extent.with(one: Extent, other: Extent) -> Extent { Extent { largest: std.f32.max(one.largest, other.largest), missing: one.missing + other.missing, has_negative: one.has_negative || other.has_negative } }
 
 @overflow(wrap)
-priv fn extent(bytes: [u8]) -> Extent {
-    let found = Extent { largest: -std.f32.MAX, missing: 0 }
+priv fn extent_of_floats(bytes: [u8]) -> Extent {
+    let found = Extent.empty()
     for i in 0..bytes.len() / 4 {
         let bits = float_bits(bytes, i)
         if bits & NOT_FINITE == NOT_FINITE { found.missing += 1 } else { found.largest = std.f32.max(found.largest, std.f32.from_bits(bits)) }
@@ -150,16 +167,6 @@ pub fn Header.sample_bytes(header: Header) -> u64 {
 @overflow(wrap)
 pub fn float_bits(bytes: [u8], i: u64) -> u32 {
     bytes[4 * i].to_u32() << 24 | bytes[4 * i + 1].to_u32() << 16 | bytes[4 * i + 2].to_u32() << 8 | bytes[4 * i + 3].to_u32()
-}
-
-priv fn largest_float(bytes: [u8]) -> f32 fails { Refusal } {
-    let largest: f32 = -std.f32.MAX
-    for i in 0..bytes.len() / 4 {
-        let bits = float_bits(bytes, i)
-        if bits & NOT_FINITE == NOT_FINITE { fail Refusal.BlankPixels }
-        largest = std.f32.max(largest, std.f32.from_bits(bits))
-    }
-    largest
 }
 
 pub fn check_start(file: [u8]) fails { Refusal } {

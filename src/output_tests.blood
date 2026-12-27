@@ -129,3 +129,58 @@ test "the smallest tiles that fit are chosen, and too little memory is refused" 
     } catch { bfits.paths.Refusal { reason } => reason }
     assert refused.contains("needs at least")
 }
+
+const LARGE_TILE: u64 = 8_388_608
+const LARGE_LIGHT: u64 = 67_108_864
+
+priv fn packed_need(lights: u64) -> bfits.budget.Need fails { bfits.fits.Refusal } {
+    let header = bfits.fits.parse(bfits.scene.Scene.sky(640, 512, [800.0; 4], 5.0, 1).camera_file())?
+    header.width = 4096
+    header.height = 4096
+    let packed = bfits.budget.Packed { light: LARGE_LIGHT, coded: LARGE_LIGHT / 2, unpacking: LARGE_TILE, light_lanes: lights * (LARGE_TILE + LARGE_TILE / 2), light_scratch: LARGE_TILE }
+    bfits.budget.Need { header, lights, dark_groups: 0, largest_set: 1, flat: false, flat_offset: false, packed }
+}
+
+priv fn least_named(need: bfits.budget.Need, mebibytes: u64) -> u64 {
+    let refused = try {
+        bfits.budget.choose(need, 8, 4, mebibytes)?
+        ""
+    } catch { bfits.paths.Refusal { reason } => reason }
+    named_mebibytes(refused)
+}
+
+pub fn named_mebibytes(refusal: str) -> u64 {
+    let words = refusal.split(" ")
+    for i in 1..words.len() {
+        if words[i - 1] == "least" { return (try std.num.parse_u64(words[i])).ok() ?? 0 }
+    }
+    0
+}
+
+test "large packed tiles are counted: fewer workers, files and decoders, never more than the limit" {
+    for lights in [1u64, 4] {
+        let need = packed_need(lights)?
+        let plain = bfits.budget.Need { packed: bfits.budget.Packed {}, ..need.clone() }
+        let least = least_named(need, 60)
+        assert least > least_named(plain, 60) && least_named(need, 20) == least
+        assert least_named(need, least - 1) == least
+        let before = bfits.budget.choose(need, 8, 4, least)?
+        assert before.workers < 8 && before.files == 1 && before.decoders == 1
+        for more in 0u64..60 {
+            let limit = least + more * 32
+            let plan = bfits.budget.choose(need, 8, 4, limit)?
+            assert plan.bytes <= limit * 1048576 && plan.files * plan.decoders <= 8
+            assert plan.workers >= before.workers
+            before = plan
+        }
+        assert before.workers == 8 && before.files == lights && before.files * before.decoders == 8
+    }
+}
+
+test "the look at packed lights gets less than the limit" {
+    assert bfits.budget.room_for_look(16) == 0
+    for limit in [128u64, 180, 240, 2048] {
+        let room = bfits.budget.room_for_look(limit)
+        assert room > 0 && room + room / 8 + 16777216 <= limit * 1048576
+    }
+}

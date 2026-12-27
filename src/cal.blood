@@ -112,6 +112,7 @@ priv fn combine_part(shots: Vec<bfits.sets.Shot>, packed: Vec<Option<bfits.sourc
     let rows = bfits.plane.part_rows(shots[0].header.height, index)
     let raw = Vec.filled<u16>(width, 0)
     let lanes = [bfits.source.Lane.new() for _ in shots]
+    let scratch = bfits_fits.Scratch.new()
     let lines = Vec.filled<f32>(shots.len() * width, 0.0)
     let samples = Vec.filled<f32>(shots.len() * bfits.winsor.LANES, 0.0)
     let weights = Vec.filled<f32>(shots.len(), 1.0)
@@ -123,7 +124,7 @@ priv fn combine_part(shots: Vec<bfits.sets.Shot>, packed: Vec<Option<bfits.sourc
         for i in 0..shots.len() {
             let line = lines.slice_mut(i * width, (i + 1) * width)
             if packed[i] is .Some(source) {
-                try { decode(lanes[i].row(maps[i].view_of(), source, 0, width, y)?, shots[i].header, mut raw, mut line) } catch {
+                try { decode(lanes[i].row(maps[i].view_of(), source, 0, width, y, mut scratch)?, shots[i].header, mut raw, mut line) } catch {
                     bfits_fits.Fault { reason } => return Part.Failed("cannot read ${shots[i].path}: $reason")
                 }
             } else {
@@ -455,9 +456,9 @@ pub fn Patch.load(mut patch: Patch, file: [u8], header: bfits.fits.Header, maste
     patch.finish(header, masters, dark)
 }
 
-pub fn Patch.load_packed(mut patch: Patch, file: [u8], packed: bfits.source.Packed, mut lane: bfits.source.Lane, header: bfits.fits.Header, masters: Masters, dark: Option<u64>, area: Area) fails { bfits_fits.Fault } {
+pub fn Patch.load_packed(mut patch: Patch, file: [u8], packed: bfits.source.Packed, mut lane: bfits.source.Lane, mut scratch: bfits_fits.Scratch, header: bfits.fits.Header, masters: Masters, dark: Option<u64>, area: Area) fails { bfits_fits.Fault } {
     patch.begin(header, area)
-    for y in area.top..area.bottom { patch.take(lane.row(file, packed, area.left, area.right, y)?, header, masters, dark, y) }
+    for y in area.top..area.bottom { patch.take(lane.row(file, packed, area.left, area.right, y, mut scratch)?, header, masters, dark, y) }
     patch.finish(header, masters, dark)
 }
 

@@ -14,7 +14,10 @@ pub struct Band {
     index: u64
     low: f64
     high: f64
+    is_last: bool
 }
+
+pub fn Band.holds(band: Band, magnitude: f64) -> bool { magnitude >= band.low && (magnitude < band.high || band.is_last && magnitude.to_f32() <= band.high.to_f32()) }
 
 pub fn band_total(config: Config) -> u64 { config.band_edges_magnitude.len() + config.faint_edges_magnitude.len() }
 
@@ -23,7 +26,7 @@ priv fn band_edge(index: u64, config: Config) -> f64 {
     if index < usual { config.band_edges_magnitude[index] } else { config.faint_edges_magnitude[index - usual] }
 }
 
-pub fn band_at(index: u64, config: Config) -> Band { Band { index, low: if index == 0 { config.band_floor_magnitude } else { band_edge(index - 1, config) }, high: band_edge(index, config) } }
+pub fn band_at(index: u64, config: Config) -> Band { Band { index, low: if index == 0 { config.band_floor_magnitude } else { band_edge(index - 1, config) }, high: band_edge(index, config), is_last: index + 1 == band_total(config) } }
 
 pub struct SpectrumStar {
     id: u64
@@ -106,7 +109,7 @@ pub fn rows_by_tile(rows: [u8], tiles: [u64], band: Band, level: u64) -> Vec<Til
         if last == Option.Some(id) { fail TableFault { reason: "it holds a star twice" } }
         last = .Some(id)
         let magnitude = magnitude_at(rows, row)
-        if !(magnitude >= band.low && magnitude < band.high) { fail TableFault { reason: "it holds a star outside the brightness asked for" } }
+        if !band.holds(magnitude) { fail TableFault { reason: "it holds a star outside the brightness asked for" } }
         let tile = tile_of_id(id, level)
         let .Some(at) = tiles.find_index({ one => one == tile }) else { fail TableFault { reason: "it holds a star outside the sky asked for" } }
         split[at].rows.append_move(rows[row * STAR_BYTES..(row + 1) * STAR_BYTES].to_vec())

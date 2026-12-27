@@ -15,7 +15,7 @@ priv fn reused(night: bfits.night_sky.Night, saved: str) -> u64 needs { std.sys.
     let arranged = bfits.night.arrange(night.lights, folder(night, "darks"), folder(night, "flats"), folder(night, "dark-flats"))?
     let masters = bfits.cal.build(arranged, settings.rules)?
     let watch = bfits.timing.Watch.start()
-    let found = bfits.register.run(arranged, masters, bfits.register.Plan { settings, files: 4, threads: 4, load: .Some(saved.clone()), save: .None }, mut watch)?
+    let found = bfits.register.run(arranged, masters, bfits.register.Plan { settings, files: 4, threads: 4, decoders: 4, load: .Some(saved.clone()), save: .None }, mut watch)?
     assert found.notes.is_empty()
     found.reused
 }

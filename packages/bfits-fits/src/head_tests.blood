@@ -74,6 +74,48 @@ test "an extension takes cards from the first part only with INHERIT = T, and it
     }
 }
 
+const FIRST_CARDS: [str; 5] = ["BAYERPAT= 'RGGB'", "CRPIX1  = 312.5", "CRPIX2  = 251.5", "CRPIX1A = 10", "OBJECT  = 'M 42'"]
+
+priv fn whole_frame(more: [str]) -> Plain {
+    let cards: Vec<str> = ["SIMPLE  = T", "BITPIX  = 16", "NAXIS   = 2", "NAXIS1  = 640", "NAXIS2  = 480", "INHERIT = T"]
+    for card in more { cards.push(card.clone()) }
+    plain_of(cards, Vec.filled<u8>(614_400, 1))
+}
+
+test "cards taken from the first part are moved by the trim like the extension's own" {
+    for packed in [false, true] {
+        let own = whole_frame(["TRIMSEC = '[2:639,4:479]'"])
+        let picture = open_picture(joined([empty_primary(FIRST_CARDS), if packed { own.tiled("SCI") } else { own.extension("SCI") }]), Ask {})?
+        let head = picture.head.view_of()
+        assert picture.width == 638 && picture.height == 476
+        for one in [("CRPIX1", 311.5f64), ("CRPIX2", 248.5), ("CRPIX1A", 9.0), ("XBAYROFF", 1.0), ("YBAYROFF", 3.0)] { assert card_number(head, one.0) == Option.Some(one.1) }
+        assert card_text(head, "BAYERPAT") == Option.Some("RGGB") && card_text(head, "OBJECT") == Option.Some("M 42")
+        assert find_card(head, "TRIMSEC").is_none()
+    }
+    let shifted: Vec<str> = [card.clone() for card in FIRST_CARDS]
+    for card in ["XBAYROFF= 1", "YBAYROFF= 0"] { shifted.push(card.clone()) }
+    let head = open_picture(joined([empty_primary(shifted), whole_frame(["TRIMSEC = '[2:639,4:479]'", "CRPIX1  = 100"]).extension("SCI")]), Ask {})?.head
+    for one in [("CRPIX1", 99.0f64), ("CRPIX2", 248.5), ("XBAYROFF", 2.0), ("YBAYROFF", 3.0)] { assert card_number(head, one.0) == Option.Some(one.1) }
+    assert head.view_of().len() == BLOCK_BYTES
+}
+
+test "a section of the first part trims an extension that has none, and is never passed on" {
+    let first: Vec<str> = [card.clone() for card in FIRST_CARDS]
+    for card in ["TRIMSEC = '[2:639,4:479]'", "DATASEC = '[3:638,1:480]'", "BIASSEC = '[1:1,1:480]'"] { first.push(card.clone()) }
+    for way in [("INHERIT = T", 638u64, 311.5f64), ("DATASEC = '[5:640,1:480]'", 636, 308.5), ("TRIMSEC = '[1:640,1:480]'", 640, 312.5)] {
+        let picture = open_picture(joined([empty_primary(first), whole_frame([way.0.clone()]).extension("SCI")]), Ask {})?
+        assert picture.width == way.1 && card_number(picture.head, "CRPIX1") == Option.Some(way.2)
+        if way.1 != 640 { for gone in TRIMMED_CARDS { assert find_card(picture.head, gone).is_none() } }
+    }
+    let file = joined([empty_primary(first), whole_frame([]).extension("SCI")])
+    let whole = open_picture(file, Ask { is_whole: true })?
+    assert whole.width == 640 && card_number(whole.head, "CRPIX1") == Option.Some(312.5) && find_card(whole.head, "XBAYROFF").is_none()
+    for gone in TRIMMED_CARDS { assert find_card(whole.head, gone).is_none() }
+    let apart = whole_frame([])
+    apart.cards = [card.clone() for card in apart.cards if !card.starts_with("INHERIT")]
+    assert open_picture(joined([empty_primary(first), apart.extension("SCI")]), Ask {})?.width == 640
+}
+
 test "a packed picture gets the header of the picture, not of its table" {
     let head = open_picture(joined([empty_primary([]), small_plain(0).tiled("SCI")]), Ask {})?.head
     assert card_integer(head, "BITPIX") == Option.Some(16) && card_whole(head, "NAXIS") == Option.Some(2)

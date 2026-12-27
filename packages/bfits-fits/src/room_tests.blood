@@ -1,0 +1,36 @@
+namespace bfits_fits
+
+const ROOM_WIDTH: u64 = 400
+const ROOM_ROWS: u64 = 60
+const ROOM_TILE_ROWS: u64 = 20
+
+priv fn level_plain() -> Plain {
+    plain_of(["SIMPLE  = T", "BITPIX  = 16", "NAXIS   = 2", "NAXIS1  = $ROOM_WIDTH", "NAXIS2  = $ROOM_ROWS"], Vec.filled<u8>(ROOM_WIDTH * ROOM_ROWS * 2, 3))
+}
+
+test "the room of a packed picture counts the tile, the steps and the inflated bytes" {
+    let plain = level_plain()
+    let tile_bytes = ROOM_WIDTH * ROOM_TILE_ROWS * 2
+    let steps = VALUES_AT_ONCE * DEFAULT_VALUE_BYTES
+    for packer in [Packer.Rice, Packer.Gzip, Packer.ShuffledGzip] {
+        let file = plain.packed_in("SCI", packer, ROOM_TILE_ROWS)
+        let room = open_picture(file, Ask {})?.room(file, 1)
+        let inflated = if packer == .Rice { 0u64 } else { tile_bytes }
+        assert room.band == tile_bytes && room.scratch == steps + inflated && room.unpacking == room.scratch && room.restarts == 0
+        assert room.coded > 0 && room.coded_near < room.coded
+        assert open_picture(file, Ask {})?.room(file, ROOM_ROWS).coded_near == room.coded
+    }
+    let rows = plain.packed("SCI", .Rice)
+    assert open_picture(rows, Ask {})?.room(rows, 1).restarts == ROOM_ROWS * RESTART_BYTES
+}
+
+test "a trimmed packed picture needs a tile more to unpack, and a plain one needs nothing" {
+    let wide = level_plain()
+    wide.cards.push("TRIMSEC = '[3:400,1:60]'")
+    let file = wide.packed_in("SCI", .ShuffledGzip, ROOM_TILE_ROWS)
+    let room = open_picture(file, Ask {})?.room(file, 1)
+    assert room.unpacking == room.scratch + room.band
+    let whole = level_plain().file()
+    let none = open_picture(whole, Ask {})?.room(whole, 96)
+    assert none.band + none.scratch + none.unpacking + none.restarts + none.coded + none.coded_near == 0
+}

@@ -64,7 +64,7 @@ priv fn solve(options: Solve) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
     let picture_end = if picture.is_in_place() { pixels_end + padding_after(frame.data_bytes()) } else { picture.data_end }
     if picture.index == 0 && file.len() >= picture_end + BLOCK_BYTES {
         if places.copy.is_some() && options.hdu.is_none() { fail Refusal { reason: "the input holds more data after its first picture, and --out would lose it" } }
-        notes.push("only the first picture of the file is read")
+        if !picture.has_others { notes.push("only the first picture of the file is read") }
     }
     if places.copy.is_some() {
         for note in metadata.notes { notes.push(note.clone()) }

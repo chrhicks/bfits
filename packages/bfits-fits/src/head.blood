@@ -34,15 +34,19 @@ priv fn is_numbered(prefixes: [str], name: str) -> bool {
 priv fn is_layout(name: str) -> bool { is_listed(LAYOUT_CARDS, name) || is_numbered(["NAXIS"], name) }
 
 pub fn plain_head(file: [u8], units: [Unit], unit: Unit, section: Option<Section>) -> Vec<u8> {
-    let cards = unit.cards(file)
+    let own = unit.cards(file)
     let out = std.bytes.Bytes.new()
     if unit.index == 0 && section.is_none() {
-        out.push_bytes(cards)
+        out.push_bytes(own)
         finish_cards(mut out)
         return std.bytes.Bytes.into_vec(move out)
     }
     push_value_card(mut out, "SIMPLE", "T")
-    push_layout(cards, unit.contents is .Tiles, section, mut out)
+    let merged = std.bytes.Bytes.new()
+    merged.push_bytes(own)
+    if inherits(file, unit) { push_inherited(units[0].cards(file), own, mut merged) }
+    let cards: [u8] = merged
+    push_layout(own, unit.contents is .Tiles, section, mut out)
     let is_copied = false
     let at: u64 = 0
     while at < cards.len() {
@@ -52,9 +56,16 @@ pub fn plain_head(file: [u8], units: [Unit], unit: Unit, section: Option<Section
         at += CARD_BYTES
     }
     if section is .Some(part) { push_mosaic_offsets(cards, part, mut out) }
-    if unit.index > 0 && card_flag(cards, "INHERIT") { push_inherited(units[0].cards(file), cards, mut out) }
     finish_cards(mut out)
     std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn inherits(file: [u8], unit: Unit) -> bool { unit.index > 0 && card_flag(unit.cards(file), "INHERIT") }
+
+pub fn section_cards(file: [u8], units: [Unit], unit: Unit) -> [u8] from { file } {
+    let own = unit.cards(file)
+    if !inherits(file, unit) || SECTION_CARDS.any({ name => find_card(own, name).is_some() }) { return own }
+    units[0].cards(file)
 }
 
 priv fn push_layout(cards: [u8], is_tiled: bool, section: Option<Section>, mut out: std.bytes.Bytes) {

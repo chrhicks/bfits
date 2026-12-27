@@ -238,7 +238,7 @@ pub fn write_scene(base: str, shot: Shot) -> Vec<MadeStar> needs { std.sys.Fs } 
             let band = band_at(index, config)
             let mine: Vec<MadeStar> = []
             for star in stars {
-                if star.magnitude >= band.low && star.magnitude < band.high && tile_of_id(star.id, config.tile_level) == tile { mine.push(star.clone()) }
+                if band.holds(star.magnitude) && tile_of_id(star.id, config.tile_level) == tile { mine.push(star.clone()) }
             }
             std.sys.Fs.write("${tile_folder("$base/cache", .Gavo, config.tile_level)}/${tile_name(tile, band)}", tile_file(.Gavo, tile, band, made_rows(mine), config).view_of().to_vec())?
         }

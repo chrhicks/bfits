@@ -11,6 +11,7 @@ const SKY_TILE: u64 = 40
 const FINDER_ROWS: u64 = 90
 const PATCH_MARGIN: u64 = 13
 const RETAINED_SHARE: u64 = 8
+const BINNED_SHARE: u64 = 2
 const TILE_ROWS: [u64; 3] = [64, 32, 16]
 
 pub struct Need {
@@ -26,9 +27,13 @@ pub struct Need {
 @derive(Copy)
 pub struct Packed {
     pub light: u64 = 0
-    pub light_readers: u64 = 0
+    pub coded: u64 = 0
+    pub unpacking: u64 = 0
+    pub light_lanes: u64 = 0
+    pub light_scratch: u64 = 0
     pub restarts: u64 = 0
-    pub set_readers: u64 = 0
+    pub set_lanes: u64 = 0
+    pub set_scratch: u64 = 0
 }
 
 @derive(Copy)
@@ -36,22 +41,31 @@ pub struct Plan {
     pub tile_rows: u64
     pub workers: u64
     pub files: u64
+    pub decoders: u64
     pub bytes: u64
 }
 
 pub fn choose(need: Need, threads: u64, files: u64, mebibytes: u64) -> Plan fails { bfits.paths.Refusal } {
     let limit = mebibytes * MIB
-    let plan = Plan { tile_rows: TILE_ROWS[0], workers: threads, files: std.num.min(files, need.lights), bytes: 0 }
+    let plan = Plan { tile_rows: TILE_ROWS[0], workers: threads, files: std.num.min(files, need.lights), decoders: 1, bytes: 0 }
     for rows in TILE_ROWS {
         plan.tile_rows = rows
         if need.stacking(rows, threads) <= limit { break }
     }
-    while plan.workers > 1 && std.num.max(need.stacking(plan.tile_rows, plan.workers), need.calibrating(plan.workers)) > limit { plan.workers -= 1 }
+    while plan.workers > 1 && need.most(plan) > limit { plan.workers -= 1 }
     plan.files = std.num.min(plan.files, plan.workers)
-    while plan.files > 1 && need.finding(plan.files, plan.workers) > limit { plan.files -= 1 }
-    plan.bytes = std.num.max(std.num.max(need.calibrating(plan.workers), need.finding(plan.files, plan.workers)), std.num.max(need.stacking(plan.tile_rows, plan.workers), need.finishing(plan.workers)))
+    while plan.files > 1 && need.finding(plan.files, 1, plan.workers) > limit { plan.files -= 1 }
+    let share = std.num.max(plan.workers / std.num.max(plan.files, 1), 1)
+    while plan.decoders < share && need.finding(plan.files, plan.decoders + 1, plan.workers) <= limit { plan.decoders += 1 }
+    plan.bytes = std.num.max(need.most(plan), need.finding(plan.files, plan.decoders, plan.workers))
     if plan.bytes > limit { fail bfits.paths.Refusal { reason: "--max-mem $mebibytes is too small: this stack needs at least ${(plan.bytes - 1) / MIB + 1} MiB" } }
     plan
+}
+
+pub fn room_for_look(mebibytes: u64) -> u64 { (mebibytes * MIB - std.num.min(mebibytes * MIB, PROGRAM)) / (RETAINED_SHARE + 1) * RETAINED_SHARE }
+
+priv fn Need.most(need: Need, plan: Plan) -> u64 {
+    std.num.max(std.num.max(need.calibrating(plan.workers), need.finding(1, 1, plan.workers)), std.num.max(need.stacking(plan.tile_rows, plan.workers), need.finishing(plan.workers)))
 }
 
 priv fn with_retained(bytes: u64) -> u64 { bytes + bytes / RETAINED_SHARE }
@@ -69,14 +83,16 @@ priv fn Need.calibrating(need: Need, workers: u64) -> u64 {
     let offset: u64 = if need.flat_offset { need.plane() } else { 0 }
     let bench = need.largest_set * (need.header.width + bfits.winsor.LANES) * 4 + bfits.winsor.Clipper.bytes(need.largest_set)
     let dead: u64 = if need.flat { need.mask() } else { 0 }
-    with_retained(need.masters() + offset + dead + workers * (bench + need.packed.set_readers + HISTOGRAMS_AT_ONCE * HISTOGRAM))
+    with_retained(need.masters() + offset + dead + workers * (bench + need.packed.set_lanes + need.packed.set_scratch + HISTOGRAMS_AT_ONCE * HISTOGRAM))
 }
 
-priv fn Need.finding(need: Need, files: u64, threads: u64) -> u64 {
+priv fn Need.finding(need: Need, files: u64, decoders: u64, threads: u64) -> u64 {
     let mesh = HISTOGRAM + 2 * bfits.mesh.TILE * need.header.width
     let window = FINDER_ROWS * need.header.width * 4
     let kept = bfits.pose.KEPT_STARS * STAR + bfits.normal.tile_count(need.header.width, need.header.height) * SKY_TILE
-    with_retained(need.masters() + threads * std.num.max(mesh, window) + files * STARS_IN_FLIGHT + need.lights * kept + (threads + 1) * TRIANGLES + files * (bfits.floats.bytes(need.header) + need.packed.light))
+    let measured = bfits.floats.bytes(need.header) + need.header.width * need.header.height / BINNED_SHARE
+    let light = need.packed.light + std.num.max(need.packed.coded + decoders * need.packed.unpacking, measured)
+    with_retained(need.masters() + threads * std.num.max(mesh, window) + files * STARS_IN_FLIGHT + need.lights * kept + (threads + 1) * TRIANGLES + files * light)
 }
 
 priv fn Need.stacking(need: Need, tile_rows: u64, workers: u64) -> u64 {
@@ -84,7 +100,7 @@ priv fn Need.stacking(need: Need, tile_rows: u64, workers: u64) -> u64 {
     let samples = bfits.strips.TILE_WIDTH * tile_rows * colours * 4 * need.lights
     let side = (bfits.strips.TILE_WIDTH + tile_rows) * 3 / 4 + PATCH_MARGIN
     let patch = side * side * 4 * (1 + colours)
-    with_retained(need.masters() + colours * need.plane() + need.mask() + need.packed.restarts + workers * (samples + patch + need.packed.light_readers + bfits.winsor.Clipper.bytes(need.lights)))
+    with_retained(need.masters() + colours * need.plane() + need.mask() + need.packed.restarts + workers * (samples + patch + need.packed.light_lanes + need.packed.light_scratch + bfits.winsor.Clipper.bytes(need.lights)))
 }
 
 priv fn Need.finishing(need: Need, workers: u64) -> u64 {

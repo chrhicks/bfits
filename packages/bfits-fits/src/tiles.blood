@@ -5,6 +5,8 @@ const DEFAULT_BLOCK: u64 = 32
 const SMALL_BLOCK: u64 = 16
 const DEFAULT_VALUE_BYTES: u64 = 4
 const GZIP_RATIO_MOST: u64 = 1032
+const GZIP_SIZE_BYTES: u64 = 4
+const VALUES_AT_ONCE: u64 = 4096
 const RESTART_BYTES_MOST: u64 = 536_870_911
 
 @derive(Copy, Eq)
@@ -264,15 +266,36 @@ pub fn Tiles.check(tiles: Tiles, file: [u8]) fails { Fault } {
 pub struct Scratch {
     values: Vec<i32>
     bytes: Vec<u8>
+    cell: Vec<u8>
 }
 
-priv fn unshuffled(bytes: [u8], width: u64) -> Vec<u8> {
+pub fn Scratch.new() -> Scratch { Scratch { values: [], bytes: [], cell: [] } }
+
+pub fn Scratch.make_room(mut scratch: Scratch, values: u64) {
+    if scratch.values.len() < values { scratch.values = Vec.filled(values, 0) }
+}
+
+@overflow(wrap)
+priv fn unshuffle(bytes: [u8], width: u64, mut out: [u8]) {
     let count = bytes.len() / width
-    let out = Vec.filled<u8>(bytes.len(), 0)
     for k in 0..width {
-        for i in 0..count { out[i * width + k] = bytes[k * count + i] }
+        let part = bytes[k * count..(k + 1) * count]
+        for i in 0..count { out[i * width + k] = part[i] }
     }
-    out
+}
+
+@overflow(wrap)
+priv fn gather_integers(bytes: [u8], width: u64, first: u64, mut values: [i32]) {
+    let count = bytes.len() / width
+    let from = first
+    for value in mut values {
+        value = match width {
+            1 => bytes[from].to_i32(),
+            2 => (bytes[from].to_u16() << 8 | bytes[count + from].to_u16()).to_i16().to_i32(),
+            _ => (bytes[from].to_u32() << 24 | bytes[count + from].to_u32() << 16 | bytes[2 * count + from].to_u32() << 8 | bytes[3 * count + from].to_u32()).to_i32(),
+        }
+        from += 1
+    }
 }
 
 priv fn read_integers(bytes: [u8], width: u64, mut values: [i32]) {
@@ -309,29 +332,58 @@ pub fn Tiles.write_values(tiles: Tiles, file: [u8], index: u64, first: u64, valu
     if tiles.is_quantized { write_levels(values, tiles.levels(file, index), tiles.dithering, tile_walk(index, tiles.dither_offset).skip(first), mut out) } else { write_integers(values, tiles.sample_bytes, mut out) }
 }
 
+pub fn Tiles.spans_rows(tiles: Tiles) -> bool { tiles.counts[0] == 1 && tiles.tile[2] == 1 }
+
+priv fn inflated_bytes(coded: [u8], values: u64) -> u64 {
+    if coded.len() < GZIP_SIZE_BYTES { return 0 }
+    std.num.min(std.bytes.load_u32_le(coded, coded.len() - GZIP_SIZE_BYTES).to_u64(), values * DEFAULT_VALUE_BYTES)
+}
+
+pub fn Tiles.is_zipped(tiles: Tiles) -> bool { tiles.method is .Gzip || tiles.method is .ShuffledGzip }
+
 pub fn Tiles.decode(tiles: Tiles, file: [u8], index: u64, mut scratch: Scratch, mut out: [u8]) fails { Fault } {
     let count = out.len() / tiles.sample_bytes
     let packed = tiles.coded(file, tiles.columns.packed, index) ?? file[0..0]
     if packed.is_empty() { return tiles.decode_fallback(file, index, mut scratch, mut out)? }
-    if scratch.values.len() != count { scratch.values = Vec.filled(count, 0) }
-    if tiles.method is .Rice {
-        if rice_decode(packed, tiles.rice, tiles.block, rice_start(packed, tiles.rice), mut scratch.values).is_none() { fail tile_fault(index) }
-        tiles.write_values(file, index, 0, scratch.values, mut out)
-        return
+    scratch.make_room(std.num.min(count, VALUES_AT_ONCE))
+    match tiles.method {
+        .Rice => {
+            let state = rice_start(packed, tiles.rice)
+            let first: u64 = 0
+            while first < count {
+                let end = std.num.min(first + VALUES_AT_ONCE, count)
+                let .Some(next) = rice_decode(packed, tiles.rice, tiles.block, state, mut scratch.values.slice_mut(0, end - first)) else { fail tile_fault(index) }
+                state = next
+                tiles.write_values(file, index, first, scratch.values[..end - first], mut out[first * tiles.sample_bytes..end * tiles.sample_bytes])
+                first = end
+            }
+        },
+        .Stored => tiles.spread(file, index, packed, mut scratch.values, mut out)?,
+        .Gzip | .ShuffledGzip => {
+            if !gunzip(packed, count * DEFAULT_VALUE_BYTES, mut scratch.bytes) { fail tile_fault(index) }
+            tiles.spread(file, index, scratch.bytes, mut scratch.values, mut out)?
+        },
     }
-    if tiles.method is .Stored {
-        scratch.bytes = packed.to_vec()
-    } else if !gunzip(packed, count * DEFAULT_VALUE_BYTES, mut scratch.bytes) { fail tile_fault(index) }
-    let width = scratch.bytes.len() / count
-    if scratch.bytes.len() % count != 0 || !(width == 1 || width == 2 || width == 4) { fail tile_fault(index) }
-    if tiles.method is .ShuffledGzip { scratch.bytes = unshuffled(scratch.bytes, width) }
+}
+
+priv fn Tiles.spread(tiles: Tiles, file: [u8], index: u64, bytes: [u8], mut values: [i32], mut out: [u8]) fails { Fault } {
+    let count = out.len() / tiles.sample_bytes
+    let width = bytes.len() / count
+    let is_shuffled = tiles.method is .ShuffledGzip
+    if bytes.len() % count != 0 || !(width == 1 || width == 2 || width == 4) { fail tile_fault(index) }
     if !tiles.is_quantized && width == tiles.sample_bytes {
-        let _ = std.slice.copy_bytes(mut out, scratch.bytes)
+        if is_shuffled { unshuffle(bytes, width, mut out) } else { let _ = std.slice.copy_bytes(mut out, bytes) }
         return
     }
     if tiles.is_float && !tiles.is_quantized { fail tile_fault(index) }
-    read_integers(scratch.bytes, width, mut scratch.values)
-    tiles.write_values(file, index, 0, scratch.values, mut out)
+    let first: u64 = 0
+    while first < count {
+        let end = std.num.min(first + VALUES_AT_ONCE, count)
+        let taken = end - first
+        if is_shuffled { gather_integers(bytes, width, first, mut values[..taken]) } else { read_integers(bytes[first * width..end * width], width, mut values[..taken]) }
+        tiles.write_values(file, index, first, values[..taken], mut out[first * tiles.sample_bytes..end * tiles.sample_bytes])
+        first = end
+    }
 }
 
 priv fn Tiles.decode_fallback(tiles: Tiles, file: [u8], index: u64, mut scratch: Scratch, mut out: [u8]) fails { Fault } {

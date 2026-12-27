@@ -36,7 +36,7 @@ priv fn flatten(options: Background) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
     let grid = box_grid(frame, config)?
     let places = guard_paths(options)?
     let picture_end = if picture.is_in_place() { frame.data_at + frame.data_bytes() } else { picture.data_end }
-    if picture.index == 0 && file.len() - picture_end >= BLOCK_BYTES { say("only the first image of the file is read") }
+    if picture.index == 0 && !picture.has_others && file.len() - picture_end >= BLOCK_BYTES { say("only the first image of the file is read") }
     for note in picture.notes { say(note) }
     let metadata = kept_metadata(header.cards)
     for note in metadata.notes { say(note) }

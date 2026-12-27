@@ -204,3 +204,102 @@ test "transforms measured on trimmed lights are not used for whole ones" {
         assert whole.value("NAXIS1") == "${WIDTH + BORDER.left + BORDER.right}" && whole.value("NAXIS2") == "${HEIGHT + BORDER.top + BORDER.bottom}"
     }
 }
+
+const FIRST_CARDS: [str; 11] = ["BAYERPAT= 'RGGB'", "ROWORDER= 'TOP-DOWN'", "CTYPE1  = 'RA---TAN'", "CTYPE2  = 'DEC--TAN'", "CRPIX1  = 312.5", "CRPIX2  = 251.5", "CRVAL1  = 10", "CRVAL2  = 20", "CDELT1  = -0.0001", "CDELT2  = 0.0001", "OBJECT  = 'M 42'"]
+const TRIM_CARD: str = "TRIMSEC = '[2:639,4:479]'"
+
+priv fn inherited(plain: bfits_fits.Plain, trims_first: bool, is_packed: bool) -> Vec<u8> {
+    let first: Vec<str> = [card.clone() for card in FIRST_CARDS]
+    let cards = plain.cards.clone()
+    cards.push("INHERIT = T")
+    if trims_first { first.push(TRIM_CARD.clone()) } else { cards.push(TRIM_CARD.clone()) }
+    let own = bfits_fits.plain_of(cards, plain.data)
+    let part = if is_packed { own.tiled("SCI") } else { own.extension("SCI") }
+    bfits_fits.joined([bfits_fits.empty_primary(first), part])
+}
+
+priv fn bayer_sky() -> bfits_fits.Plain {
+    let scene = bfits.scene.Scene.sky(640, 480, [1001.0, 1051.0, 1051.0, 981.0], 0.0, 1)
+    for i in 0u64..60 { scene.add(bfits.scene.round_blob(50.3 + 59.7 * (i % 10).to_f64(), 50.6 + 74.3 * (i / 10).to_f64(), 1.6, 3000.0 + 90.0 * i.to_f64())) }
+    let data = std.bytes.Bytes.new()
+    for level in scene.raw() { data.push_u16_be(level ^ 0x8000) }
+    bfits_fits.plain_of(bfits.scene.standard(640, 480, []), data.view_of())
+}
+
+test "a trimmed extension keeps the colours and the sky position it takes from the first part" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let sky = bayer_sky()
+        for trims_first in [false, true] {
+            for is_packed in [false, true] {
+                std.sys.Fs.write("$root/a.fits", inherited(sky, trims_first, is_packed))?
+                assert bfits.run(["livestack", "run", "$root/a.fits", "--json", "$root/a.json"]) == 0
+                assert std.sys.Fs.read_text("$root/a.json")?.contains("\"sky\":[1001.0,1051.0,981.0]")
+                std.sys.Fs.write("$root/b.fits", inherited(as_floats(sky), trims_first, false))?
+                assert bfits.run(["background", "$root/b.fits", "--out", "$root/c.fits", "--overwrite"]) == 0
+                let made = bfits.night_sky.read("$root/c.fits")?
+                assert made.value("NAXIS1") == "638" && made.value("NAXIS2") == "476"
+                assert bfits.night_sky.number(made.value("CRPIX1")) == 311.5 && bfits.night_sky.number(made.value("CRPIX2")) == 248.5
+                assert made.value("TRIMSEC") == "" && made.value("DATASEC") == ""
+            }
+        }
+    }
+}
+
+priv fn pack_folder(from: str, to: str, packer: bfits_fits.Packer, is_float: bool) needs { std.sys.Fs } fails { std.sys.IoError, bfits_fits.Fault, std.Malformed } {
+    std.sys.Fs.make_dir_all(to)?
+    for entry in std.sys.Fs.list(from)? {
+        let plain = bfits_fits.plain_from(std.sys.Fs.read("$from/${entry.name}")?)?
+        std.sys.Fs.write("$to/${entry.name}.fz", (if is_float { as_floats(plain) } else { plain }).packed_in("SCI", packer, TALL_ROWS))?
+    }
+}
+
+const TALL_ROWS: u64 = 300
+
+test "tall packed tiles stack within the least memory named, to the same picture" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = bfits.stack_tests.night(dir, 3)?.root.clone()
+        let stack: Vec<str> = ["stack"]
+        assert bfits.run(command(stack, root, ["--out", "$root/a.fit"])) == 0
+        for packer in [bfits_fits.Packer.Rice, bfits_fits.Packer.Gzip, bfits_fits.Packer.ShuffledGzip] {
+            let other = "$root/other"
+            for folder in FOLDERS { pack_folder("$root/$folder", "$other/$folder", packer, false)? }
+            let refused = say(command(stack, other, ["--out", "$root/b.fit", "--max-mem", "17"]))?
+            let least = bfits.output_tests.named_mebibytes(refused.err)
+            assert refused.code == 2 && least > 17 && !std.sys.Fs.exists("$root/b.fit")?
+            assert say(command(stack, other, ["--out", "$root/b.fit", "--max-mem", "${least - 1}"]))?.code == 2
+            for limit in [least, least + 20, 2048] {
+                assert bfits.run(command(stack, other, ["--out", "$root/c.fit", "--max-mem", "$limit"])) == 0
+                assert std.sys.Fs.read("$root/c.fit")? == std.sys.Fs.read("$root/a.fit")?
+            }
+            std.sys.Fs.remove_tree(other)?
+        }
+    }
+}
+
+test "too little memory for packed float lights is refused before a pixel is unpacked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = bfits.stack_tests.night(dir, 2)?.root.clone()
+        pack_folder("$root/lights", "$root/packed", .ShuffledGzip, true)?
+        let whole = say(["stack", "$root/packed", "--out", "$root/a.fit", "--max-mem", "17"])?
+        let least = bfits.output_tests.named_mebibytes(whole.err)
+        assert whole.code == 2 && least > 17
+        assert bfits.run(["stack", "$root/packed", "--out", "$root/b.fit", "--max-mem", "$least"]) == 0
+        for entry in std.sys.Fs.list("$root/packed")? {
+            let file = std.sys.Fs.read("$root/packed/${entry.name}")?
+            let middle = file.len() / 2
+            for i in 0u64..4000 { file[middle + i] = 0 }
+            std.sys.Fs.write("$root/packed/${entry.name}", file)?
+        }
+        let early = say(["stack", "$root/packed", "--out", "$root/a.fit", "--max-mem", "17"])?
+        assert early.code == 2 && early.err == whole.err
+        let late = say(["stack", "$root/packed", "--out", "$root/a.fit"])?
+        assert late.code != 0 && late.err.contains("damaged") && !std.sys.Fs.exists("$root/a.fit")?
+    }
+}

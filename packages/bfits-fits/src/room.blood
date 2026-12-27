@@ -1,0 +1,41 @@
+namespace bfits_fits
+
+@derive(Copy)
+pub struct Room {
+    band: u64
+    scratch: u64
+    unpacking: u64
+    restarts: u64
+    coded: u64
+    coded_near: u64
+}
+
+pub fn Picture.room(picture: Picture, file: [u8], rows: u64) -> Room {
+    let .Some(tiles) = picture.tiles else { return Room { band: 0, scratch: 0, unpacking: 0, restarts: 0, coded: 0, coded_near: 0 } }
+    let inflated: u64 = 0
+    let coded: u64 = 0
+    let widest_row: u64 = 0
+    let row: u64 = 0
+    for index in 0..tiles.count() {
+        let place = tiles.place_of(index)
+        let packed = tiles.coded(file, tiles.columns.packed, index) ?? file[0..0]
+        let zipped = tiles.coded(file, tiles.columns.gzipped, index) ?? file[0..0]
+        let plain = tiles.coded(file, tiles.columns.plain, index) ?? file[0..0]
+        let values = tiles.values_in(place)
+        if packed.is_empty() { inflated = std.num.max(inflated, inflated_bytes(zipped, values)) } else if tiles.is_zipped() { inflated = std.num.max(inflated, inflated_bytes(packed, values)) }
+        row = (if place.across == 0 { 0u64 } else { row }) + packed.len() + zipped.len() + plain.len()
+        widest_row = std.num.max(widest_row, row)
+        coded += packed.len() + zipped.len() + plain.len()
+    }
+    let band = tiles.sides[0] * tiles.tile[1] * tiles.sample_bytes
+    let cell = if tiles.spans_rows() { 0u64 } else { tiles.tile[0] * tiles.tile[1] * tiles.tile[2] * tiles.sample_bytes }
+    let scratch = std.num.max(tiles.tile[0], VALUES_AT_ONCE) * DEFAULT_VALUE_BYTES + cell + inflated
+    Room {
+        band,
+        scratch,
+        unpacking: scratch + (if picture.is_filled_by_tiles() { 0u64 } else { band }),
+        restarts: if tiles.can_restart() { (tiles.tile[0] - 1) / RESTART_PIXELS * tiles.count() * RESTART_BYTES } else { 0 },
+        coded,
+        coded_near: std.num.min(coded, (share_of(rows, tiles.tile[1]) + 1) * widest_row),
+    }
+}

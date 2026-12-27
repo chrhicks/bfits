@@ -63,6 +63,7 @@ pub fn reads_agree(file: [u8], ask: Ask, uses_restarts: bool) -> bool needs { st
     let pixels = picture.unpacked(file, 2)?
     let restarts = if uses_restarts { picture.restarts(file, 2)? } else { Option<Restarts>.None }
     let reader = RowReader.new()
+    let scratch = Scratch.new()
     for plane in 0..picture.planes {
         for back in 0..picture.height {
             let row = picture.height - 1 - back
@@ -71,7 +72,7 @@ pub fn reads_agree(file: [u8], ask: Ask, uses_restarts: bool) -> bool needs { st
             while first < picture.width {
                 let count = std.num.min(picture.width - first, first % 90 + 1)
                 let part = Vec.filled<u8>(count * picture.sample_bytes, 0)
-                reader.read(file, picture, restarts, plane, row, first, mut part)?
+                reader.read(file, picture, restarts, plane, row, first, mut scratch, mut part)?
                 if part != pixels[line + first * picture.sample_bytes..line + (first + count) * picture.sample_bytes] { return false }
                 first += EVERY_PLACE
             }

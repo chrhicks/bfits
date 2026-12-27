@@ -49,7 +49,7 @@ priv fn mapped(path: str, job: Job) -> Product needs { std.sys.Fs, std.tasks.Tas
 
 pub fn process(file: [u8], job: Job, move watch: bfits.timing.Watch) -> Product needs { std.tasks.Tasks } fails { Failure } {
     let picture = try { bfits.source.picture(file, job.ask)? } catch { refusal => fail Failure.Refused(refusal) }
-    let body = try { bfits.source.body(file, picture, .Light, true, job.threads)? } catch { refusal => fail Failure.Refused(refusal) }
+    let body = try { bfits.source.body(file, picture, .Light, job.threads)? } catch { refusal => fail Failure.Refused(refusal) }
     if !picture.is_in_place() { watch.lap("unpack") }
     let pixels = body.header.pixels(if picture.is_in_place() { file } else { body.unpacked.view_of() })
     let product = measured(pixels, body.header, job, move watch)?

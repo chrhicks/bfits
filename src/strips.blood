@@ -57,6 +57,7 @@ struct Bench {
     stacks: Vec<Vec<f32>>
     clipper: bfits.winsor.Clipper
     lanes: Vec<bfits.source.Lane>
+    scratch: bfits_fits.Scratch
 }
 
 pub fn run(plan: Plan, masters: bfits.cal.Masters) -> Stack needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.sets.Broken } {
@@ -130,6 +131,7 @@ priv fn one_strip(plan: Plan, packed: Vec<Option<bfits.source.Packed>>, masters:
         stacks: [Vec.filled<f32>(TILE_WIDTH * plan.tile_rows * frames, bfits.winsor.ABSENT) for _ in weights],
         clipper: bfits.winsor.Clipper.new(frames, plan.limits),
         lanes: [bfits.source.Lane.new() for _ in plan.frames],
+        scratch: bfits_fits.Scratch.new(),
     }
     let first = index * bfits.plane.PART_ROWS
     let top = first
@@ -156,7 +158,7 @@ priv fn one_strip(plan: Plan, packed: Vec<Option<bfits.source.Packed>>, masters:
 priv fn Bench.draw(mut bench: Bench, frame: Frame, file: [u8], packed: Option<bfits.source.Packed>, masters: bfits.cal.Masters, tile: bfits.warp.Tile, slot: bfits.warp.Slot, mut work: Work) -> u64 fails { bfits_fits.Fault } {
     let .Some(area) = bfits.warp.source_area(frame.map, tile, frame.header.width, frame.header.height) else { return 0 }
     let start = std.perf.now_ns()
-    if packed is .Some(source) { bench.patch.load_packed(file, source, mut bench.lanes[slot.frame], frame.header, masters, frame.dark, area)? } else { bench.patch.load(file, frame.header, masters, frame.dark, area) }
+    if packed is .Some(source) { bench.patch.load_packed(file, source, mut bench.lanes[slot.frame], mut bench.scratch, frame.header, masters, frame.dark, area)? } else { bench.patch.load(file, frame.header, masters, frame.dark, area) }
     let calibrated = std.perf.now_ns()
     bench.colours.fill(bench.patch, frame.header.sensor)
     let coloured = std.perf.now_ns()

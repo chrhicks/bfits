@@ -86,7 +86,7 @@ pub fn rows_from_mirror(records: [u8], tile: u64, chunk: MirrorChunk, config: Co
             let scale = 10.0f64.pow(-signed(records, at + 14, 1))
             for index in 0..config.band_edges_magnitude.len() {
                 let band = band_at(index, config)
-                if !(magnitude.to_f64() >= band.low && magnitude.to_f64() < band.high) { continue }
+                if !band.holds(magnitude.to_f64()) { continue }
                 outs[index].push_u64_be(first_id_of(cell, MIRROR_LEVEL) + star - first + 1)
                 outs[index].push_u64_be(ra.to_bits())
                 outs[index].push_u64_be(dec.to_bits())

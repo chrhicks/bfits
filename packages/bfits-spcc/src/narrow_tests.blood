@@ -9,14 +9,14 @@ priv fn table_of(base: str, stars: [MadeStar], index: u64) needs { std.sys.Fs } 
     let band = band_at(index, Config {})
     let mine: Vec<MadeStar> = []
     for star in stars {
-        if star.magnitude >= band.low && star.magnitude < band.high { mine.push(star.clone()) }
+        if band.holds(star.magnitude) { mine.push(star.clone()) }
     }
     std.sys.Fs.write("$base/band$index.fits", table_reply(made_rows(mine)))?
 }
 
 priv fn faint_service(base: str, stars: [MadeStar]) -> Config needs { std.sys.Fs } fails { std.sys.IoError } {
     for index in 0..band_total(Config {}) { table_of(base, stars, index)? }
-    fake_service(base, "case \"$$*\" in *'< 13'*) table \"$$base/band0.fits\";; *'< 14'*) table \"$$base/band1.fits\";; *'< 15'*) table \"$$base/band2.fits\";; *'< 16'*) table \"$$base/band3.fits\";; *'< 17.65'*) table \"$$base/band5.fits\";; *) table \"$$base/band4.fits\";; esac")?
+    fake_service(base, "case \"$$*\" in *'< 13'*) table \"$$base/band0.fits\";; *'< 14'*) table \"$$base/band1.fits\";; *'< 15'*) table \"$$base/band2.fits\";; *'< 16'*) table \"$$base/band3.fits\";; *'<= 17.65'*) table \"$$base/band5.fits\";; *) table \"$$base/band4.fits\";; esac")?
 }
 
 priv fn are_made_gains(report: std.json.Value, reach: f64) -> bool fails { NotFound } {
@@ -36,7 +36,25 @@ test "the faint bands follow the usual ones and have tile names of their own" {
         assert band.index == index && band.low == edges[index].0 && band.high == edges[index].1
     }
     assert tile_name(118, band_at(2, config)) == "00118-g15.fits" && tile_name(118, band_at(3, config)) == "00118-g16.fits" && tile_name(118, band_at(5, config)) == "00118-g17.65.fits"
-    assert query_text([118], band_at(5, config), 5).contains("g.phot_g_mean_mag >= 17 and g.phot_g_mean_mag < 17.65")
+}
+
+test "every band leaves its upper edge to the next one, and only the last band holds its own" {
+    let config = Config {}
+    let last = band_total(config) - 1
+    for index in 0..last {
+        let band = band_at(index, config)
+        let next = band_at(index + 1, config)
+        assert !band.is_last && next.low == band.high && !band.holds(band.high) && next.holds(band.high)
+        assert query_text([118], band, 5).ends_with("g.phot_g_mean_mag >= ${bfits_bg.number_text(band.low)} and g.phot_g_mean_mag < ${bfits_bg.number_text(band.high)}")
+    }
+    let faintest = band_at(last, config)
+    assert faintest.is_last && query_text([118], faintest, 5).ends_with("g.phot_g_mean_mag >= 17 and g.phot_g_mean_mag <= 17.65")
+    let edge = 17.65f32.to_f64()
+    assert faintest.holds(17.65) && faintest.holds(edge) && !faintest.holds(17.6501) && !faintest.holds(16.9999)
+    let id = first_id_of(118, 5) + 1
+    let rows = made_rows([MadeStar { x: 0.0, y: 0.0, id, ra: 0.0, dec: 0.0, magnitude: 17.65, flux: Vec.filled<f64>(SPECTRUM_POINTS, 1.0), light: 1.0 }])
+    assert rows_by_tile(rows, [118], faintest, 5)?[0].rows == rows
+    assert (try rows_by_tile(rows, [118], Band { is_last: false, high: 17.6, ..faintest }, 5)) is .Err(_)
 }
 
 test "a narrow picture gets fainter stars, band by band, and a second run gets them from the cache" {

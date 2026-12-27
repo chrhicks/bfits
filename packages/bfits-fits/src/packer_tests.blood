@@ -2,8 +2,8 @@ namespace bfits_fits
 
 const PACKED_BLOCK: u64 = 32
 
-@derive(Copy)
-pub enum Packer { Rice, Gzip }
+@derive(Copy, Eq)
+pub enum Packer { Rice, Gzip, ShuffledGzip }
 
 struct BitWriter {
     bytes: Vec<u8>
@@ -89,18 +89,27 @@ priv fn row_values(row: [u8], is_float: bool) -> Vec<i64> {
     Vec.from_fn(row.len() / width) { i => if is_float { std.f32.from_bits(std.bytes.load_u32_be(row, i * 4)).to_f64().round().to_i64() } else { std.bytes.load_u16_be(row, i * 2).to_i16().to_i64() } }
 }
 
-pub fn Plain.packed(plain: Plain, name: str, packer: Packer) -> Vec<u8> {
+priv fn shuffled(bytes: [u8], width: u64) -> Vec<u8> {
+    let count = bytes.len() / width
+    Vec.from_fn(bytes.len()) { i => bytes[i % count * width + i / count] }
+}
+
+pub fn Plain.packed(plain: Plain, name: str, packer: Packer) -> Vec<u8> { plain.packed_in(name, packer, 1) }
+
+pub fn Plain.packed_in(plain: Plain, name: str, packer: Packer, tile_rows: u64) -> Vec<u8> {
     let is_float = plain.sample_bytes() == 4
     let row_bytes = plain.number("NAXIS1") * plain.sample_bytes()
-    let rows = plain.data.len() / row_bytes
+    let tile_bytes = row_bytes * tile_rows
+    let rows = (plain.data.len() - 1) / tile_bytes + 1
     let is_scaled = is_float && packer is .Rice
     let table = std.bytes.Bytes.new()
     let heap: Vec<u8> = []
     for row in 0..rows {
-        let data = plain.data[row * row_bytes..(row + 1) * row_bytes]
+        let data = plain.data[row * tile_bytes..std.num.min((row + 1) * tile_bytes, plain.data.len())]
         let coded = match packer {
             .Rice => rice_encoded(row_values(data, is_float), rice_shape(plain.sample_bytes()) ?? RiceShape { value_bits: 16, selector_bits: 4, raw_selector: 14 }),
             .Gzip => std.compress.gzip.compress(data),
+            .ShuffledGzip => std.compress.gzip.compress(shuffled(data, plain.sample_bytes())),
         }
         table.push_u32_be(coded.len().to_u32())
         table.push_u32_be(heap.len().to_u32())
@@ -112,10 +121,14 @@ pub fn Plain.packed(plain: Plain, name: str, packer: Packer) -> Vec<u8> {
     }
     let table_width = if is_scaled { 24u64 } else { 8 }
     let fields = if is_scaled { 3u64 } else { 1 }
-    let method = if packer is .Rice { "RICE_1" } else { "GZIP_1" }
+    let method = match packer {
+        .Rice => "RICE_1",
+        .Gzip => "GZIP_1",
+        .ShuffledGzip => "GZIP_2",
+    }
     let cards: Vec<str> = [
         "XTENSION= 'BINTABLE'", "BITPIX  = 8", "NAXIS   = 2", "NAXIS1  = $table_width", "NAXIS2  = $rows", "PCOUNT  = ${heap.len()}", "GCOUNT  = 1", "TFIELDS = $fields",
-        "TTYPE1  = 'COMPRESSED_DATA'", "TFORM1  = '1PB'", "ZIMAGE  = T", "ZCMPTYPE= '$method'", "EXTNAME = '$name'",
+        "TTYPE1  = 'COMPRESSED_DATA'", "TFORM1  = '1PB'", "ZIMAGE  = T", "ZCMPTYPE= '$method'", "ZTILE2  = $tile_rows", "EXTNAME = '$name'",
     ]
     if is_scaled { for card in ["TTYPE2  = 'ZSCALE'", "TFORM2  = '1D'", "TTYPE3  = 'ZZERO'", "TFORM3  = '1D'", "ZQUANTIZ= 'NO_DITHER'"] { cards.push(card.clone()) } }
     if packer is .Rice { for card in ["ZNAME1  = 'BLOCKSIZE'", "ZVAL1   = $PACKED_BLOCK", "ZNAME2  = 'BYTEPIX'", "ZVAL2   = ${plain.sample_bytes()}"] { cards.push(card.clone()) } }
@@ -147,5 +160,47 @@ test "the packer of the tests is undone to the last bit" {
                 assert reads_agree(file, Ask {}, true)?
             }
         }
+    }
+}
+
+priv fn ramp(bits: str, width: u64, rows: u64) -> Plain {
+    let dice = std.rand.seeded(8)
+    let data = std.bytes.Bytes.new()
+    for i in 0..width * rows {
+        let level = (900.0 + (i % width).to_f64() + 60.0 * dice.unit()).round()
+        if bits == "16" { data.push_u16_be(level.to_i16().to_u16()) } else { data.push_u32_be(level.to_f32().to_bits()) }
+    }
+    plain_of(["SIMPLE  = T", "BITPIX  = $bits", "NAXIS   = 2", "NAXIS1  = $width", "NAXIS2  = $rows"], data.view_of())
+}
+
+test "tiles larger than one step of the decoder read the same whole and in rows" {
+    provide { std.tasks.PoolTasks } {
+        for bits in ["16", "-32"] {
+            for shape in [(400u64, 70u64, 32u64), (9000, 2, 1), (4096, 4, 2)] {
+                let plain = ramp(bits, shape.0, shape.1)
+                for packer in [Packer.Rice, Packer.Gzip, Packer.ShuffledGzip] {
+                    let file = plain.packed_in("SCI", packer, shape.2)
+                    for workers in [1u64, 3] { assert open_picture(file, Ask {})?.unpacked(file, workers)? == plain.data }
+                    assert reads_agree(file, Ask {}, true)?
+                }
+            }
+        }
+    }
+}
+
+test "the dither of a large tile runs on from one step of the decoder to the next" {
+    provide { std.tasks.PoolTasks } {
+        let plain = ramp("-32", 400, 30)
+        let file = plain.packed_in("SCI", .Rice, 30)
+        let cards_at = units(file)?[1].cards_at
+        let .Some(place) = find_card(file[cards_at..], "ZQUANTIZ") else { fail bad("no ZQUANTIZ") }
+        let card: [u8] = "ZQUANTIZ= 'SUBTRACTIVE_DITHER_1'"
+        for i in 0..CARD_BYTES { file[cards_at + place + i] = if i < card.len() { card[i] } else { ' ' } }
+        let values: Vec<i32> = [value.to_i32() for value in row_values(plain.data, true)]
+        let expected = Vec.filled<u8>(plain.data.len(), 0)
+        write_levels(values, Levels { scale: 1.0, zero: 0.0, blank: .None }, .Plain, tile_walk(0, 0), mut expected)
+        assert expected != plain.data
+        assert open_picture(file, Ask {})?.unpacked(file, 2)? == expected
+        assert reads_agree(file, Ask {}, true)?
     }
 }

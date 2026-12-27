@@ -320,8 +320,21 @@ pub struct LiveRun {
     no_trim: bool,
 }
 
+const TASKS_THAT_START_THE_POOL: u64 = 2
+const LARGE_BLOCK_OPTION: i32 = -3
+const LARGE_BLOCK_BYTES: i32 = 1_048_576
+
+extern service CHeap { fn set_option(option: i32, value: i32) -> i32 = "mallopt"; }
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    provide { std.tasks.PoolTasks } { run(std.os.args()) }
+    let words = std.os.args()
+    provide { std.tasks.PoolTasks } {
+        if !words.is_empty() && words[0] == "stack" {
+            let _ = std.tasks.for_n_bounded(TASKS_THAT_START_THE_POOL, TASKS_THAT_START_THE_POOL) { i => i }
+            provide { CHeap } { let _ = CHeap.set_option(LARGE_BLOCK_OPTION, LARGE_BLOCK_BYTES) }
+        }
+        run(words)
+    }
 }
 
 pub fn run(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {

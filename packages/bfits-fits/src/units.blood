@@ -137,7 +137,6 @@ priv fn pictures_text(units: [Unit], skipped: Option<u64>) -> str {
 }
 
 pub fn choice_note(units: [Unit], chosen: u64) -> Option<str> {
-    if chosen == 0 { return .None }
     for unit in units {
         if unit.is_picture() && unit.index != chosen { return .Some("the picture in ${units[chosen].label()} is read. ${pictures_text(units, .Some(chosen)).replace("Pictures", "Other pictures")}, and --hdu picks one") }
     }

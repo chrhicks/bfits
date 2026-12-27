@@ -9,6 +9,7 @@ pub struct Picture {
     index: u64
     head: Vec<u8>
     notes: Vec<str>
+    has_others: bool
     data_at: u64
     data_end: u64
     width: u64
@@ -37,10 +38,11 @@ pub fn open_picture(file: [u8], ask: Ask) -> Picture fails { Fault } {
         tiles = .Some(table)
     }
     let notes: Vec<str> = []
-    if choice_note(found, index) is .Some(note) { notes.push(note) }
+    let choice = choice_note(found, index)
+    if choice is .Some(note) { notes.push(note.clone()) }
     let section: Option<Section> = .None
     if !ask.is_whole && unit.is_picture() {
-        let trim = trim_from(cards, width, height)
+        let trim = trim_from(section_cards(file, found, unit), width, height)
         for note in trim.notes { notes.push(note.clone()) }
         section = trim.section
     }
@@ -53,6 +55,7 @@ pub fn open_picture(file: [u8], ask: Ask) -> Picture fails { Fault } {
         index,
         head: plain_head(file, found, unit, section),
         notes,
+        has_others: choice.is_some(),
         data_at: unit.data_at,
         data_end: unit.data_end(),
         width: if section is .Some(part) { part.width } else { width },
@@ -83,10 +86,15 @@ struct Problem {
 
 priv fn share_of(count: u64, workers: u64) -> u64 { std.num.max((count + workers - 1) / workers, 1) }
 
-priv fn Picture.rows_per_piece(picture: Picture, workers: u64) -> u64 {
+pub fn Picture.rows_per_piece(picture: Picture, workers: u64) -> u64 {
     let .Some(tiles) = picture.tiles else { return share_of(picture.height, workers) }
     let tall = tiles.tile[1]
     share_of(share_of(picture.height, std.num.min(workers, tiles.counts[1])), tall) * tall
+}
+
+pub fn Picture.is_filled_by_tiles(picture: Picture) -> bool {
+    let .Some(tiles) = picture.tiles else { return false }
+    picture.section.is_none() && tiles.spans_rows()
 }
 
 pub fn Picture.unpacked(picture: Picture, file: [u8], workers: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Fault } {
@@ -112,9 +120,19 @@ priv fn keep_earliest(problem: std.sync.Mutex<Option<Problem>>, found: Problem) 
 
 priv fn Picture.fill(picture: Picture, file: [u8], plane: u64, first_row: u64, mut part: [u8]) -> Option<str> {
     let row_bytes = picture.row_bytes()
+    let scratch = Scratch.new()
+    if picture.is_filled_by_tiles() && picture.tiles is .Some(tiles) {
+        let tile_bytes = tiles.tile[1] * row_bytes
+        for i in 0..share_of(part.len(), tile_bytes) {
+            let end = std.num.min((i + 1) * tile_bytes, part.len())
+            let outcome = try tiles.decode(file, tiles.index_of(Place { across: 0, down: first_row / tiles.tile[1] + i, deep: plane }), mut scratch, mut part[i * tile_bytes..end])
+            if outcome is .Err(fault) { return .Some(fault.reason.clone()) }
+        }
+        return .None
+    }
     let reader = RowReader.new()
     for r in 0..part.len() / row_bytes {
-        let outcome = try reader.read(file, picture, .None, plane, first_row + r, 0, mut part[r * row_bytes..(r + 1) * row_bytes])
+        let outcome = try reader.read(file, picture, .None, plane, first_row + r, 0, mut scratch, mut part[r * row_bytes..(r + 1) * row_bytes])
         if outcome is .Err(fault) { return .Some(fault.reason.clone()) }
     }
     .None

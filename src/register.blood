@@ -4,6 +4,7 @@ pub struct Plan {
     pub settings: bfits.transforms.Settings
     pub files: u64
     pub threads: u64
+    pub decoders: u64
     pub load: Option<str>
     pub save: Option<str>
 }
@@ -161,7 +162,7 @@ priv fn scan_all(night: bfits.sets.Night, masters: bfits.cal.Masters, plan: Plan
     let split = split(plan.threads, plan.files, wanted.len())
     std.tasks.for_n_bounded(wanted.len(), split.files) { i =>
         let light = night.lights[wanted[i]]
-        try { scan(light, masters, plan.settings.stars, split.threads)? } catch {
+        try { scan(light, masters, plan.settings.stars, split.threads, plan.decoders)? } catch {
             std.sys.IoError { .. } => .None
             std.os.Errno { .. } => .None
             bfits_fits.Fault { .. } => .None
@@ -169,11 +170,11 @@ priv fn scan_all(night: bfits.sets.Night, masters: bfits.cal.Masters, plan: Plan
     }
 }
 
-priv fn scan(light: bfits.sets.Light, masters: bfits.cal.Masters, limits: bfits.stars.Limits, threads: u64) -> Option<Scan> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, bfits_fits.Fault } {
+priv fn scan(light: bfits.sets.Light, masters: bfits.cal.Masters, limits: bfits.stars.Limits, threads: u64, decoders: u64) -> Option<Scan> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, bfits_fits.Fault } {
     let .Some(shot) = light.shot else { return .None }
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(shot.path))?
     defer std.ReadMap.close(move map)?
-    let unpacked = bfits.source.unpacked_again(map.view_of(), shot.packing, threads)?
+    let unpacked = bfits.source.unpacked_again(shot.path, shot.packing, std.num.min(threads, decoders))?
     let file = if shot.packing.is_some() { unpacked.view_of() } else { map.view_of() }
     if file.len() < shot.header.data_at + shot.header.data_len { return .None }
     let pixels = shot.header.pixels(file)

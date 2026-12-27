@@ -47,7 +47,8 @@ test "a file with several pictures says which one is read, and --hdu picks anoth
         let refused = answer_to(["$base/first.fits", "--catalog", "$base/sky", "--out", "$base/new.fits"])?
         assert refused.code == EXIT_REFUSED && refused.err.contains("more data after its first picture")
         let picked = answer_to(["$base/first.fits", "--catalog", "$base/sky", "--hdu", "0", "--out", "$base/new.fits"])?
-        assert picked.code == EXIT_SOLVED && picked.out.contains("only the first picture of the file is read")
+        assert picked.code == EXIT_SOLVED && picked.out.contains("the picture in HDU 0 is read. Other pictures are in HDU 1 (ERR)") && !picked.out.contains("only the first picture")
+        assert answer_to(["$base/first.fits", "--catalog", "$base/sky"])?.out.contains("the picture in HDU 0 is read. Other pictures are in HDU 1 (ERR)")
         assert std.sys.Fs.read("$base/new.fits")? == std.sys.Fs.read("$base/auto.fits")?
         for asked in ["7", "CAT"] {
             let absent = answer_to(["$base/many.fits", "--catalog", "$base/sky", "--hdu", asked.clone()])?

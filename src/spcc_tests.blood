@@ -54,7 +54,7 @@ test "a packed stack has the colours of the plain one, and --hdu picks the pictu
         let plain = bfits_fits.plain_from(std.sys.Fs.read("$root/in.fits")?)?
         std.sys.Fs.write("$root/in.fits", bfits_fits.joined([plain.file(), plain.extension("SCI")]))?
         let several = say(root, "$ASKED --out @first.fits")?
-        assert several.code == 0 && several.err.contains("only the first image of the file is read")
+        assert several.code == 0 && several.err.contains("the picture in HDU 0 is read. Other pictures are in HDU 1 (SCI), and --hdu picks one") && !several.err.contains("only the first image")
         assert say(root, "$ASKED --out @named.fits --hdu sci")?.code == 0
         std.sys.Fs.write("$root/in.fits", plain.packed("SCI", .Gzip))?
         assert say(root, "$ASKED --out @packed.fits")?.code == 0

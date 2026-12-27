@@ -11,7 +11,7 @@ No daemon, no temporary FITS files, and no external imaging dependencies.
 Requires `blood` `0.0.20` (and its bundled `image` package).
 
 ```sh
-# Check, lint, and run all 499 release tests across the workspace
+# Check, lint, and run all 511 release tests across the workspace
 blood check
 blood lint src/*.blood packages/*/src/*.blood
 blood test --release
@@ -87,7 +87,7 @@ Useful flags:
 - `--uncooled-temp-tolerance <C>` widens dark temperature matching for uncooled cameras without `SET-TEMP` above 0 °C (default `10`). When `--bias` or `--dark-flats` is supplied without `--darks`, the master bias/dark-flat is subtracted from both flats and lights. Hot pixels in darks are detected against a local 5×5 neighborhood so amp glow is not masked.
 - Darks with a `CCD-TEMP` near the light's are used before darks without one. Calibration frames with different `OFFSET` values are never averaged: the light's `OFFSET` decides, or the most common one when the light has none, and a note names the choice.
 - Non-private pointing and optics cards (`RA`, `DEC`, `OBJCTRA`, `OBJCTDEC`, `FOCALLEN`, `XPIXSZ`, `YPIXSZ`) are copied from the reference light into the stack header.
-- `--max-mem <MiB>` caps allocated stacking memory (default `2048`).
+- `--max-mem <MiB>` caps stacking memory (default `2048`), including the buffers that unpack `.fits.fz` frames. With less memory `stack` uses fewer threads and files at once. A limit that is too small is refused before any pixel is unpacked, and the message names the least that works.
 - `--list <FILE>` reads additional light paths from a newline-delimited file.
 
 ### `livestack`
@@ -191,7 +191,7 @@ bfits spcc --list-sensors
 - `--wb-ref <NAME>` picks what comes out white: `Average Spiral Galaxy` (default), `G2V`, or any name from `--list-wb-refs`.
 - `--bg-neutralize` (default) also gives the sky one level in all colours; `--no-bg-neutralize` leaves it alone. Green is never changed by default, nothing is cut at 0 or 1, and aperture photometry scales automatically for oversampled stars (`FWHM > 6 px`).
 - `--min-stars <N>` (8 to 1000, default `20`) sets how many usable stars are needed. A picture smaller than 0.25 square degrees may go down to 8. Below 20, their colours must agree closely, and a warning says so.
-- Star spectra come from the GAVO data centre in Heidelberg through `curl` on `PATH` (with `/usr/bin/curl` fallback). If GAVO fails or times out within `--network-timeout` (default `120` s total), `spcc` falls back automatically to Siril's published Gaia XP catalogue on Zenodo (record `17988559`, Knagg-Baugh, Richard, Melis, Cass; CC BY-NC 3.0 IGO) and names the source in the output. Narrow fields with few bright stars also get fainter spectra, G 15 to 17.65, from GAVO only: the Zenodo record stops at G 15. Without them `spcc` goes on with the brighter stars and warns. Requests hold sky tile numbers and brightness limits only, under `bfits/1.0`, and tiles are cached in `--gaia-cache <DIR>` (or `BFITS_GAIA_CACHE`, default `bfits/gaia-xp` in your cache folder) so later runs need no network. `--offline` never asks.
+- Star spectra come from the GAVO data centre in Heidelberg through `curl` on `PATH` (with `/usr/bin/curl` fallback). If GAVO fails or times out within `--network-timeout` (default `120` s total), `spcc` falls back automatically to Siril's published Gaia XP catalogue on Zenodo (record `17988559`, Knagg-Baugh, Richard, Melis, Cass; CC BY-NC 3.0 IGO) and names the source in the output. Narrow fields with few bright stars also get fainter spectra, G 15 up to and including 17.65, from GAVO only: the Zenodo record stops at G 15. Without them `spcc` goes on with the brighter stars and warns. Requests hold sky tile numbers and brightness limits only, under `bfits/1.0`, and tiles are cached in `--gaia-cache <DIR>` (or `BFITS_GAIA_CACHE`, default `bfits/gaia-xp` in your cache folder) so later runs need no network. `--offline` never asks.
 - Exit codes: `0` written, `3` too few stars or no position found, `2` bad arguments, names, paths or picture, `1` reading, writing or the network failed.
 
 ## Performance
@@ -220,7 +220,7 @@ float RGB stacks:
 Every command reads plain FITS files, multi-extension files (MEF), and packed
 `.fits.fz` files, without writing an unpacked copy:
 
-- **MEF:** the first part is read if it holds a picture, else the extension named `SCI`, else the first picture. `--hdu <SPEC>` picks another by number (`0` is the first part) or `EXTNAME`. Cards of the first part count for an extension with `INHERIT = T`. A note names the picture that was read when there are several.
+- **MEF:** the first part is read if it holds a picture, else the extension named `SCI`, else the first picture. `--hdu <SPEC>` picks another by number (`0` is the first part) or `EXTNAME`. Cards of the first part count for an extension with `INHERIT = T`, also its `TRIMSEC` and `DATASEC` when the extension has neither. A note names the picture that was read when there are several, also when it is the first part.
 - **`.fits.fz`:** tile-compressed pictures with `RICE_1`, `GZIP_1`, `GZIP_2`, or `NOCOMPRESS`, 16-bit or 32-bit float, including `SUBTRACTIVE_DITHER_1` and `_2`. `stack` reads packed frames in strips, so memory stays within `--max-mem`.
 - **Overscan:** only the part named by `TRIMSEC`, or else `DATASEC`, is read. `CRPIX` and the Bayer pattern move with it, and a note gives the columns and rows. `--no-trim` reads the whole picture. Lights, darks and flats must have the same size after trimming.
 
@@ -238,7 +238,8 @@ Every command reads plain FITS files, multi-extension files (MEF), and packed
 ## Workspace
 
 The repository is a five-package Blood workspace (`workspace.blood`) with no
-dependencies beyond Blood's standard library and `image` package. Only the first
+dependencies beyond Blood's standard library, its `image` package and `mallopt`
+from glibc, which keeps `stack` within `--max-mem`. Only the first
 `spcc` run of a field needs another program, `curl`:
 
 - `src/` — root `bfits` package (`analyze`, `preview`, `batch`, `stack`, `livestack`, CLI dispatch, FITS I/O, calibration, registration, warping, Winsorized clipping, and tests).

@@ -154,25 +154,34 @@ priv fn packed(night: bfits.sets.Night) -> bfits.budget.Packed {
         if light.excluded.is_some() { continue }
         if light.shot is .Some(shot) && shot.packing is .Some(packing) {
             sums.light = std.num.max(sums.light, shot.header.data_len)
-            sums.light_readers += packing.reader_bytes
-            sums.restarts += packing.restart_bytes
+            sums.coded = std.num.max(sums.coded, packing.room.coded)
+            sums.unpacking = std.num.max(sums.unpacking, packing.room.unpacking)
+            sums.light_lanes += packing.lane_bytes
+            sums.light_scratch = std.num.max(sums.light_scratch, packing.room.scratch)
+            sums.restarts += packing.room.restarts
         }
     }
-    sums.set_readers = std.num.max(readers(night.flats), readers(night.offsets))
-    for group in night.darks { sums.set_readers = std.num.max(sums.set_readers, readers(group.shots)) }
+    sums.add_set(night.flats)
+    sums.add_set(night.offsets)
+    for group in night.darks { sums.add_set(group.shots) }
     sums
 }
 
-priv fn readers(shots: Vec<bfits.sets.Shot>) -> u64 {
-    let sum: u64 = 0
+priv fn bfits.budget.Packed.add_set(mut sums: bfits.budget.Packed, shots: Vec<bfits.sets.Shot>) {
+    let lanes: u64 = 0
     for shot in shots {
-        if shot.packing is .Some(packing) { sum += packing.reader_bytes }
+        if shot.packing is .Some(packing) {
+            lanes += packing.lane_bytes
+            sums.set_scratch = std.num.max(sums.set_scratch, packing.room.scratch)
+        }
     }
-    sum
+    sums.set_lanes = std.num.max(sums.set_lanes, lanes)
 }
 
 priv fn produce(args: bfits.Stack, choices: Choices, mut watch: bfits.timing.Watch) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken, bfits.register.NoReference, std.sys.IoError } {
-    let night = bfits.sets.arrange(request(args)?)?
+    let request = request(args)?
+    if request.awaits_look() { request.reading.most_bytes = room_for_look(args, request)? }
+    let night = bfits.sets.arrange(request)?
     let plan = bfits.budget.choose(need(night), args.threads, args.files, args.max_mem)?
     watch.lap("open")
     let done = stacked(args, choices, night, plan, mut watch)?
@@ -193,12 +202,20 @@ priv fn produce(args: bfits.Stack, choices: Choices, mut watch: bfits.timing.Wat
     Outcome { report, costs }
 }
 
+priv fn room_for_look(args: bfits.Stack, request: bfits.sets.Request) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal } {
+    let outlined = request.clone()
+    outlined.reading.is_outline = true
+    let outline: Option<bfits.sets.Night> = try bfits.sets.arrange(outlined)
+    if outline is .Some(night) { bfits.budget.choose(need(night), args.threads, args.files, args.max_mem)? }
+    bfits.budget.room_for_look(args.max_mem)
+}
+
 priv fn stacked(args: bfits.Stack, choices: Choices, night: bfits.sets.Night, plan: bfits.budget.Plan, mut watch: bfits.timing.Watch) -> Stacked needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken, bfits.register.NoReference, std.sys.IoError } {
     let settings = choices.settings.clone()
     settings.rules.threads = plan.workers
     let masters = bfits.cal.build(night, settings.rules)?
     watch.lap("calibrate")
-    let measured = bfits.register.run(night, masters, bfits.register.Plan { settings, files: plan.files, threads: plan.workers, load: args.load_transforms.clone(), save: args.save_transforms.clone() }, mut watch)?
+    let measured = bfits.register.run(night, masters, bfits.register.Plan { settings, files: plan.files, threads: plan.workers, decoders: plan.decoders, load: args.load_transforms.clone(), save: args.save_transforms.clone() }, mut watch)?
     let notes = night.notes.clone()
     for note in measured.notes { notes.push(note.clone()) }
     let frames: Vec<bfits.stack_report.Frame> = []
