@@ -9,7 +9,7 @@ No daemon, no temporary FITS files, and no external imaging dependencies.
 
 ## Build
 
-Requires `blood` `0.0.20`, and a network connection the first time: `blood pkg
+Requires `blood` `0.0.23`, and a network connection the first time: `blood pkg
 fetch` downloads the `image` package pinned in `package.lock`.
 
 ```sh
