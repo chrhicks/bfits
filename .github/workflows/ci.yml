@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BLOOD_VERSION: "0.0.23"
+      BLOOD_SHA256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+      # The slowest solver test can pass Blood's 30 s default on a small runner.
+      BLOOD_TEST_TIMEOUT_MS: "120000"
+    steps:
+      - uses: actions/checkout@v4
+
+      # The runner context isn't available in the job's env block.
+      - name: Set Blood paths
+        run: |
+          echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-cache" >> "$GITHUB_ENV"
+          echo "$HOME/.blood-ci/v$BLOOD_VERSION" >> "$GITHUB_PATH"
+
+      # Leaves out v1/ws, which is about nine times larger and saves little time.
+      - name: Cache Blood
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood-ci/v${{ env.BLOOD_VERSION }}
+            ${{ env.BLOOD_CACHE_DIR }}/objs
+            ${{ env.BLOOD_CACHE_DIR }}/v1/pkgs
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+
+      - name: Install Blood
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          echo "$BLOOD_SHA256  $archive" | sha256sum -c -
+          mkdir -p "$HOME/.blood-ci/v$BLOOD_VERSION"
+          tar -xzf "$archive" -C "$HOME/.blood-ci/v$BLOOD_VERSION"
+
+      - run: blood --version
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint src/*.blood packages/*/src/*.blood
+      - run: blood test --release
+      - name: Build
+        run: |
+          blood build --release bfits.main -o bfits --lto thin
+          ./bfits --version
