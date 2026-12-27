@@ -50,7 +50,7 @@ test "a build leaves its neighbours alone and gives the usual permissions" {
         let beside = "${plan.out}.unfinished"
         std.sys.Fs.make_dir_all(beside)?
         std.sys.Fs.write("$beside/tiles.txt", std.bytes.of_str("539,540\n543\n"))?
-        std.sys.Fs.write("$beside/notes.txt", std.bytes.of_str("mine"))?
+        write_and_sync("$beside/notes.txt", std.bytes.of_str("mine"), .CreateNew)?
         std.sys.Fs.make_dir_all(plan.work)?
         std.sys.Fs.write("${plan.work}/notes.txt", std.bytes.of_str("mine"))?
         let summary = build_catalogue(BuildPlan { tiles: read_tiles(std.path.OsPath.from_str("$beside/tiles.txt"))?, ..plan.clone() }, made_config())?
