@@ -5,15 +5,17 @@ frame measurement, stretched previews, calibrated deep-sky stacking, full-resolu
 incremental live stacking, sky background extraction, plate solving,
 spectrophotometric colour calibration, and the Gaia star catalogue it uses, in one
 native binary.
-No daemon, no temporary FITS files, and no external imaging dependencies.
+No daemon, no temporary FITS files, and no other programs: `bfits` starts none and
+needs none.
 
 ## Build
 
-Requires `blood` `0.0.20`, and a network connection the first time: `blood pkg
-fetch` downloads the `image` package pinned in `package.lock`.
+Requires `blood` `0.0.23`, and a network connection the first time: `blood pkg
+fetch` downloads the packages pinned in `package.lock`, `image` and `http` with what
+they need. All come from Blood's own repository.
 
 ```sh
-# Download the one package that isn't in this repository
+# Download the packages that aren't in this repository
 blood pkg fetch
 
 # Check, lint, and run the release test suite across the workspace
@@ -271,7 +273,7 @@ bfits spcc --list-sensors
 - `--gaia-catalog <DIR>` (or `BFITS_GAIA_CATALOG`) names a folder with a `bfits-xp` catalogue, see [Star spectra](#star-spectra-for-spcc). It is only read. `--gaia-mirror <URL>` (or `BFITS_GAIA_MIRROR`) names the same files on an `https` server that answers range requests.
 - `--gaia-source auto|local|mirror|gavo|zenodo` picks where spectra come from. `auto` (default) tries the local catalogue, the mirror, GAVO and Zenodo in this order. Any other choice uses only that source. The output names the source that was used.
 - Without a catalogue or a mirror, spectra come from the GAVO data centre in Heidelberg. If GAVO fails or times out, `spcc` falls back to Siril's published Gaia XP catalogue on Zenodo (record `17988559`, Knagg-Baugh, Richard, Melis, Cass; CC BY-NC 3.0 IGO). Narrow fields with few bright stars also get fainter spectra, G 15 up to and including 17.65, from GAVO only. Without them `spcc` goes on with the brighter stars and warns.
-- Downloads go through `curl` on `PATH` (with `/usr/bin/curl` fallback) and may take `--network-timeout` seconds in total (default `120`). Requests hold sky tile numbers, brightness limits and file names only, under `bfits/1.2`. What was downloaded stays in `--gaia-cache <DIR>` (or `BFITS_GAIA_CACHE`, default `bfits/gaia-xp` in your cache folder), so later runs need no network. `--offline` never asks.
+- Downloads are plain `https` requests by `bfits` itself, see [Network](#network), and may take `--network-timeout` seconds in total (default `120`). Requests hold sky tile numbers, brightness limits and file names only, under `bfits/1.2`. What was downloaded stays in `--gaia-cache <DIR>` (or `BFITS_GAIA_CACHE`, default `bfits/gaia-xp` in your cache folder), so later runs need no network. `--offline` never asks.
 - Exit codes: `0` written, `3` too few stars or no position found, `2` bad arguments, names, paths or picture, `1` reading, writing or the network failed.
 
 ### `catalog`
@@ -291,11 +293,21 @@ bfits catalog verify gaia-xp
 - `--name <NAME>` is the name inside the files, 1 to 16 ASCII characters (default `gaia-dr3-xp-v1`).
 - `--concurrency <N>` files are handled at the same time (default `8`). One file may take `--network-timeout` seconds (default `3600`), and a download that is silent for `--silence-timeout` seconds (default `60`) is tried again.
 - `--address <URL>` (or `GAIA_XP_ADDRESS`) names another `https` folder with the same files as ESA's.
-- Downloads go through `curl`. Requests hold file names only, under `bfits/1.2`. Every file is checked against ESA's own MD5 list.
+- Downloads are plain `https` requests by `bfits` itself, see [Network](#network). Requests hold file names only, under `bfits/1.2`. Every file is checked against ESA's own MD5 list.
 - The catalogue is put together in a new folder beside `--out`, named after it with `.staging-` and random characters, and moved into place when it is complete. Only that folder is removed when a build ends. A build that was killed can leave it behind, and it is then safe to delete.
 - `verify` reads every byte: the checksums in `manifest.json`, the index, the head of each shard, and each star's number, place, brightness and peak. It prints the number of stars, tiles, shards and bytes.
 - Each catalogue carries ESA's licence, credit and citations in `LICENSE.txt` and `manifest.json`, see [Star spectra](#star-spectra-for-spcc). Keep both files when you pass a catalogue on. The brightness of a star is worked out with the G curve of ESA's [Gaia EDR3 passbands](https://www.cosmos.esa.int/web/gaia/edr3-passbands) (Riello et al. 2021, [A&A 649, A3](https://doi.org/10.1051/0004-6361/202039587)).
 - Exit codes: `0` built or sound, `2` bad arguments or paths, `1` damaged, or reading, writing or the network failed.
+
+## Network
+
+Only `spcc`, when it has no star spectra for a field yet, and `catalog build` use the
+network. Both use the `http` and `tls` packages of Blood:
+
+- Only `https` addresses are asked. Certificates are checked against the certificate authorities that your system trusts, and redirects are not followed.
+- Blood is still pre-alpha, and so is its TLS. `bfits` uses it for public star data only and never sends a password, a key or anything about your pictures beyond the sky tiles they lie in.
+- What arrives is checked again. `catalog build` compares every file with ESA's MD5 list, which comes from the same server. A mirror's files must match the checksums in its own index. GAVO and Zenodo publish none for what `spcc` asks, so their replies are checked for form, size and complete rows.
+- Servers must speak TLS 1.3. ESA, GAVO and Zenodo do. A server of your own for `--gaia-mirror` or `--address` also needs a public address: those of a home network are refused.
 
 ## Performance
 
@@ -358,9 +370,9 @@ bfits stack lights/ --out stack.fit \
 ## Workspace
 
 The repository is a six-package Blood workspace (`workspace.blood`) with no
-dependencies beyond Blood's standard library, its `image` package and `mallopt`
-from glibc, which keeps `stack` within `--max-mem`. Only the first
-`spcc` run of a field and `catalog build` need another program, `curl`:
+dependencies beyond Blood's standard library, its `image` and `http` packages and
+`mallopt` from glibc, which keeps `stack` within `--max-mem`. No command needs
+another program:
 
 - `src/` — root `bfits` package (`analyze`, `preview`, `batch`, `stack`, `livestack`, CLI dispatch, FITS I/O, calibration, registration, warping, Winsorized clipping, and tests).
 - `packages/bfits-fits/` — `bfits_fits` FITS container library (multi-extension files, tile decompression, row reads, overscan trimming), used by every package that reads pictures.

@@ -202,7 +202,7 @@ test "directory files sort by their whole relative path" {
 }
 
 test "commands never write over a frame, and may write beside it" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()

@@ -21,7 +21,7 @@ test "select agrees with sorting" {
 }
 
 test "tiles measure the sky and noise of each colour" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let sky: [f64; 3] = [900.0, 1500.0, 700.0]

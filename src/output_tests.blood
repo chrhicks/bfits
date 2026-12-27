@@ -9,7 +9,7 @@ priv fn cards(more: Vec<str>) -> bfits.night.Taken {
     taken
 }
 
-priv fn one(dir: std.r#test.TempDir, name: str, more: Vec<str>, levels: Vec<f64>, options: Vec<str>) -> bfits.night_sky.Picture needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn one(dir: std.r#test.TempDir, name: str, more: Vec<str>, levels: Vec<f64>, options: Vec<str>) -> bfits.night_sky.Picture needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, http.Client, std.tasks.Tasks } fails { std.sys.IoError } {
     let light = bfits.night.write(dir, "in/$name.fits", cards(more), WIDTH, levels)?
     let out = "${dir.path()}/$name.fit"
     let words: Vec<str> = ["stack", light.clone(), "--ref", light.clone(), "--out", out.clone()]
@@ -19,7 +19,7 @@ priv fn one(dir: std.r#test.TempDir, name: str, more: Vec<str>, levels: Vec<f64>
 }
 
 test "the header holds its own cards and the copied ones, and the reports hold neither site nor clock" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let planted: Vec<str> = ["BAYERPAT= 'RGGB'", "INSTRUME= 'Camera''s'", "OBJECT  = 'M 1'", "FILTER  = 'None'", "XBINNING= 1", "YBINNING= 1", "SITELAT = 33.4484", "SITELONG= -112.074", "OBSERVER= 'Planted Person'", "DATE-OBS= '2031-01-02T03:04:05'", "RA      = 83.633", "OBJCTRA = '05 34 32'", "DEC     = '+22.01'", "OBJCTDEC= 'Planted Person'", "YPIXSZ  = bad", "XPIXSZ  = 3.76", "HISTORY planted"]
@@ -46,7 +46,7 @@ test "the header holds its own cards and the copied ones, and the reports hold n
 }
 
 test "every Bayer pattern puts each colour in its own plane" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let tones: [f64; 3] = [1000.0, 2000.0, 3000.0]
@@ -61,7 +61,7 @@ test "every Bayer pattern puts each colour in its own plane" {
 }
 
 test "mono frames make one plane, and bottom-up frames come out top-down" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let slope: Vec<f64> = [1000.0 + 5.0 * (i / WIDTH).to_f64() for i in 0..WIDTH * HEIGHT]
@@ -82,7 +82,7 @@ test "mono frames make one plane, and bottom-up frames come out top-down" {
 }
 
 test "pixels that no frame reaches are zero and finite" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let path = bfits.night.write(dir, "a.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, bfits.night.even(WIDTH, HEIGHT, 900.0))?

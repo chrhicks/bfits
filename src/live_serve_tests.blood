@@ -7,7 +7,7 @@ const TRAILED: u64 = 3
 
 struct Talk { code: u8, lines: Vec<str> }
 
-fn talk(options: Vec<str>, commands: Vec<str>) -> Talk needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.Malformed } {
+fn talk(options: Vec<str>, commands: Vec<str>) -> Talk needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client, std.tasks.Tasks } fails { std.Malformed } {
     provide { std.sys.Stdio.Capture } {
         for command in commands { std.sys.Stdio.Capture.feed_text("$command\n") }
         let words: Vec<str> = ["livestack", "serve"]
@@ -86,7 +86,7 @@ priv fn faults(picture: bfits.night_sky.Picture, shade: |u64| -> f64) -> str {
 }
 
 test "shifts, turns and flips land on the first frame, without and with calibration" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = bfits.stack_tests.night(dir, 8)?
@@ -137,7 +137,7 @@ test "shifts, turns and flips land on the first frame, without and with calibrat
 }
 
 test "serve and run write the same bytes, whatever the threads" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = bfits.stack_tests.night(dir, 5)?
@@ -175,7 +175,7 @@ test "serve and run write the same bytes, whatever the threads" {
 }
 
 test "the protocol answers each line, and refusals leave the stack alone" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = bfits.stack_tests.night(dir, 2)?
@@ -250,7 +250,7 @@ test "the protocol answers each line, and refusals leave the stack alone" {
 }
 
 test "reset starts over in the same process and keeps the files safe" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = bfits.stack_tests.night(dir, 3)?
@@ -291,7 +291,7 @@ test "reset starts over in the same process and keeps the files safe" {
 }
 
 test "a light without a matching dark, of another object or filter is left out" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let calibration = bfits.night_sky.calibrate(dir)?
@@ -319,7 +319,7 @@ test "a light without a matching dark, of another object or filter is left out" 
 }
 
 test "a bottom-up camera is shown and saved the right way up" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
@@ -350,7 +350,7 @@ test "a bottom-up camera is shown and saved the right way up" {
 }
 
 test "serving ends with an error when a line is too long or nobody reads" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let long = talk([], ["x".repeat(1100000)])?
         assert long.code == 1
         assert long.lines.is_empty()
@@ -359,7 +359,7 @@ test "serving ends with an error when a line is too long or nobody reads" {
 }
 
 test "at bin 4 every way of drawing the whole stack gives the same bytes" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = bfits.stack_tests.night(dir, 2)?
@@ -379,7 +379,7 @@ test "at bin 4 every way of drawing the whole stack gives the same bytes" {
 }
 
 test "a file sent before it was complete, or a first light without stars, does no harm" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = bfits.stack_tests.night(dir, 2)?
@@ -398,7 +398,7 @@ test "a file sent before it was complete, or a first light without stars, does n
 }
 
 test "after a reset, masters of another setup are not used" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = bfits.stack_tests.night(dir, 2)?
@@ -421,7 +421,7 @@ priv fn told(line: str) -> str {
 }
 
 test "serve and run treat a light sent twice alike" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = bfits.stack_tests.night(dir, 2)?
@@ -487,7 +487,7 @@ test "serve and run treat a light sent twice alike" {
 }
 
 test "a calibration library that serves no light is an error, not a lost light" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = bfits.stack_tests.night(dir, 1)?
@@ -533,7 +533,7 @@ test "a calibration library that serves no light is an error, not a lost light" 
 }
 
 test "the warp follows the accumulator's bin unless it is chosen" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = bfits.stack_tests.night(dir, 2)?
@@ -561,7 +561,7 @@ test "the warp follows the accumulator's bin unless it is chosen" {
 }
 
 test "an add can name the picture and ask for the whole of it" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = bfits.stack_tests.night(dir, 3)?

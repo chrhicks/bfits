@@ -47,7 +47,7 @@ priv fn sound(picture: bfits.night_sky.Picture) -> bool {
 }
 
 test "a whole night becomes one clean picture, whatever the threads and memory" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = night(dir, 12)?
@@ -123,7 +123,7 @@ test "a whole night becomes one clean picture, whatever the threads and memory" 
 }
 
 test "a wrong field is left out and named" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = night(dir, 4)?
@@ -148,7 +148,7 @@ test "a wrong field is left out and named" {
 }
 
 test "saved transforms give the same bytes, and re-apply the error limit" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = night(dir, 6)?
@@ -175,7 +175,7 @@ test "saved transforms give the same bytes, and re-apply the error limit" {
 }
 
 test "transforms measured another way are not reused" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = night(dir, 3)?
@@ -216,7 +216,7 @@ priv fn relabelled(path: str, card: [u8]) -> Vec<u8> needs { std.sys.Fs } fails 
 }
 
 test "the position cards come from the chosen reference, not from a light of the same name" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
@@ -243,7 +243,7 @@ test "the position cards come from the chosen reference, not from a light of the
 }
 
 test "ignoring filters stacks unlabelled lights with labelled flats, pixel for pixel" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = night(dir, 3)?
@@ -267,7 +267,7 @@ test "ignoring filters stacks unlabelled lights with labelled flats, pixel for p
 }
 
 test "flat and empty pictures stay finite in every mode" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()

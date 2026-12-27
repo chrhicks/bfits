@@ -9,7 +9,7 @@ const NOISE: f64 = 0.001
 
 struct Said { code: u8, out: str, err: str }
 
-priv fn say(words: Vec<str>) -> Said needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.Malformed } {
+priv fn say(words: Vec<str>) -> Said needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client, std.tasks.Tasks } fails { std.Malformed } {
     provide { std.sys.Stdio.Capture } {
         let code = bfits.run(words)
         Said { code, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
@@ -69,7 +69,7 @@ priv fn widest_gap(file: [u8]) -> f64 fails { bfits_bg.Refusal } {
 }
 
 test "background lists its options" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         assert say(["--version"])?.out.trim() == "1.2.0"
         assert say(["--help"])?.out.contains("background")
         let help = say(["background", "--help"])?
@@ -80,7 +80,7 @@ test "background lists its options" {
 }
 
 test "both modes flatten the sky and give all colours one level" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
@@ -103,7 +103,7 @@ test "both modes flatten the sky and give all colours one level" {
 }
 
 test "the result, model, preview and report are written under the name of bfits" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
@@ -130,7 +130,7 @@ test "the result, model, preview and report are written under the name of bfits"
 }
 
 test "background refuses unsafe paths and bad settings with code 2" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
@@ -176,7 +176,7 @@ test "background refuses unsafe paths and bad settings with code 2" {
 }
 
 test "background ends with code 1 when a file can't be read or an extra can't be made" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
@@ -196,7 +196,7 @@ test "background ends with code 1 when a file can't be read or an extra can't be
 }
 
 test "background reads a packed picture and cuts off its overscan" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()

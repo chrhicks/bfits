@@ -33,7 +33,7 @@ test "a broken curve is refused by name and leaves the others usable" {
     for broken in ["\"wavelength\":{\"value\":[1,2],\"units\":\"nm\"},\"values\":{\"value\":[1],\"range\":1}", "\"wavelength\":{\"value\":[1,2],\"units\":\"mile\"},\"values\":{\"value\":[1,2],\"range\":1}", "\"wavelength\":{\"value\":[1,2],\"units\":\"nm\"},\"values\":{\"value\":[1,2]}", "\"wavelength\":{\"value\":[1,1],\"units\":\"nm\"},\"values\":{\"value\":[1,2],\"range\":1}", "\"wavelength\":{\"value\":[1,\"x\"],\"units\":\"nm\"},\"values\":{\"value\":[1,2],\"range\":1}"] {
         assert only_curve("{\"type\":\"OSC_FILTER\",\"name\":\"a\",$broken}")?.shape is .Broken(_)
     }
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()

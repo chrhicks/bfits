@@ -22,17 +22,17 @@ priv fn with_byte(bytes: Vec<u8>, at: u64, mask: u8) -> Vec<u8> {
     changed
 }
 
-priv fn build_made(base: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { BuildFault, Damaged, std.sys.IoError } {
-    write_archive(base, made_files(), "")?
+priv fn build_made(base: str) -> str needs { Archive, std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, std.tasks.Tasks } fails { BuildFault, Damaged, std.sys.IoError } {
+    stock(made_files())
     let plan = made_plan(base)
-    let _ = build_catalogue(plan, made_config(base))?
+    let _ = build_catalogue(plan, made_config())?
     plan.out.clone()
 }
 
 priv fn relisted(manifest: str, old: Vec<u8>, new: Vec<u8>) -> Vec<u8> { std.bytes.of_str(manifest.replace(sha_text(old), sha_text(new))).view_of().to_vec() }
 
 test "one changed byte anywhere is found" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Archive.Made } {
         let folder = std.test.TempDir.with_prefix("bfits-catalog")?
         defer std.test.TempDir.close_quiet(move folder)
         let out = build_made(std.test.TempDir.path(folder).clone())?
@@ -74,7 +74,7 @@ test "one changed byte anywhere is found" {
 }
 
 test "short, long, absent and stray files are found" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Archive.Made } {
         let folder = std.test.TempDir.with_prefix("bfits-catalog")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -104,7 +104,7 @@ test "short, long, absent and stray files are found" {
 }
 
 test "files that agree with the manifest are still checked by themselves" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Archive.Made } {
         let folder = std.test.TempDir.with_prefix("bfits-catalog")?
         defer std.test.TempDir.close_quiet(move folder)
         let out = build_made(std.test.TempDir.path(folder).clone())?
@@ -146,7 +146,7 @@ test "files that agree with the manifest are still checked by themselves" {
 }
 
 test "a manifest that says something else is refused" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Archive.Made } {
         let folder = std.test.TempDir.with_prefix("bfits-catalog")?
         defer std.test.TempDir.close_quiet(move folder)
         let out = build_made(std.test.TempDir.path(folder).clone())?

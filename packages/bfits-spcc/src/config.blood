@@ -9,9 +9,6 @@ pub struct Config {
     faint_provider: Provider = Provider.Gavo
     target_stars: u64 = 1000
 
-    curl_program: str = "curl"
-    curl_fallback: str = "/usr/bin/curl"
-    curl_first_words: Vec<str> = []
     service_host: str = "dc.g-vo.org"
     service_path: str = "/tap/sync"
     mirror_host: str = "zenodo.org"
@@ -32,7 +29,6 @@ pub struct Config {
     connect_seconds: u64 = 10
     silent_seconds: u64 = 180
     total_seconds: u64 = 240
-    curl_grace_seconds: u64 = 2
     tries: u64 = 3
     timeouts_before_split: u64 = 2
     timeouts_in_a_row: u64 = 4

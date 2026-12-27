@@ -6,7 +6,7 @@ priv fn picture_of(path: str) -> bfits_bg.Frame needs { std.sys.Fs } fails { std
 }
 
 test "the known gains of a made-up field come back and green stays the same" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -42,7 +42,7 @@ test "the known gains of a made-up field come back and green stays the same" {
 }
 
 test "a stack with a strong TPV distortion gives its gains back, and without its factors the stars are lost" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -77,7 +77,7 @@ test "a stack with a strong TPV distortion gives its gains back, and without its
 }
 
 test "the same bytes come out for 1, 4 and 8 threads" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -94,7 +94,7 @@ test "the same bytes come out for 1, 4 and 8 threads" {
 }
 
 test "without neutralizing only the gain is applied, around the pedestal" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -118,7 +118,7 @@ test "without neutralizing only the gain is applied, around the pedestal" {
 }
 
 test "hoo and its written-out bands give the same picture" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -138,7 +138,7 @@ test "hoo and its written-out bands give the same picture" {
 }
 
 test "a dual-band filter is known by its name, on the command line and in the FILTER card" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -156,7 +156,7 @@ test "a dual-band filter is known by its name, on the command line and in the FI
 }
 
 test "a mono sensor needs its three filters or a narrowband list" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -177,7 +177,7 @@ test "a mono sensor needs its three filters or a narrowband list" {
 }
 
 test "a name that is both a colour and a mono sensor follows the filters, or --sensor-type" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -213,7 +213,7 @@ test "a name that is both a colour and a mono sensor follows the filters, or --s
 }
 
 test "a mono filter wheel finds the mono curve of a sensor family that also has a colour curve" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -243,7 +243,7 @@ test "a mono filter wheel finds the mono curve of a sensor family that also has 
 }
 
 test "a preview without a stated row order is drawn bottom-up" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -258,7 +258,7 @@ test "a preview without a stated row order is drawn bottom-up" {
 }
 
 test "cards reach the picture, but not the report or the messages" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -281,7 +281,7 @@ test "cards reach the picture, but not the report or the messages" {
 }
 
 test "outputs never replace the input or anything in a data folder" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -315,7 +315,7 @@ test "outputs never replace the input or anything in a data folder" {
 }
 
 test "cards are copied by default, and only the excluded ones are left out" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -334,7 +334,7 @@ test "cards are copied by default, and only the excluded ones are left out" {
 }
 
 test "bad words, missing positions and too few stars leave nothing behind" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -356,7 +356,7 @@ test "bad words, missing positions and too few stars leave nothing behind" {
 }
 
 test "names are listed without an input" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -370,7 +370,7 @@ test "names are listed without an input" {
     }
 }
 
-priv fn listed_with(more: [str], variable: str, value: str) -> Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.Malformed, cli.Usage } {
+priv fn listed_with(more: [str], variable: str, value: str) -> Answer needs { std.sys.Fs, std.sys.Clock, http.Client, std.tasks.Tasks } fails { std.Malformed, cli.Usage } {
     let words: Vec<str> = ["--list-sensors"]
     for word in more { words.push(word.clone()) }
     let options = cli.parse<Spcc>(words)?
@@ -382,7 +382,7 @@ priv fn listed_with(more: [str], variable: str, value: str) -> Answer needs { st
 }
 
 test "a curve folder that is missing or holds no curves is named, however it was chosen" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -407,7 +407,7 @@ test "a curve folder that is missing or holds no curves is named, however it was
 }
 
 test "wide stars of a long telescope give the same colours as sharp ones" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
