@@ -5,6 +5,7 @@ Package {
     src: "src"
     deps: [
         Dep { name: "image", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "bfits_fits", source: .Path { path: "../bfits-fits" } }
         Dep { name: "bfits_bg", source: .Path { path: "../bfits-bg" } }
         Dep { name: "bfits_solve", source: .Path { path: "../bfits-solve" } }

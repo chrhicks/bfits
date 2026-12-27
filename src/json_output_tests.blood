@@ -2,7 +2,7 @@ namespace bfits.json_output_tests
 
 struct Said { code: u8, out: str, err: str }
 
-priv fn say(words: Vec<str>) -> Said needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.Malformed } {
+priv fn say(words: Vec<str>) -> Said needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client, std.tasks.Tasks } fails { std.Malformed } {
     provide { std.sys.Stdio.Capture } {
         let code = bfits.run(words)
         Said { code, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
@@ -19,7 +19,7 @@ priv fn is_object(text: str) -> bool {
     try { std.json.decode_value_bytes(std.bytes.of_str(text), 16)?.is_object() } catch { std.json.Bad { .. } => false }
 }
 
-priv fn check_report(root: str, words: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.Malformed, std.sys.IoError } {
+priv fn check_report(root: str, words: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client, std.tasks.Tasks } fails { std.Malformed, std.sys.IoError } {
     let before = std.sys.Fs.list(root)?.len()
     let around = std.sys.Fs.list(".")?.len()
     let printed = say(with(words, ["--json", "-"]))?
@@ -35,7 +35,7 @@ priv fn check_report(root: str, words: [str]) needs { std.sys.Fs, std.sys.Env, s
 }
 
 test "analyze --json - prints the report and makes no file" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         std.sys.Fs.make_dir_all("/tmp")?
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
@@ -50,7 +50,7 @@ test "analyze --json - prints the report and makes no file" {
 }
 
 test "stack --json - prints the report, makes no file and leaves the picture as it was" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         std.sys.Fs.make_dir_all("/tmp")?
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
@@ -65,7 +65,7 @@ test "stack --json - prints the report, makes no file and leaves the picture as 
 }
 
 test "livestack run --json - prints the report, makes no file and leaves the pictures as they were" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         std.sys.Fs.make_dir_all("/tmp")?
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
@@ -82,7 +82,7 @@ test "livestack run --json - prints the report, makes no file and leaves the pic
 }
 
 test "help says that --json takes -" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         for command in ["analyze", "stack", "livestack run", "background", "solve", "spcc"] {
             let help = say(with(command.split(" "), ["--help"]))?
             assert help.code == 0 && std.text.join(help.out.split_whitespace(), " ").contains("or - for standard output")

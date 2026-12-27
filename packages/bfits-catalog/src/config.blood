@@ -3,13 +3,9 @@ namespace bfits_catalog
 pub struct Config {
     address: str = "https://cdn.gea.esac.esa.int/Gaia/gdr3/Spectroscopy/xp_sampled_mean_spectrum"
     user_agent: str = "bfits/1.2"
-    curl_program: str = "curl"
-    curl_fallback: str = "/usr/bin/curl"
-    curl_first_words: Vec<str> = []
     connect_seconds: u64 = 10
     file_seconds: u64 = 3600
     silent_seconds: u64 = 60
-    curl_grace_seconds: u64 = 2
     tries: u64 = 3
     retry_pause_ms: u64 = 2_000
     retry_after_most_seconds: u64 = 120

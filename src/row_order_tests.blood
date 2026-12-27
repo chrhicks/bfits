@@ -10,7 +10,7 @@ priv fn cards_of(order: str) -> Vec<str> {
     cards
 }
 
-priv fn answers(dir: std.r#test.TempDir, name: str, order: str) -> Vec<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn answers(dir: std.r#test.TempDir, name: str, order: str) -> Vec<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, http.Client, std.tasks.Tasks } fails { std.sys.IoError } {
     let root = "${dir.path()}/$name"
     for k in 0u64..2 {
         let how = bfits.night.taken("Light Frame", 60.0)
@@ -33,7 +33,7 @@ priv fn answers(dir: std.r#test.TempDir, name: str, order: str) -> Vec<Vec<u8>> 
 }
 
 test "frames without a row order come out as bottom-up ones do, from every command" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let absent = answers(dir, "absent", "")?
@@ -46,7 +46,7 @@ test "frames without a row order come out as bottom-up ones do, from every comma
 }
 
 test "solve gives the turn of a picture without a row order as if it were bottom-up" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()

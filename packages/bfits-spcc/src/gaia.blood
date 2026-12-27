@@ -111,7 +111,7 @@ priv fn share_ns(provider: Provider, config: Config) -> u64 {
     std.num.min(seconds * NANOSECONDS_PER_SECOND, config.network_seconds * NANOSECONDS_PER_SECOND / config.first_provider_share)
 }
 
-pub fn gather_stars(map: SkyMap, source: StarSource, config: Config) -> Haul needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { NetworkFault, Refusal } {
+pub fn gather_stars(map: SkyMap, source: StarSource, config: Config) -> Haul needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, std.tasks.Tasks } fails { NetworkFault, Refusal } {
     let tiles = tiles_of(map, config)
     let providers = source.providers(config)
     if !source.is_offline {
@@ -167,7 +167,7 @@ pub fn gather_stars(map: SkyMap, source: StarSource, config: Config) -> Haul nee
     fail NetworkFault { reason: "$known$left sky tiles are still missing. Tiles that arrived are kept, so a later run goes on from there" }
 }
 
-priv fn gather_from(map: SkyMap, tiles: [u64], source: StarSource, mut progress: Progress, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Shortfall, Refusal } {
+priv fn gather_from(map: SkyMap, tiles: [u64], source: StarSource, mut progress: Progress, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, std.tasks.Tasks } fails { Shortfall, Refusal } {
     while progress.haul.bands < config.band_edges_magnitude.len() {
         gather_band(tiles, band_at(progress.haul.bands, config), progress.haul.provider, source, mut progress.haul, mut progress.found, mut trip, config) catch {
             Stale { reason } => {
@@ -191,7 +191,7 @@ priv fn gather_from(map: SkyMap, tiles: [u64], source: StarSource, mut progress:
     progress.haul.list.stars.sort_by { a, b => a.id.cmp(b.id) }
 }
 
-priv fn gather_band(tiles: [u64], band: Band, provider: Provider, source: StarSource, mut haul: Haul, mut found: Found, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Shortfall, Refusal, Stale } {
+priv fn gather_band(tiles: [u64], band: Band, provider: Provider, source: StarSource, mut haul: Haul, mut found: Found, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, std.tasks.Tasks } fails { Shortfall, Refusal, Stale } {
     match provider {
         .Local => take_local(tiles, band, source, mut haul, mut found, config)?,
         .Mirror => take_blocks(tiles, band, source, mut haul, mut found, mut trip, config)?,
@@ -216,7 +216,7 @@ priv fn take_local(tiles: [u64], band: Band, source: StarSource, mut haul: Haul,
     found.tiles = read.tiles
 }
 
-priv fn take_blocks(tiles: [u64], band: Band, source: StarSource, mut haul: Haul, mut found: Found, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { Shortfall, Refusal, Stale } {
+priv fn take_blocks(tiles: [u64], band: Band, source: StarSource, mut haul: Haul, mut found: Found, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { Shortfall, Refusal, Stale } {
     if trip.atlas.is_none() { trip.atlas = if trip.is_allowed { Option.Some(fetch_atlas(tiles, source, mut haul, mut trip, config)?) } else { cached_atlas(source.cache, config) } }
     let .Some(atlas) = trip.atlas.clone() else { fail Shortfall { reason: NOT_CACHED, left: tiles.len() } }
     let absent = atlas.index.absent_of(tiles)
@@ -256,7 +256,7 @@ priv fn Found.missing_of(found: Found, tiles: [u64]) -> Vec<u64> {
     missing
 }
 
-priv fn take_tables(tiles: [u64], band: Band, provider: Provider, source: StarSource, mut haul: Haul, mut found: Found, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Shortfall, Refusal } {
+priv fn take_tables(tiles: [u64], band: Band, provider: Provider, source: StarSource, mut haul: Haul, mut found: Found, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, std.tasks.Tasks } fails { Shortfall, Refusal } {
     if !found.is_cache_read {
         for tile in tiles {
             if provider is .Zenodo && trip.shelf.find_index({ one => one.tile == tile }) is .Some(at) {
@@ -286,7 +286,7 @@ priv fn take_tables(tiles: [u64], band: Band, provider: Provider, source: StarSo
 
 pub fn Haul.can_go_fainter(haul: Haul, config: Config) -> bool { haul.bands >= config.band_edges_magnitude.len() && haul.bands < band_total(config) }
 
-pub fn gather_fainter(map: SkyMap, source: StarSource, mut haul: Haul, is_needed: bool, config: Config) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Refusal } {
+pub fn gather_fainter(map: SkyMap, source: StarSource, mut haul: Haul, is_needed: bool, config: Config) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, std.tasks.Tasks } fails { Refusal } {
     if source.choice.only() is .Some(only) && only != config.faint_provider { return .Some("--gaia-source ${source.choice.label()} allows no other source") }
     if source.unsuited.contains(config.faint_provider) { return .Some("the spectra of ${config.faint_provider.host(config)} don't cover this sensor and filter") }
     let band = band_at(haul.bands, config)
@@ -334,13 +334,13 @@ enum Step {
     Stopped { reason: str }
 }
 
-priv fn ask_in_time(wish: Wish, left: u64, ends_ns: u64, config: Config) -> Reply needs { std.sys.Clock, std.sys.Process } fails { Shortfall } {
+priv fn ask_in_time(wish: Wish, left: u64, ends_ns: u64, config: Config) -> Reply needs { std.sys.Clock, http.Client } fails { Shortfall } {
     let now = std.sys.Clock.now()
     if now >= ends_ns { fail Shortfall { reason: "${wish.provider().host(config)} did not finish in time", left } }
     ask_provider(wish, (ends_ns - now + NANOSECONDS_PER_SECOND - 1) / NANOSECONDS_PER_SECOND, config)
 }
 
-priv fn fetch_tiles(missing: Vec<u64>, band: Band, source: StarSource, mut known: Vec<TileRows>, mut haul: Haul, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { Shortfall, Refusal } {
+priv fn fetch_tiles(missing: Vec<u64>, band: Band, source: StarSource, mut known: Vec<TileRows>, mut haul: Haul, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { Shortfall, Refusal } {
     let groups: Vec<Vec<u64>> = [missing.clone()]
     let left = missing.len()
     let in_a_row: u64 = 0
@@ -423,7 +423,7 @@ struct Pull {
     requests: u64
 }
 
-priv fn pull(wish: Wish, ends_ns: u64, config: Config) -> Pull needs { std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+priv fn pull(wish: Wish, ends_ns: u64, config: Config) -> Pull needs { std.sys.Stdio, std.sys.Clock, http.Client } {
     let requests: u64 = 0
     loop {
         let reply = ask_in_time(wish, 0, ends_ns, config) catch { Shortfall { reason, .. } => return Pull { file: .None, reason, requests } }
@@ -438,7 +438,7 @@ priv fn pull(wish: Wish, ends_ns: u64, config: Config) -> Pull needs { std.sys.S
     }
 }
 
-priv fn pull_all(wishes: [Wish], mut trip: Trip, config: Config) -> Vec<Pull> needs { std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+priv fn pull_all(wishes: [Wish], mut trip: Trip, config: Config) -> Vec<Pull> needs { std.sys.Stdio, std.sys.Clock, http.Client, std.tasks.Tasks } {
     let ends_ns = trip.ends_ns
     let pulls = std.tasks.for_n_bounded(wishes.len(), config.mirror_requests_at_once) { i => pull(wishes[i], ends_ns, config) }
     for one in pulls {
@@ -450,7 +450,7 @@ priv fn pull_all(wishes: [Wish], mut trip: Trip, config: Config) -> Vec<Pull> ne
 
 priv fn unusable(reason: str, left: u64, config: Config) -> Shortfall { Shortfall { reason: "the reply of ${config.mirror_host} can't be used: $reason", left } }
 
-priv fn learn_chunks(missing: [u64], mut trip: Trip, config: Config) needs { std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Shortfall } {
+priv fn learn_chunks(missing: [u64], mut trip: Trip, config: Config) needs { std.sys.Stdio, std.sys.Clock, http.Client, std.tasks.Tasks } fails { Shortfall } {
     let numbers: Vec<u64> = []
     for tile in missing {
         let chunk = chunk_of(tile, config.tile_level)
@@ -465,7 +465,7 @@ priv fn learn_chunks(missing: [u64], mut trip: Trip, config: Config) needs { std
     }
 }
 
-priv fn fetch_pieces(missing: [u64], band: Band, source: StarSource, mut known: Vec<TileRows>, mut haul: Haul, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Shortfall, Refusal } {
+priv fn fetch_pieces(missing: [u64], band: Band, source: StarSource, mut known: Vec<TileRows>, mut haul: Haul, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, std.tasks.Tasks } fails { Shortfall, Refusal } {
     learn_chunks(missing, mut trip, config)?
     let left = missing.len()
     let start: u64 = 0

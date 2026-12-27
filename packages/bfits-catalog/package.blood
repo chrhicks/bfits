@@ -3,4 +3,5 @@ Package {
     version: "1.2.0"
     entry: "bfits_catalog.main"
     src: "src"
+    deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
 }

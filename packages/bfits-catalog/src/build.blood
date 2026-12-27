@@ -3,6 +3,7 @@ namespace bfits_catalog
 const STAGING_TRIES: u64 = 8
 const STAGING_DIGITS: u64 = 12
 const STAGING_MODE: u32 = 0o700
+pub const WORK_MARK: str = ".made-by-bfits"
 
 pub struct BuildPlan {
     out: str
@@ -12,8 +13,8 @@ pub struct BuildPlan {
     concurrency: u64
 }
 
-pub fn build_catalogue(plan: BuildPlan, config: Config) -> Summary needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { BuildFault, Damaged, std.sys.IoError } {
-    std.sys.Fs.make_dir_all(plan.work)?
+pub fn build_catalogue(plan: BuildPlan, config: Config) -> Summary needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, std.tasks.Tasks } fails { BuildFault, Damaged, std.sys.IoError } {
+    open_work(plan.work)?
     std.sys.Fs.make_dir_all(std.path.parent(plan.out) ?? "/")?
     let listed = fetch_listing(config)?
     let files = files_holding(listed.view_of(), plan.tiles.view_of())
@@ -58,11 +59,20 @@ priv fn drop_staging(staging: str) needs { std.sys.Fs, std.sys.Stdio } {
     if (try std.sys.Fs.remove_tree(staging)) is .Err(error) { say("$staging can't be removed: ${io_reason(error.kind)}. It is safe to delete") }
 }
 
+priv fn open_work(work: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(work)? { return }
+    std.sys.Fs.make_dir_all(work)?
+    std.sys.Fs.write(std.path.join(work, WORK_MARK), [])?
+}
+
 priv fn clear_work(work: str, parts: [Part]) needs { std.sys.Fs, std.sys.Stdio } {
     for part in parts {
         remove_own(part.path)
         remove_own("${part.path}.unfinished")
     }
+    let mark = std.path.join(work, WORK_MARK)
+    if !((try std.sys.Fs.exists(mark)) is .Ok(true)) { return }
+    remove_own(mark)
     if (try std.sys.Fs.list(work)) is .Ok(left) && left.is_empty() { remove_own(work) }
 }
 

@@ -5,7 +5,7 @@ const HEIGHT: u64 = 96
 
 struct Said { code: u8, err: str }
 
-priv fn say(words: Vec<str>) -> Said needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.Malformed } {
+priv fn say(words: Vec<str>) -> Said needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client, std.tasks.Tasks } fails { std.Malformed } {
     provide { std.sys.Stdio.Capture } {
         let code = bfits.run(words)
         Said { code, err: "${std.sys.Stdio.Capture.stdout_text()?}${std.sys.Stdio.Capture.stderr_text()?}" }
@@ -28,7 +28,7 @@ priv fn write_sized(path: str, kind: str, more: Vec<str>, level: i64, width: u64
 }
 
 test "negative and marked pixels are refused with code 2 by every command that reads frames" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         for fault in [("COMMENT", -800i64, "signed pixels"), ("BLANK   = -32768", 800, "BLANK"), ("BZERO   = 100", 800, "BZERO")] {
             let dir = std.r#test.TempDir.with_prefix("bfits")?
             defer std.r#test.TempDir.close(move dir)?
@@ -49,7 +49,7 @@ test "negative and marked pixels are refused with code 2 by every command that r
 }
 
 test "a refused frame among good ones is left out by name, and a refused dark stops the run" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = bfits.stack_tests.night(dir, 2)?
@@ -85,7 +85,7 @@ test "a refused frame among good ones is left out by name, and a refused dark st
 }
 
 test "refused lights given twice are left out once and still end livestack run with code 2" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = bfits.stack_tests.night(dir, 1)?.root.clone()

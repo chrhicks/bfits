@@ -98,7 +98,7 @@ priv fn mirror_reply_unusable(reason: str, config: Config) -> str { "the reply o
 
 pub fn absent_text(index: CatalogIndex, tiles: [u64], place: str) -> str { "${index.absent_of(tiles)} of ${tiles.len()} sky tiles are not in $place" }
 
-priv fn pull_parts(parts: [Part], mut files: Vec<Vec<u8>>, mut trip: Trip, config: Config) -> PartsEnd needs { std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+priv fn pull_parts(parts: [Part], mut files: Vec<Vec<u8>>, mut trip: Trip, config: Config) -> PartsEnd needs { std.sys.Stdio, std.sys.Clock, http.Client } {
     let host = Provider.Mirror.host(config)
     let attempt: u64 = 0
     while files.len() < parts.len() {
@@ -124,7 +124,7 @@ priv fn pull_parts(parts: [Part], mut files: Vec<Vec<u8>>, mut trip: Trip, confi
     .Complete
 }
 
-pub fn fetch_atlas(tiles: [u64], source: StarSource, mut haul: Haul, mut trip: Trip, config: Config) -> Atlas needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { Shortfall, Refusal } {
+pub fn fetch_atlas(tiles: [u64], source: StarSource, mut haul: Haul, mut trip: Trip, config: Config) -> Atlas needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { Shortfall, Refusal } {
     let shard = shard_of(tiles[0])
     let files: Vec<Vec<u8>> = []
     let end = pull_parts([Part { path: XP_INDEX_NAME, first: 0, last: XP_INDEX_BYTES - 1, total: .Some(XP_INDEX_BYTES) }, Part { path: "shards/${shard_name(shard)}", first: 0, last: XP_HEAD_BYTES - 1, total: .None }], mut files, mut trip, config)
@@ -154,7 +154,7 @@ priv fn batch_end(pieces: [Piece], start: u64, config: Config) -> u64 {
     end
 }
 
-pub fn fetch_blocks(missing: [u64], band: Band, source: StarSource, atlas: Atlas, mut known: Vec<TileRows>, mut haul: Haul, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { Shortfall, Refusal, Stale } {
+pub fn fetch_blocks(missing: [u64], band: Band, source: StarSource, atlas: Atlas, mut known: Vec<TileRows>, mut haul: Haul, mut trip: Trip, config: Config) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { Shortfall, Refusal, Stale } {
     let index = atlas.index
     let left = missing.len()
     let pieces = pieces_for(index, missing, band.index, config)

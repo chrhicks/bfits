@@ -29,7 +29,7 @@ priv fn same_file(root: str, a: str, b: str) -> bool needs { std.sys.Fs } fails 
 }
 
 test "a dropped reference comes back with every measurement and the same grid" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         for with_calibration in [true, false] {
             let dir = std.r#test.TempDir.with_prefix("bfits")?
             defer std.r#test.TempDir.close(move dir)?

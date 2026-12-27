@@ -9,9 +9,9 @@ const SCATTER_DECIMALS: u64 = 3
 
 struct NoAnswer { reason: str }
 
-pub fn run_spcc(options: Spcc) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } { run_with(options, Config {}) }
+pub fn run_spcc(options: Spcc) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, http.Client, std.tasks.Tasks } { run_with(options, Config {}) }
 
-pub fn run_with(options: Spcc, config: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+pub fn run_with(options: Spcc, config: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, http.Client, std.tasks.Tasks } {
     try {
         if asked_list(options)? is .Some(kind) { print_names(options, kind)? } else { calibrate(options, config)? }
     } catch {
@@ -78,11 +78,11 @@ priv fn pedestal_level(cards: [bfits_bg.Card]) -> f64 {
     if level.is_finite() { level } else { 0.0 }
 }
 
-priv fn calibrate(options: Spcc, base: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Refusal, bfits_bg.Refusal, NoAnswer, NoPosition, NetworkFault, bfits_solve.CatalogueError, std.sys.IoError, std.os.Errno } {
+priv fn calibrate(options: Spcc, base: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, http.Client, std.tasks.Tasks } fails { Refusal, bfits_bg.Refusal, NoAnswer, NoPosition, NetworkFault, bfits_solve.CatalogueError, std.sys.IoError, std.os.Errno } {
     let started = std.sys.Clock.now()
     let job = job_from(options)?
     let excluded = bfits_fits.excluded_cards(options.exclude_header) catch { bfits_fits.Fault { reason } => fail Refusal { reason } }
-    let config = Config { network_seconds: network_seconds(options, base)?, curl_program: found_curl(base), gaia_mirror: mirror_address(options)?, ..base.clone() }
+    let config = Config { network_seconds: network_seconds(options, base)?, gaia_mirror: mirror_address(options)?, ..base.clone() }
     let map = std.sys.Fs.mmap_ro_os(job.input)?
     defer std.ReadMap.close(move map)?
     let file = map.view_of()

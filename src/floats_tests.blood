@@ -163,7 +163,7 @@ test "missing pixels change neither sky, noise nor the stars away from them" {
 }
 
 test "floats without a finite pixel or beyond any camera are refused" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let empty = Vec.filled<f64>(WIDTH * HEIGHT, std.f64.NAN)
@@ -186,7 +186,7 @@ test "floats without a finite pixel or beyond any camera are refused" {
     }
 }
 
-priv fn stack(root: str, folder: str, out: str, live: u64) -> bfits.night_sky.Picture needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn stack(root: str, folder: str, out: str, live: u64) -> bfits.night_sky.Picture needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, http.Client, std.tasks.Tasks } fails { std.sys.IoError } {
     let words: Vec<str> = if live == 0 { ["stack", "$root/$folder", "--ref", "$root/$folder/0.fits", "--out", "$root/$out.fit"] } else { ["livestack", "run", "$root/$folder", "--accumulate-bin", "$live", "--out-fits", "$root/$out.fit"] }
     for word in ["--json", "$root/$out.json"] { words.push(word.clone()) }
     assert bfits.run(words) == 0
@@ -205,7 +205,7 @@ priv fn most_apart(a: bfits.night_sky.Picture, b: bfits.night_sky.Picture, rank:
 }
 
 test "float nights stack like 16-bit ones, without rounding, and gaps are filled by other frames" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
@@ -240,7 +240,7 @@ test "float nights stack like 16-bit ones, without rounding, and gaps are filled
 }
 
 test "one mono float light goes through a stack unchanged" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let levels = light(0)
@@ -264,7 +264,7 @@ test "one mono float light goes through a stack unchanged" {
 }
 
 test "float lights take 16-bit darks and flats" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let calibration = bfits.night_sky.calibrate(dir)?
@@ -289,7 +289,7 @@ test "float lights take 16-bit darks and flats" {
 }
 
 test "lights of another pixel format are left out and named" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()

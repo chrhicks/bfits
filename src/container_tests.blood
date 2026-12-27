@@ -11,7 +11,7 @@ enum Shape { Extension, Riced, Zipped, Framed, FramedRiced }
 
 struct Said { code: u8, out: str, err: str }
 
-priv fn say(words: Vec<str>) -> Said needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.Malformed } {
+priv fn say(words: Vec<str>) -> Said needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client, std.tasks.Tasks } fails { std.Malformed } {
     provide { std.sys.Stdio.Capture } {
         let code = bfits.run(words)
         Said { code, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
@@ -59,7 +59,7 @@ priv fn command(verb: Vec<str>, folder: str, more: Vec<str>) -> Vec<str> {
 }
 
 test "extensions, packed files and overscan give the stack of the plain night, live too" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = bfits.stack_tests.night(dir, 4)?
@@ -98,7 +98,7 @@ priv fn as_floats(plain: bfits_fits.Plain) -> bfits_fits.Plain {
 }
 
 test "packed 32-bit float lights are measured and stacked like the plain ones" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = bfits.stack_tests.night(dir, 3)?.root.clone()
@@ -129,7 +129,7 @@ test "packed 32-bit float lights are measured and stacked like the plain ones" {
 }
 
 test "one frame is measured and drawn alike in every container, and --hdu and --no-trim change what is read" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = bfits.stack_tests.night(dir, 1)?
@@ -164,7 +164,7 @@ test "one frame is measured and drawn alike in every container, and --hdu and --
 }
 
 test "a cut or spoiled packed light is left out by name, and one alone is refused" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = bfits.stack_tests.night(dir, 2)?
@@ -190,7 +190,7 @@ test "a cut or spoiled packed light is left out by name, and one alone is refuse
 }
 
 test "transforms measured on trimmed lights are not used for whole ones" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = bfits.stack_tests.night(dir, 3)?.root.clone()
@@ -227,7 +227,7 @@ priv fn bayer_sky() -> bfits_fits.Plain {
 }
 
 test "a trimmed extension keeps the colours and the sky position it takes from the first part" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
@@ -259,7 +259,7 @@ priv fn pack_folder(from: str, to: str, packer: bfits_fits.Packer, is_float: boo
 const TALL_ROWS: u64 = 300
 
 test "tall packed tiles stack within the least memory named, to the same picture" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = bfits.stack_tests.night(dir, 3)?.root.clone()
@@ -282,7 +282,7 @@ test "tall packed tiles stack within the least memory named, to the same picture
 }
 
 test "too little memory for packed float lights is refused before a pixel is unpacked" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = bfits.stack_tests.night(dir, 2)?.root.clone()
@@ -320,7 +320,7 @@ priv fn one_large_tile(kind: str, cards: Vec<str>) -> Vec<u8> {
 }
 
 test "a packed float frame that its header rules out is never unpacked, whatever the memory" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = bfits.stack_tests.night(dir, 3)?.root.clone()
@@ -350,7 +350,7 @@ test "a packed float frame that its header rules out is never unpacked, whatever
 }
 
 test "packed float lights whose headers can't be stacked are refused before a pixel is unpacked" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = bfits.stack_tests.night(dir, 1)?.root.clone()
@@ -368,7 +368,7 @@ test "packed float lights whose headers can't be stacked are refused before a pi
 }
 
 test "saved transforms whose reference is left out now are measured again without it" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = bfits.stack_tests.night(dir, 4)?

@@ -1,8 +1,8 @@
 namespace bfits_spcc
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     try {
         let options = cli.parse<Spcc>(std.os.args())?
-        provide { std.tasks.PoolTasks } { run_spcc(options) }
+        provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } { run_spcc(options) }
     } catch { u => cli.report(u) }
 }

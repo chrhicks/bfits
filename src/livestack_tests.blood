@@ -1,7 +1,7 @@
 namespace bfits.livestack_tests
 
 test "wrong options are refused before anything is read" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = bfits.stack_tests.night(dir, 1)?
@@ -38,7 +38,7 @@ test "wrong options are refused before anything is read" {
 }
 
 test "an outside crop, or no usable light, fails and writes nothing" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = bfits.stack_tests.night(dir, 1)?
@@ -51,7 +51,7 @@ test "an outside crop, or no usable light, fails and writes nothing" {
 }
 
 test "a folder of lights is taken in order and reported" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = bfits.stack_tests.night(dir, 2)?
@@ -65,7 +65,7 @@ test "a folder of lights is taken in order and reported" {
 }
 
 test "mono lights make one plane live and stacked, with the flat's bias off the lights and pointing kept" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
@@ -118,7 +118,7 @@ test "mono lights make one plane live and stacked, with the flat's bias off the 
 }
 
 test "a first light with few stars starts the stack, one with too few does not" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let bright = [bfits.night_sky.Spot { x: star.x, y: star.y, height: 3000.0 } for star in bfits.night_sky.stars(5)]
@@ -138,7 +138,7 @@ priv fn notes(report: str) -> str {
 }
 
 test "the notes follow the darks each live light really used" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
@@ -175,7 +175,7 @@ test "the notes follow the darks each live light really used" {
 }
 
 test "stack and livestack copy the cards of the reference light, and leave out only the excluded ones" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let night = bfits.stack_tests.night(dir, 2)?
@@ -206,7 +206,7 @@ test "stack and livestack copy the cards of the reference light, and leave out o
 }
 
 test "serve leaves excluded cards out of what it saves" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let light = bfits.stack_tests.night(dir, 1)?.lights[0].clone()

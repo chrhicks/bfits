@@ -10,7 +10,7 @@ struct Ended {
     err: str
 }
 
-priv fn ended(options: Catalog, config: Config, address: str) -> Ended needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.Malformed } {
+priv fn ended(options: Catalog, config: Config, address: str) -> Ended needs { std.sys.Fs, std.sys.Clock, http.Client, std.tasks.Tasks } fails { std.Malformed } {
     provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
         std.sys.Env.Test.set(ADDRESS_VARIABLE, address)
         let code = run_with(options, config)
@@ -19,14 +19,14 @@ priv fn ended(options: Catalog, config: Config, address: str) -> Ended needs { s
 }
 
 test "build and verify end with 0 and say what they found" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Archive.Made } {
         let folder = std.test.TempDir.with_prefix("bfits-catalog")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
-        write_archive(base, made_files(), "")?
+        stock(made_files())
         let found = "regional-test is complete: 8 stars, 3 tiles, 1 shards, 446379 bytes. Every checksum matches\n"
         std.sys.Fs.make_dir_all("$base/catalogue")?
-        let built = ended(.Build { args: build_words(base) }, made_config(base), "")?
+        let built = ended(.Build { args: build_words(base) }, made_config(), "")?
         assert built.code == EXIT_DONE && built.out == found && built.err.contains("2 of ESA's 3 files hold the 3 tiles")
         let checked = ended(.Verify { args: Verify { folder: at("$base/catalogue") } }, Config {}, "")?
         assert checked.code == EXIT_DONE && checked.out == found && checked.err.is_empty()
@@ -36,14 +36,14 @@ test "build and verify end with 0 and say what they found" {
         assert broken.code == EXIT_FAILED && broken.out.is_empty() && broken.err.contains("LICENSE.txt is damaged: it can't be read: no such file or folder")
         assert ended(.Verify { args: Verify { folder: at("") } }, Config {}, "")?.code == EXIT_REFUSED
 
-        write_archive(base, made_files(), "status=404")?
-        let failed = ended(.Build { args: Build { out: at("$base/other"), ..build_words(base) } }, made_config(base), "")?
+        Archive.stock(made_files(), [Rule { reply: status_reply(404) }])
+        let failed = ended(.Build { args: Build { out: at("$base/other"), ..build_words(base) } }, made_config(), "")?
         assert failed.code == EXIT_FAILED && failed.out.is_empty() && failed.err.contains("status 404") && !std.sys.Fs.exists("$base/other")?
     }
 }
 
 test "the address comes from the option, then the variable, and only as https" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Archive.Made } {
         let folder = std.test.TempDir.with_prefix("bfits-catalog")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -54,18 +54,18 @@ test "the address comes from the option, then the variable, and only as https" {
             (Option.Some("https://option.example"), "http://variable.example", "https://option.example/"),
         ]
         for (address, variable, asked) in given {
-            write_archive(base, made_files(), "status=404")?
-            assert ended(.Build { args: Build { address: address.clone(), ..build_words(base) } }, made_config(base), variable)?.code == EXIT_FAILED
-            assert std.sys.Fs.read_text("$base/words.txt")?.contains(" --url $asked$LISTING_NAME\n")
+            Archive.stock(made_files(), [Rule { reply: status_reply(404) }])
+            assert ended(.Build { args: Build { address: address.clone(), ..build_words(base) } }, made_config(), variable)?.code == EXIT_FAILED
+            assert Archive.requests()[0].url == "$asked$LISTING_NAME"
         }
         std.sys.Fs.remove_tree("$base/work")?
         for bad in ["http://127.0.0.1:8000", "http://archive.example/xp", "ftp://archive.example", "https://", "file:///tmp"] {
-            write_archive(base, made_files(), "")?
+            stock(made_files())
             for (address, variable) in [(Option.Some(bad.clone()), ""), (Option<str>.None, bad.clone())] {
-                let refused = ended(.Build { args: Build { address: address.clone(), ..build_words(base) } }, made_config(base), variable)?
+                let refused = ended(.Build { args: Build { address: address.clone(), ..build_words(base) } }, made_config(), variable)?
                 assert refused.code == EXIT_REFUSED && refused.err.contains("GAIA_XP_ADDRESS")
             }
-            assert requests(base)?.is_empty() && !std.sys.Fs.exists("$base/work")?
+            assert requests().is_empty() && !std.sys.Fs.exists("$base/work")?
         }
     }
 }
@@ -76,13 +76,14 @@ test "an address is a plain https folder" {
 }
 
 test "a build that can't work is refused before anything is fetched or made" {
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Archive.Made } {
         let folder = std.test.TempDir.with_prefix("bfits-catalog")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
-        write_archive(base, made_files(), "")?
+        stock(made_files())
         std.sys.Fs.make_dir_all("$base/full")?
         std.sys.Fs.write("$base/full/mine.txt", [1])?
+        std.sys.Fs.write("$base/file.txt", std.bytes.of_str("mine"))?
         let good = build_words(base)
         let cases: Vec<(Build, str)> = [
             (Build { name: "", ..good.clone() }, "--name"),
@@ -101,11 +102,44 @@ test "a build that can't work is refused before anything is fetched or made" {
             (Build { work: at("$base/catalogue"), ..good.clone() }, "--work can't be --out"),
             (Build { work: at("$base/catalogue/parts"), ..good.clone() }, "--work can't be --out"),
             (Build { work: at("$base/other/../catalogue/parts"), ..good.clone() }, "--work can't be --out"),
+            (Build { work: at("$base/file.txt"), ..good.clone() }, "file.txt is not a folder"),
+            (Build { work: at("$base/file.txt/parts"), ..good.clone() }, "--work can't be used"),
         ]
         for (options, reason) in cases {
-            let refused = ended(.Build { args: options.clone() }, made_config(base), "")?
+            let refused = ended(.Build { args: options.clone() }, made_config(), "")?
             assert refused.code == EXIT_REFUSED && refused.out.is_empty() && refused.err.contains(reason)
         }
-        assert requests(base)?.is_empty() && names_under(base)? == ["archive", "curl.sh", "full", "hook.sh", "requests.txt", "words.txt"] && names_under("$base/full")? == ["mine.txt"]
+        assert requests().is_empty() && names_under(base)? == ["file.txt", "full"] && names_under("$base/full")? == ["mine.txt"] && std.sys.Fs.read_text("$base/file.txt")? == "mine"
+    }
+}
+
+test "links in --out and --work are followed before a step up" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Capture, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), Archive.Made } {
+        let folder = std.test.TempDir.with_prefix("bfits-catalog")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.path.resolve(std.test.TempDir.path(folder))?
+        std.sys.Fs.make_dir_all("$base/far/inner")?
+        std.sys.Fs.make_dir_all("$base/near")?
+        std.sys.Fs.symlink("$base/far/inner", "$base/near/link")?
+        std.sys.Fs.symlink("$base/nowhere", "$base/near/broken")?
+        for (given, expected) in [
+            ("$base/near/link/../new", "$base/far/new"),
+            ("$base/near/link/new/./deep//", "$base/far/inner/new/deep"),
+            ("$base/near/absent/../link/../new", "$base/far/new"),
+            ("$base/near/../new", "$base/new"),
+            ("$base/near/a/b/../../c", "$base/near/c"),
+            ("$base/near/broken/new", "$base/nowhere/new"),
+            ("/../..", "/"),
+        ] { assert standing_path("--out", given)? == expected }
+        std.sys.Fs.symlink("$base/near/round", "$base/near/round")?
+        assert (try standing_path("--out", "$base/near/round/new")) is .Err(Refusal { reason }) && reason.starts_with("--out can't be used: ")
+        std.sys.Fs.remove("$base/near/round")?
+
+        stock(made_files())
+        let options = Build { out: at("$base/near/link/../sky"), work: at("$base/near/link/../work"), ..build_words(base) }
+        assert ended(.Build { args: options }, made_config(), "")?.code == EXIT_DONE
+        assert names_under("$base/far")? == ["inner", "sky"] && names_under("$base/near")? == ["broken", "link"]
+        let nested = Build { work: at("$base/near/link/../sky/parts"), out: at("$base/far/sky"), ..build_words(base) }
+        assert ended(.Build { args: nested }, made_config(), "")?.err.contains("--work can't be --out")
     }
 }

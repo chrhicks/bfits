@@ -1,16 +1,9 @@
 namespace bfits_catalog
 
-const STATUS_MARK: str = "bfits-status "
-const WAIT_MARK: str = "bfits-wait "
-const REPLY_NOTE: str = "%{stderr}\\nbfits-status %{http_code}\\nbfits-wait %header{retry-after}\\n"
-const STATUS_DONE: u64 = 200
-const STATUS_TOO_MANY: u64 = 429
-const STATUS_SERVER_FAULT: u64 = 500
-const CURL_TIMED_OUT: u8 = 28
-const CURL_TOO_LARGE: u8 = 63
-const CURL_PASSING: [u8; 11] = [5, 6, 7, 16, 18, 35, 52, 55, 56, 92, 95]
-const CURL_UNTRUSTED: [u8; 5] = [58, 60, 77, 83, 90]
-const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000
+const STATUS_DONE: u16 = 200
+const STATUS_TOO_MANY: u16 = 429
+const STATUS_SERVER_FAULT: u16 = 500
+const READ_BYTES: u64 = 65_536
 
 pub enum FetchEnd {
     Arrived
@@ -19,89 +12,62 @@ pub enum FetchEnd {
     Stopped
 }
 
-pub fn found_curl(config: Config) -> str needs { std.sys.Env, std.sys.Fs } {
-    if config.curl_program.contains("/") { return config.curl_program.clone() }
-    std.sys.which(config.curl_program, .BinaryOnly) ?? config.curl_fallback.clone()
+priv fn request_for(name: str, most_bytes: u64, config: Config) -> http.ClientRequest fails { http.InvalidHeader } {
+    let whole = config.file_seconds * MILLISECONDS_PER_SECOND
+    let silent = std.num.min(config.silent_seconds * MILLISECONDS_PER_SECOND, whole)
+    http.ClientRequest.get("${config.address}/$name")
+        .with_header("User-Agent", config.user_agent)?
+        .with_max_response_bytes(most_bytes)
+        .with_timeout(http.ClientTimeout { connect_ms: std.num.min(config.connect_seconds * MILLISECONDS_PER_SECOND, whole), headers_ms: silent, idle_ms: silent, total_ms: whole })
 }
 
-pub fn curl_words(name: str, most_bytes: u64, config: Config) -> Vec<str> {
-    [
-        "-q", "--silent", "--fail", "--globoff", "--proto", "=https", "--tlsv1.2", "--max-redirs", "0",
-        "--user-agent", config.user_agent.clone(),
-        "--connect-timeout", "${std.num.min(config.connect_seconds, config.file_seconds)}",
-        "--speed-limit", "1", "--speed-time", "${std.num.min(config.silent_seconds, config.file_seconds)}",
-        "--max-time", "${config.file_seconds}",
-        "--max-filesize", "$most_bytes",
-        "--write-out", REPLY_NOTE,
-        "--url", "${config.address}/$name",
-    ]
-}
-
-pub fn fetch(name: str, most_bytes: u64, config: Config, stop: std.sync.Atomic<bool>, take: |[u8]| -> ()) -> FetchEnd needs { std.sys.Process, std.sys.Clock } {
-    let command = std.sys.command(config.curl_program)
-    for word in config.curl_first_words { std.sys.arg(mut command, word) }
-    for word in curl_words(name, most_bytes, config) { std.sys.arg(mut command, word) }
-    let longest = (config.file_seconds + config.curl_grace_seconds) * NANOSECONDS_PER_SECOND
-    std.sys.timeout(mut command, longest)
-    let started = std.sys.Clock.now()
-    let spawned = try std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })
-    let child = match move spawned {
-        .Ok(child) => child,
-        .Err(_) => return .Failed("${config.curl_program} can't be started. Install curl"),
+pub fn fetch(name: str, most_bytes: u64, config: Config, stop: std.sync.Atomic<bool>, take: [u8] -> ()) -> FetchEnd needs { http.Client } {
+    let .Ok(request) = try request_for(name, most_bytes, config) else { return .Failed("the request can't be written") }
+    let answer = try http.Client.open(request)
+    match move answer {
+        .Ok(opened) => receive(move opened, most_bytes, stop, take),
+        .Err(error) => fault_end(error),
     }
+}
+
+priv fn receive(move opened: http.OpenedResponse, most_bytes: u64, stop: std.sync.Atomic<bool>, take: [u8] -> ()) -> FetchEnd needs { http.Client } {
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    if status != STATUS_DONE { return status_end(status, headers) }
     let arrived: u64 = 0
-    let chunk = std.bytes.Bytes.new()
     loop {
-        if stop.load(.Relaxed) {
-            std.sys.IoChild.abort(move child)
-            return .Stopped
-        }
-        chunk.clear()
-        match (try child.read_stdout_within(mut chunk, NANOSECONDS_PER_SECOND)) {
-            .Ok(0) => break,
-            .Ok(_) => {
-                arrived += chunk.len()
-                if arrived > most_bytes {
-                    std.sys.IoChild.abort(move child)
-                    return .Failed("it is larger than $most_bytes bytes")
-                }
-                take(chunk.view_of())
-            },
-            .Err(error) => {
-                if error.kind is .TimedOut && std.sys.Clock.now() - started < longest { continue }
-                std.sys.IoChild.abort(move child)
-                let reason = if error.kind is .TimedOut { "the download did not end within ${config.file_seconds} seconds" } else { "its bytes can't be read, ${io_reason(error.kind)}" }
-                return .Again { reason, wait_seconds: .None }
-            },
-        }
-    }
-    match (try std.sys.IoChild.close(move child)) {
-        .Ok(output) => reply_end(output.status, output.stderr),
-        .Err(_) => .Again { reason: "the download was stopped", wait_seconds: .None },
+        if stop.load(.Relaxed) { return .Stopped }
+        let chunk = http.Client.read_body(mut body, READ_BYTES) catch { error => return fault_end(error) }
+        arrived += chunk.data.len()
+        if arrived > most_bytes { return .Failed("it is larger than $most_bytes bytes") }
+        if !chunk.data.is_empty() { take(chunk.data.view_of()) }
+        if chunk.done { return .Arrived }
     }
 }
 
-priv fn reply_end(exit: std.sys.Exit, note: str) -> FetchEnd {
-    let .Code { code } = exit else { return .Again { reason: "the download was stopped", wait_seconds: .None } }
-    let status = std.num.parse_u64(note_after(note, STATUS_MARK)) ?? 0
-    if status == STATUS_TOO_MANY || status >= STATUS_SERVER_FAULT { return .Again { reason: "status $status", wait_seconds: (try std.num.parse_u64(note_after(note, WAIT_MARK))).ok() } }
-    if status != 0 && status != STATUS_DONE { return .Failed("status $status") }
-    if code == 0 { return if status == STATUS_DONE { FetchEnd.Arrived } else { FetchEnd.Failed("curl did not say how the download ended") } }
-    if code == CURL_TIMED_OUT { return .Again { reason: "the download stalled or took too long", wait_seconds: .None } }
-    if code == CURL_TOO_LARGE { return .Failed("it is too large") }
-    for one in CURL_UNTRUSTED {
-        if one == code { return .Failed("the certificate can't be checked (curl error $code)") }
-    }
-    for one in CURL_PASSING {
-        if one == code { return .Again { reason: "it can't be reached, or the connection broke (curl error $code)", wait_seconds: .None } }
-    }
-    .Failed("curl error $code")
+priv fn status_end(status: u16, headers: http.ClientHeaders) -> FetchEnd {
+    let reason = "status $status"
+    if status != STATUS_TOO_MANY && status < STATUS_SERVER_FAULT { return .Failed(reason) }
+    .Again { reason, wait_seconds: http.parse_retry_after_secs(headers.get("Retry-After") ?? "") }
 }
 
-priv fn note_after(note: str, mark: str) -> str {
-    let found = ""
-    for line in note.split("\n") {
-        if line.starts_with(mark) { found = std.text.trim(line[mark.len()..]) }
+priv fn fault_end(error: http.ClientError) -> FetchEnd {
+    match error {
+        .Response { kind, .. } => match kind {
+            .BodyTooLarge { .. } => .Failed("it is too large"),
+            _ => broken_end("the reply is malformed"),
+        },
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => .Again { reason: "the download stalled or took too long", wait_seconds: .None },
+            .Tls { kind: tls, detail } => match tls {
+                .BadCert | .UnknownCa | .HostnameMismatch | .Expired => .Failed("the certificate can't be checked ($detail)"),
+                .Disabled => .Failed("a secure connection can't be made ($detail)"),
+                _ => broken_end(detail),
+            },
+            .Connect { detail } | .Dns { detail, .. } | .Transport { detail } | .BodyRead { detail } => broken_end(detail),
+            _ => .Failed("the request was refused"),
+        },
     }
-    found
 }
+
+priv fn broken_end(detail: str) -> FetchEnd { .Again { reason: "it can't be reached, or the connection broke ($detail)", wait_seconds: .None } }

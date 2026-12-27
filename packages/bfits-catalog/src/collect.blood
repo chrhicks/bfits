@@ -20,7 +20,7 @@ enum StarsEnd {
 
 priv fn undelivered(name: str, reason: str) -> str { "ESA's archive did not deliver $name: $reason. Finished parts are kept, so run the same command again" }
 
-pub fn fetch_listing(config: Config) -> Vec<EsaFile> needs { std.sys.Process, std.sys.Clock } fails { BuildFault } {
+pub fn fetch_listing(config: Config) -> Vec<EsaFile> needs { http.Client, std.sys.Clock } fails { BuildFault } {
     let stop = std.sync.Atomic.new(false)
     let attempt: u64 = 1
     loop {
@@ -49,7 +49,7 @@ priv fn pause(attempt: u64, wait_seconds: Option<u64>, config: Config, stop: std
     }
 }
 
-pub fn collect_parts(work: str, files: [EsaFile], concurrency: u64, config: Config) -> Vec<Part> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { BuildFault } {
+pub fn collect_parts(work: str, files: [EsaFile], concurrency: u64, config: Config) -> Vec<Part> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, std.tasks.Tasks } fails { BuildFault } {
     let stop = std.sync.Atomic.new(false)
     let finished = std.sync.Atomic.new<u64>(0)
     let collected = std.tasks.for_n_bounded(files.len, concurrency) { i =>
@@ -96,7 +96,7 @@ priv fn reused_part(work: str, file: EsaFile) -> Collected needs { std.sys.Fs, s
     }
 }
 
-priv fn collect_part(work: str, file: EsaFile, config: Config, stop: std.sync.Atomic<bool>) -> Collected needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn collect_part(work: str, file: EsaFile, config: Config, stop: std.sync.Atomic<bool>) -> Collected needs { std.sys.Fs, std.sys.Clock, http.Client } {
     let attempt: u64 = 1
     loop {
         match fetch_stars(file, config, stop) {
@@ -115,7 +115,7 @@ priv fn collect_part(work: str, file: EsaFile, config: Config, stop: std.sync.At
     }
 }
 
-priv fn fetch_stars(file: EsaFile, config: Config, stop: std.sync.Atomic<bool>) -> StarsEnd needs { std.sys.Clock, std.sys.Process } {
+priv fn fetch_stars(file: EsaFile, config: Config, stop: std.sync.Atomic<bool>) -> StarsEnd needs { http.Client } {
     let md5 = Md5.new()
     let gunzip = Gunzip.new(config)
     let reader = TableReader.new(file)

@@ -2,7 +2,7 @@ namespace bfits.spcc_tests
 
 struct Said { code: u8, out: str, err: str }
 
-priv fn say(root: str, line: str) -> Said needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.Malformed } {
+priv fn say(root: str, line: str) -> Said needs { std.sys.Fs, std.sys.Clock, http.Client, std.tasks.Tasks } fails { std.Malformed } {
     let words: Vec<str> = ["spcc"]
     for word in line.split(" ") { words.push(word.replace("@", "$root/").replace("_", " ")) }
     provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
@@ -14,7 +14,7 @@ priv fn say(root: str, line: str) -> Said needs { std.sys.Fs, std.sys.Clock, std
 const ASKED: str = "@in.fits --sensor Made_Camera --spcc-db @curves --gaia-cache @cache --offline"
 
 test "spcc is listed with its options" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
             assert bfits.run(["--help"]) == 0
             assert std.sys.Stdio.Capture.stdout_text()?.contains("spcc")
@@ -26,7 +26,7 @@ test "spcc is listed with its options" {
 }
 
 test "a made-up stack gets its colours back, the same for every thread count" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let folder = std.r#test.TempDir.with_prefix("bfits-spcc")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let root = folder.path().clone()
@@ -45,7 +45,7 @@ test "a made-up stack gets its colours back, the same for every thread count" {
 }
 
 test "a packed stack has the colours of the plain one, and --hdu picks the picture" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let folder = std.r#test.TempDir.with_prefix("bfits-spcc")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let root = folder.path().clone()
@@ -63,7 +63,7 @@ test "a packed stack has the colours of the plain one, and --hdu picks the pictu
 }
 
 test "both ways of writing two narrow bands give one picture" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let folder = std.r#test.TempDir.with_prefix("bfits-spcc")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let root = folder.path().clone()
@@ -75,7 +75,7 @@ test "both ways of writing two narrow bands give one picture" {
 }
 
 test "the input is never replaced, and the names beside it are free" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let folder = std.r#test.TempDir.with_prefix("bfits-spcc")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let root = folder.path().clone()
@@ -91,7 +91,7 @@ test "the input is never replaced, and the names beside it are free" {
 }
 
 test "a narrow stack with few stars is calibrated with a warning, unless more stars are asked for" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let folder = std.r#test.TempDir.with_prefix("bfits-spcc")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let root = folder.path().clone()
@@ -106,7 +106,7 @@ test "a narrow stack with few stars is calibrated with a warning, unless more st
 }
 
 test "a local star catalogue takes the place of the star cache" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let folder = std.r#test.TempDir.with_prefix("bfits-spcc")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let root = folder.path().clone()

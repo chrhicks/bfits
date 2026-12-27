@@ -2,7 +2,6 @@ namespace bfits_catalog
 
 const MADE_STAR_NUMBER_STEP: u64 = 8_796_093_022_208
 const MADE_SOLUTION: str = "4545469030156206081"
-const MADE_CURL: str = "for word; do url=$$word; done\nname=$${url##*/}\nprintf '%s\\n' \"$$*\" >> \"$$base/words.txt\"\nprintf '%s\\n' \"$$name\" >> \"$$base/requests.txt\"\ntries=$$(grep -c -x -F \"$$name\" \"$$base/requests.txt\")\nstatus=200\nfile=$$base/archive/$$name\nwait=\n. \"$$base/hook.sh\"\nif [ $$status = 200 ] && [ ! -f \"$$file\" ]; then status=404; fi\nif [ $$status = 200 ]; then cat \"$$file\"; fi\nprintf '\\nbfits-status %s\\nbfits-wait %s\\n' \"$$status\" \"$$wait\" >&2\n[ $$status -lt 400 ] || exit 22\n"
 
 pub struct MadeStar {
     source_id: u64
@@ -107,24 +106,82 @@ pub fn made_listing(files: Vec<MadeFile>) -> str {
     text
 }
 
-pub fn write_archive(base: str, files: Vec<MadeFile>, hook: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.remove_tree("$base/archive")?
-    std.sys.Fs.make_dir_all("$base/archive")?
-    for file in files { std.sys.Fs.write("$base/archive/${file.name}", file.bytes)? }
-    std.sys.Fs.write("$base/archive/$LISTING_NAME", std.bytes.of_str(made_listing(files)))?
-    std.sys.Fs.write("$base/hook.sh", std.bytes.of_str("$hook\n"))?
-    std.sys.Fs.write("$base/requests.txt", [])?
-    std.sys.Fs.write("$base/words.txt", [])?
-    std.sys.Fs.write("$base/curl.sh", std.bytes.of_str("base='$base'\n$MADE_CURL"))?
+pub const FIRST_FILE: str = "XpSampledMeanSpectrum_000000-034600.csv.gz"
+
+pub struct Rule {
+    name: str = ""
+    tries_below: u64 = 1000
+    reply: http.StubReply
 }
 
-pub fn made_config(base: str) -> Config { Config { address: "https://archive.example/xp", curl_program: "/bin/sh", curl_first_words: ["$base/curl.sh"], retry_pause_ms: 1, text_step_bytes: 1000 } }
+pub fn status_reply(status: u16) -> http.StubReply { .Ok { status } }
 
-pub fn requests(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let names: Vec<str> = []
-    for line in std.sys.Fs.read_text("$base/requests.txt")?.split("\n") {
-        if !line.is_empty() { names.push(line.clone()) }
+struct Shelf {
+    files: Vec<MadeFile>
+    rules: Vec<Rule>
+    late_file: str
+    requests: Vec<http.ClientRequest>
+}
+
+pub shareable service Archive {
+    fn stock(files: Vec<MadeFile>, rules: Vec<Rule>);
+    fn plant(path: str);
+    fn requests() -> Vec<http.ClientRequest>;
+}
+
+pub layer Archive.Made: Archive, http.Client needs { http.Client, http.ClientStubCtrl, std.sys.Fs } {
+    let shelf: std.sync.Shared<std.sync.Mutex<Shelf>> = std.sync.Shared.new_mutex<Shelf>(Shelf { files: [], rules: [], late_file: "", requests: [] })
+
+    fn stock(files: Vec<MadeFile>, rules: Vec<Rule>) {
+        std.sync.Shared.with_mutex(shelf) { mut own =>
+            own.files = files.clone()
+            own.files.push(MadeFile { name: LISTING_NAME, bytes: std.bytes.of_str(made_listing(files)).view_of().to_vec() })
+            own.rules = rules.clone()
+            own.requests.clear()
+        }
     }
+    fn plant(path: str) { std.sync.Shared.with_mutex(shelf) { mut own => own.late_file = path.clone() } }
+    fn requests() -> Vec<http.ClientRequest> { std.sync.Shared.with_mutex(shelf) { own => own.requests.clone() } }
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let (answer, late_file) = std.sync.Shared.with_mutex(shelf) { mut own =>
+            own.requests.push(req.clone())
+            let name = std.path.file_name(req.url) ?? ""
+            let tries: u64 = 0
+            for one in own.requests {
+                if one.url == req.url { tries += 1 }
+            }
+            let answer = status_reply(404)
+            for one in own.files {
+                if one.name == name { answer = .Ok { status: 200, body: one.bytes.clone() } }
+            }
+            for rule in own.rules {
+                if (rule.name.is_empty() || rule.name == name) && tries < rule.tries_below { answer = rule.reply.clone() }
+            }
+            (answer, own.late_file.clone())
+        }
+        if !late_file.is_empty() {
+            std.sys.Fs.make_dir_all(std.path.parent(late_file) ?? "/") catch { _ => return refused(req)? }
+            std.sys.Fs.write(late_file, std.bytes.of_str("theirs")) catch { _ => return refused(req)? }
+        }
+        let path = "/${std.sync.next_unique_id()}"
+        http.ClientStubCtrl.add_route(http.StubRoute.any(.Exact { path: path.clone() }, answer))
+        http.Client.open(http.ClientRequest.get(path))?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { http.Client.read_body(mut handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { http.Client.close_body(move handle)? }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { http.Client.execute_all(reqs, max_in_flight) }
+}
+
+priv fn refused(request: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { fail http.ClientError.Request { method: request.method, url: request.url.clone(), kind: .Cancelled } }
+
+pub fn stock(files: Vec<MadeFile>) needs { Archive } { Archive.stock(files, []) }
+
+pub fn made_config() -> Config { Config { address: "https://archive.example/xp", retry_pause_ms: 1, text_step_bytes: 1000 } }
+
+pub fn requests() -> Vec<str> needs { Archive } {
+    let names: Vec<str> = []
+    for request in Archive.requests() { names.push(std.path.file_name(request.url) ?? "") }
     names.sort()
     names
 }

@@ -16,7 +16,7 @@ priv fn write_catalogue(folder: str, stars: [MadeStar]) needs { std.sys.Fs } fai
 }
 
 test "a picture without a position is placed by its stars first" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -40,7 +40,7 @@ test "a picture without a position is placed by its stars first" {
 priv fn picture_frame(file: [u8]) -> bfits_bg.Frame fails { bfits_bg.Refusal } { bfits_bg.read_frame(bfits_bg.read_header(file)?, file.len())? }
 
 test "a picture whose stars fit nowhere ends with 3 and writes nothing" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()

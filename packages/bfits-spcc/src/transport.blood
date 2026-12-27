@@ -1,22 +1,13 @@
 namespace bfits_spcc
 
-const STATUS_MARK: str = "bfits-status "
-const TYPE_MARK: str = "bfits-type "
-const RANGE_MARK: str = "bfits-range "
-const WAIT_MARK: str = "bfits-wait "
-const REPLY_NOTE: str = "%{stderr}\\nbfits-status %{http_code}\\nbfits-type %{content_type}\\nbfits-wait %header{retry-after}\\nbfits-range %header{content-range}\\n"
 const TABLE_TYPE: str = "application/fits"
-const STATUS_DONE: u64 = 200
-const STATUS_PART: u64 = 206
-const STATUS_TOO_MANY: u64 = 429
-const STATUS_SERVER_FAULT: u64 = 500
-const CURL_TIMED_OUT: u8 = 28
-const CURL_TOO_LARGE: u8 = 63
-const CURL_UNTRUSTED: [u8; 5] = [58, 60, 77, 83, 90]
-const CURL_PASSING: [u8; 11] = [5, 6, 7, 16, 18, 35, 52, 55, 56, 92, 95]
-const STATUS_NO_SUCH_PART: u64 = 416
-const DOWNLOAD_STOPPED: str = "the download was stopped"
-const NOTE_BYTES: u64 = 65_536
+const FORM_TYPE: str = "application/x-www-form-urlencoded"
+const STATUS_DONE: u16 = 200
+const STATUS_PART: u16 = 206
+const STATUS_NO_SUCH_PART: u16 = 416
+const STATUS_TOO_MANY: u16 = 429
+const STATUS_SERVER_FAULT: u16 = 500
+const READ_BYTES: u64 = 65_536
 const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000
 
 pub enum Wish {
@@ -46,85 +37,6 @@ pub fn query_text(tiles: [u64], band: Band, level: u64) -> str {
     "select s.source_id, g.ra, g.dec, g.phot_g_mean_mag, s.flux, s.flux_error from gdr3spec.spectra as s join gaia.dr3lite as g on s.source_id = g.source_id where (${std.text.join(ranges, " or ")}) and $limits"
 }
 
-priv fn shared_words(seconds: u64, most_bytes: u64, config: Config) -> Vec<str> {
-    [
-        "--silent", "--globoff", "--proto", "=https", "--tlsv1.2", "--max-redirs", "0",
-        "--user-agent", config.user_agent.clone(),
-        "--connect-timeout", "${std.num.min(config.connect_seconds, seconds)}",
-        "--speed-limit", "1", "--speed-time", "${std.num.min(config.silent_seconds, seconds)}",
-        "--max-time", "$seconds",
-        "--max-filesize", "$most_bytes",
-        "--write-out", REPLY_NOTE,
-    ]
-}
-
-pub fn curl_words(wish: Wish, seconds: u64, config: Config) -> Vec<str> {
-    let words: Vec<str> = ["-q"]
-    words.append_move(shared_words(seconds, most_bytes_for(wish, config), config))
-    let more: Vec<str> = match wish {
-        .Table { tiles, band } => [
-            "--data-urlencode", "REQUEST=doQuery",
-            "--data-urlencode", "LANG=ADQL",
-            "--data-urlencode", "FORMAT=fits",
-            "--data-urlencode", "MAXREC=${config.max_rows}",
-            "--data-urlencode", "QUERY=${query_text(tiles, band, config.tile_level)}",
-            "--url", "https://${config.service_host}${config.service_path}",
-        ],
-        .Piece { chunk, first, last } => ["--range", "$first-$last", "--url", "https://${config.mirror_host}${config.mirror_path}$chunk.dat"],
-    }
-    words.append_move(more)
-    words
-}
-
-priv fn most_bytes_for(wish: Wish, config: Config) -> u64 {
-    match wish {
-        .Table { .. } => config.max_reply_bytes,
-        .Piece { first, last, .. } => last - first + 1,
-    }
-}
-
-pub fn found_curl(config: Config) -> str needs { std.sys.Env, std.sys.Fs } {
-    if config.curl_program.contains("/") { return config.curl_program.clone() }
-    std.sys.which(config.curl_program, .BinaryOnly) ?? config.curl_fallback.clone()
-}
-
-pub fn ask_provider(wish: Wish, seconds_left: u64, config: Config) -> Reply needs { std.sys.Process } {
-    let host = wish.provider().host(config)
-    let seconds = std.num.min(config.total_seconds, seconds_left)
-    let most_bytes = most_bytes_for(wish, config)
-    let command = std.sys.command(config.curl_program)
-    for word in config.curl_first_words { std.sys.arg(mut command, word) }
-    for word in curl_words(wish, seconds, config) { std.sys.arg(mut command, word) }
-    std.sys.timeout(mut command, (seconds + config.curl_grace_seconds) * NANOSECONDS_PER_SECOND)
-    let ran = try std.sys.run_bytes(command, most_bytes)
-    let .Ok(output) = ran else { return .Failed(no_curl(config)) }
-    if output.spawn.is_some() { return .Failed(no_curl(config)) }
-    if output.timed_out { return .TimedOut }
-    let code = match output.status {
-        .Code { code } => code,
-        _ => return .Busy { reason: DOWNLOAD_STOPPED, wait_seconds: .None },
-    }
-    if code != 0 { return curl_fault(code, host) }
-    if output.truncated { return .Failed("the reply of $host is too large") }
-    let note = output.stderr.to_str() ?? ""
-    let status = std.num.parse_u64(note_after(note, STATUS_MARK)) ?? 0
-    if status == STATUS_TOO_MANY || status >= STATUS_SERVER_FAULT { return .Busy { reason: "$host answered with status $status", wait_seconds: (try std.num.parse_u64(note_after(note, WAIT_MARK))).ok() } }
-    match wish {
-        .Table { .. } => {
-            if status != STATUS_DONE { return .Failed("$host answered with status $status") }
-            let kind = std.text.ascii_lower_str(note_after(note, TYPE_MARK))
-            if kind != TABLE_TYPE && !kind.starts_with("$TABLE_TYPE;") { return .Failed("$host did not answer with a table") }
-        },
-        .Piece { first, last, .. } => {
-            if status != STATUS_PART { return .Failed("$host answered with status $status, not with a part of the file") }
-            if !std.text.ascii_lower_str(note_after(note, RANGE_MARK)).starts_with("bytes $first-$last/") || output.stdout.len() != most_bytes { return .Failed("$host answered with another part of the file") }
-        },
-    }
-    .Arrived(output.stdout.clone())
-}
-
-priv fn no_curl(config: Config) -> str { "${config.curl_program} can't be started. Install curl, or use --offline with a filled cache" }
-
 pub struct Part {
     path: str
     first: u64
@@ -146,101 +58,162 @@ pub struct PartsReply {
     end: PartsEnd
 }
 
-pub fn part_words(parts: [Part], seconds: u64, config: Config) -> Vec<str> {
-    let words: Vec<str> = ["-q", "--fail-early"]
-    for i in 0..parts.len() {
-        let part = parts[i]
-        if i > 0 { words.push("--next") }
-        words.append_move(shared_words(seconds, part.last - part.first + 1, config))
-        words.append_move(["--fail", "--range", "${part.first}-${part.last}", "--url", "${config.gaia_mirror}/${part.path}"])
-    }
-    words
+@derive(Copy)
+enum Want {
+    Table
+    Range { first: u64, last: u64, total: Option<u64> }
 }
 
-pub fn ask_parts(parts: [Part], seconds_left: u64, config: Config) -> PartsReply needs { std.sys.Process } {
+struct Ask {
+    host: str
+    url: str
+    form: str
+    want: Want
+    most_bytes: u64
+}
+
+enum Delivery {
+    Arrived { file: Vec<u8> }
+    Lost { end: PartsEnd }
+}
+
+priv fn form_text(fields: [(str, str)]) -> str {
+    let text = ""
+    for (name, value) in fields {
+        if !text.is_empty() { text.push("&") }
+        std.enc.push_percent(mut text, name, .Form)
+        text.push("=")
+        std.enc.push_percent(mut text, value, .Form)
+    }
+    text
+}
+
+priv fn ask_for(wish: Wish, config: Config) -> Ask {
+    let host = wish.provider().host(config)
+    match wish {
+        .Table { tiles, band } => Ask {
+            host,
+            url: "https://${config.service_host}${config.service_path}",
+            form: form_text([("REQUEST", "doQuery"), ("LANG", "ADQL"), ("FORMAT", "fits"), ("MAXREC", "${config.max_rows}"), ("QUERY", query_text(tiles, band, config.tile_level))]),
+            want: .Table,
+            most_bytes: config.max_reply_bytes,
+        },
+        .Piece { chunk, first, last } => Ask { host, url: "https://${config.mirror_host}${config.mirror_path}$chunk.dat", form: "", want: .Range { first, last, total: .None }, most_bytes: last - first + 1 },
+    }
+}
+
+priv fn request_for(ask: Ask, most_ms: u64, config: Config) -> http.ClientRequest fails { http.InvalidHeader } {
+    let silent = std.num.min(config.silent_seconds * MILLISECONDS_PER_SECOND, most_ms)
+    let request = if ask.form.is_empty() { http.ClientRequest.get(ask.url) } else { http.ClientRequest.post(ask.url).with_bytes_body(std.bytes.of_str(ask.form)).with_header("Content-Type", FORM_TYPE)? }
+    if ask.want is .Range { first, last, .. } { request = request.with_header("Range", "bytes=$first-$last")? }
+    request
+        .with_header("User-Agent", config.user_agent)?
+        .with_max_response_bytes(ask.most_bytes)
+        .with_timeout(http.ClientTimeout { connect_ms: std.num.min(config.connect_seconds * MILLISECONDS_PER_SECOND, most_ms), headers_ms: silent, idle_ms: silent, total_ms: most_ms })
+}
+
+pub fn ask_provider(wish: Wish, seconds_left: u64, config: Config) -> Reply needs { http.Client } {
+    match deliver(ask_for(wish, config), std.num.min(config.total_seconds, seconds_left) * MILLISECONDS_PER_SECOND, config) {
+        .Arrived { file } => .Arrived { file: file.clone() },
+        .Lost { end } => match end {
+            .Busy { reason, wait_seconds } => .Busy { reason: reason.clone(), wait_seconds },
+            .Changed { reason } | .Failed { reason } => .Failed(reason.clone()),
+            .TimedOut | .Complete => .TimedOut,
+        },
+    }
+}
+
+pub fn ask_parts(parts: [Part], seconds_left: u64, config: Config) -> PartsReply needs { std.sys.Clock, http.Client } {
     let host = Provider.Mirror.host(config)
-    let seconds = std.num.min(config.total_seconds, seconds_left)
-    let command = std.sys.command(config.curl_program)
-    for word in config.curl_first_words { std.sys.arg(mut command, word) }
-    for word in part_words(parts, seconds, config) { std.sys.arg(mut command, word) }
-    std.sys.timeout(mut command, (seconds + config.curl_grace_seconds) * NANOSECONDS_PER_SECOND)
-    let wanted: u64 = 0
-    for part in parts { wanted += part.last - part.first + 1 }
-    let ran = try std.sys.run_bytes(command, wanted + NOTE_BYTES)
-    let .Ok(output) = ran else { return PartsReply { files: [], requests: 0, end: .Failed(no_curl(config)) } }
-    if output.spawn.is_some() { return PartsReply { files: [], requests: 0, end: .Failed(no_curl(config)) } }
-    let notes = notes_in(output.stderr.to_str() ?? "")
-    let reply = PartsReply { files: [], requests: std.num.max(notes.len(), 1), end: .Complete }
-    let at: u64 = 0
-    for i in 0..std.num.min(parts.len(), notes.len()) {
-        if part_fault(parts[i], notes[i], host) is .Some(fault) {
-            reply.end = fault.clone()
+    let ends_ns = std.sys.Clock.now() + std.num.min(config.total_seconds, seconds_left) * NANOSECONDS_PER_SECOND
+    let reply = PartsReply { files: [], requests: 0, end: .Complete }
+    for part in parts {
+        let now = std.sys.Clock.now()
+        let left_ms = if now < ends_ns { (ends_ns - now) / NANOSECONDS_PER_MILLISECOND_WHOLE } else { 0 }
+        if left_ms == 0 {
+            reply.end = .TimedOut
             return reply
         }
-        let bytes = parts[i].last - parts[i].first + 1
-        if output.stdout.len() - at < bytes { break }
-        reply.files.push(output.stdout[at..at + bytes].to_vec())
-        at += bytes
-    }
-    if reply.files.len() == parts.len() && output.stdout.len() == at { return reply }
-    if output.timed_out {
-        reply.end = .TimedOut
-        return reply
-    }
-    reply.end = match output.status {
-        .Code { code } => if code == 0 { PartsEnd.Failed("$host answered with another part of the file") } else { parts_end(curl_fault(code, host)) },
-        _ => .Busy { reason: DOWNLOAD_STOPPED, wait_seconds: .None },
+        reply.requests += 1
+        let ask = Ask { host: host.clone(), url: "${config.gaia_mirror}/${part.path}", form: "", want: .Range { first: part.first, last: part.last, total: part.total }, most_bytes: part.last - part.first + 1 }
+        match deliver(ask, left_ms, config) {
+            .Arrived { file } => reply.files.push(file.clone()),
+            .Lost { end } => {
+                reply.end = end.clone()
+                return reply
+            },
+        }
     }
     reply
 }
 
-priv fn parts_end(reply: Reply) -> PartsEnd {
-    match reply {
-        .Arrived { .. } => .Complete,
-        .Busy { reason, wait_seconds } => .Busy { reason: reason.clone(), wait_seconds },
-        .TimedOut => .TimedOut,
-        .Failed { reason } => .Failed(reason.clone()),
+priv fn deliver(ask: Ask, most_ms: u64, config: Config) -> Delivery needs { http.Client } {
+    let .Ok(request) = try request_for(ask, most_ms, config) else { return .Lost(.Failed("the request to ${ask.host} can't be written")) }
+    let answer = try http.Client.open(request)
+    match move answer {
+        .Ok(opened) => receive(move opened, ask),
+        .Err(error) => .Lost(fault_end(error, ask)),
     }
 }
 
-priv fn part_fault(part: Part, note: str, host: str) -> Option<PartsEnd> {
-    let status = std.num.parse_u64(note_after(note, STATUS_MARK)) ?? 0
-    if status == 0 { return .None }
-    if status == STATUS_TOO_MANY || status >= STATUS_SERVER_FAULT { return .Some(.Busy { reason: "$host answered with status $status", wait_seconds: (try std.num.parse_u64(note_after(note, WAIT_MARK))).ok() }) }
-    if status == STATUS_NO_SUCH_PART { return .Some(.Changed("$host has a shorter file than its index says")) }
-    if status != STATUS_PART { return .Some(.Failed("$host answered with status $status, not with a part of the file")) }
-    let range = std.text.ascii_lower_str(note_after(note, RANGE_MARK))
-    let start = "bytes ${part.first}-${part.last}/"
-    if !range.starts_with(start) { return .Some(.Failed("$host answered with another part of the file")) }
-    if part.total is .Some(total) && range[start.len()..] != "$total" { return .Some(.Changed("$host has a file of another size than its index says")) }
+priv fn receive(move opened: http.OpenedResponse, ask: Ask) -> Delivery needs { http.Client } {
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    if answer_fault(status, headers, ask) is .Some(end) { return .Lost(end.clone()) }
+    let file: Vec<u8> = []
+    loop {
+        let chunk = http.Client.read_body(mut body, READ_BYTES) catch { error => return .Lost(fault_end(error, ask)) }
+        if file.len() + chunk.data.len() > ask.most_bytes { return .Lost(oversize_end(ask)) }
+        file.push_bytes(chunk.data)
+        if chunk.done { break }
+    }
+    if ask.want is .Range { .. } && file.len() != ask.most_bytes { return .Lost(other_part(ask.host)) }
+    .Arrived { file }
+}
+
+priv fn other_part(host: str) -> PartsEnd { .Failed("$host answered with another part of the file") }
+
+priv fn oversize_end(ask: Ask) -> PartsEnd { if ask.want is .Table { .Failed("the reply of ${ask.host} is too large") } else { other_part(ask.host) } }
+
+priv fn answer_fault(status: u16, headers: http.ClientHeaders, ask: Ask) -> Option<PartsEnd> {
+    let host = ask.host
+    if status == STATUS_TOO_MANY || status >= STATUS_SERVER_FAULT { return .Some(.Busy { reason: "$host answered with status $status", wait_seconds: http.parse_retry_after_secs(headers.get("Retry-After") ?? "") }) }
+    match ask.want {
+        .Table => {
+            if status != STATUS_DONE { return .Some(.Failed("$host answered with status $status")) }
+            let kind = std.text.ascii_lower_str(headers.get("Content-Type") ?? "")
+            if kind != TABLE_TYPE && !kind.starts_with("$TABLE_TYPE;") { return .Some(.Failed("$host did not answer with a table")) }
+        },
+        .Range { first, last, total } => {
+            if status == STATUS_NO_SUCH_PART && total.is_some() { return .Some(.Changed("$host has a shorter file than its index says")) }
+            if status != STATUS_PART { return .Some(.Failed("$host answered with status $status, not with a part of the file")) }
+            let range = std.text.ascii_lower_str(headers.get("Content-Range") ?? "")
+            let start = "bytes $first-$last/"
+            if !range.starts_with(start) { return .Some(other_part(host)) }
+            if total is .Some(bytes) && range[start.len()..] != "$bytes" { return .Some(.Changed("$host has a file of another size than its index says")) }
+        },
+    }
     .None
 }
 
-priv fn notes_in(text: str) -> Vec<str> {
-    let notes: Vec<str> = []
-    for line in text.split("\n") {
-        if line.starts_with(STATUS_MARK) { notes.push("") }
-        if !notes.is_empty() { notes[notes.len() - 1].push("$line\n") }
+priv fn fault_end(error: http.ClientError, ask: Ask) -> PartsEnd {
+    let host = ask.host
+    match error {
+        .Response { kind, .. } => match kind {
+            .BodyTooLarge { .. } => oversize_end(ask),
+            _ => broken_end(host, "the reply is malformed"),
+        },
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => .TimedOut,
+            .Tls { kind: tls, detail } => match tls {
+                .BadCert | .UnknownCa | .HostnameMismatch | .Expired => .Failed("the certificate of $host can't be checked ($detail)"),
+                .Disabled => .Failed("a secure connection to $host can't be made ($detail)"),
+                _ => broken_end(host, detail),
+            },
+            .Connect { detail } | .Dns { detail, .. } | .Transport { detail } | .BodyRead { detail } => broken_end(host, detail),
+            _ => .Failed("the request to $host was refused"),
+        },
     }
-    notes
 }
 
-priv fn curl_fault(code: u8, host: str) -> Reply {
-    if code == CURL_TIMED_OUT { return .TimedOut }
-    if code == CURL_TOO_LARGE { return .Failed("the reply of $host is too large") }
-    for one in CURL_UNTRUSTED {
-        if one == code { return .Failed("the certificate of $host can't be checked (curl error $code)") }
-    }
-    for one in CURL_PASSING {
-        if one == code { return .Busy { reason: "$host can't be reached, or the connection broke (curl error $code)", wait_seconds: .None } }
-    }
-    .Failed("the request to $host failed (curl error $code)")
-}
-
-priv fn note_after(note: str, mark: str) -> str {
-    let found = ""
-    for line in note.split("\n") {
-        if line.starts_with(mark) { found = std.text.trim(line[mark.len()..]) }
-    }
-    found
-}
+priv fn broken_end(host: str, detail: str) -> PartsEnd { .Busy { reason: "$host can't be reached, or the connection broke ($detail)", wait_seconds: .None } }

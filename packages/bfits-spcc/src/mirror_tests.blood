@@ -17,7 +17,7 @@ priv fn site_in(base: str, shot: Shot) -> Site needs { std.sys.Fs } fails { Refu
     Site { map, tiles, stars }
 }
 
-priv fn gathered_from(base: str, map: SkyMap, choice: SourceChoice, is_offline: bool, config: Config) -> Haul needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { NetworkFault } {
+priv fn gathered_from(base: str, map: SkyMap, choice: SourceChoice, is_offline: bool, config: Config) -> Haul needs { std.sys.Fs, std.sys.Clock, http.Client, std.tasks.Tasks } fails { NetworkFault } {
     provide { std.sys.Stdio.Null } {
         gather_stars(map, StarSource { cache: "$base/cache", is_offline, kept: [], choice }, config) catch {
             NetworkFault { reason } => fail NetworkFault { reason },
@@ -26,54 +26,38 @@ priv fn gathered_from(base: str, map: SkyMap, choice: SourceChoice, is_offline: 
     }
 }
 
-priv fn all_words(base: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    let asked: Vec<str> = []
-    for name in files_in(base) {
-        if name.starts_with("asked-") { asked.push(std.sys.Fs.read("$base/$name")?.to_str()?) }
-    }
-    asked
-}
+priv fn gavo_calls() -> u64 needs { Sky } { calls() - pieces_asked().len() }
 
-priv fn times_in(text: str, part: str) -> u64 { text.split(part).len() - 1 }
-
-priv fn gavo_calls(base: str) -> u64 needs { std.sys.Fs } {
-    let read = try std.sys.Fs.read("$base/gavo")
-    match read {
-        .Ok(bytes) => bytes.len(),
-        .Err(_) => 0,
-    }
-}
-
-priv fn clear_marks(base: str) needs { std.sys.Fs } {
-    for name in files_in(base) {
-        if name == "calls" || name == "gavo" || name == "stuck" || name == "pieces" || name.starts_with("asked-") { std.sys.Fs.remove("$base/$name") catch { std.sys.IoError { .. } => continue } }
-    }
+priv fn clear_marks(base: str) needs { std.sys.Fs, Sky } {
+    Sky.forget()
     std.sys.Fs.remove_tree("$base/cache") catch { std.sys.IoError { .. } => return }
 }
 
-priv fn index_requests(base: str) -> u64 needs { std.sys.Fs } {
+priv fn mirror_answer(base: str, move when: When, move act: Act) -> Config needs { Sky } { mirror_service(Script { base: base.clone(), rules: [Rule { host: MIRROR, when, act }] }) }
+
+priv fn index_requests() -> u64 needs { Sky } {
     let count: u64 = 0
-    for one in pieces_asked(base) {
+    for one in pieces_asked() {
         if one.ends_with(" index.bin") { count += 1 }
     }
     count
 }
 
 test "a mirror gives the picture of the same local catalogue, and the next run needs no network" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
         let _ = write_scene(base, Shot {})?
         let site = site_in(base, Shot {})?
         std.sys.Fs.remove_tree("$base/cache")?
-        let config = mirror_service(base, "")?
-        assert answer_with(made_words(base, ["-o", "$base/local.fits", "--gaia-catalog", "$base/site"]), config)?.code == 0 && calls_to(base) == 0
+        let config = mirror_service(Script { base: base.clone() })
+        assert answer_with(made_words(base, ["-o", "$base/local.fits", "--gaia-catalog", "$base/site"]), config)?.code == 0 && calls() == 0
         let answer = answer_with(made_words(base, ["-o", "$base/out.fits", "--json", "-", "--gaia-mirror", "$MADE_MIRROR//"]), config)?
-        assert answer.code == 0 && calls_to(base) == 2 && gavo_calls(base) == 0
+        assert answer.code == 0 && calls() == 3 && gavo_calls() == 0
         assert std.sys.Fs.read("$base/out.fits")? == std.sys.Fs.read("$base/local.fits")?
         let shard = "shards/${shard_name(shard_of(site.tiles[0]))}"
-        assert pieces_asked(base).len() == 3 && pieces_asked(base)[0] == "0-442463 index.bin" && pieces_asked(base)[1] == "0-1023 $shard" && pieces_asked(base)[2] == "1024-30423 $shard"
+        assert pieces_asked().len() == 3 && pieces_asked()[0] == "0-442463 index.bin" && pieces_asked()[1] == "0-1023 $shard" && pieces_asked()[2] == "1024-30423 $shard"
         let gaia = report_in(answer.out)?.get("gaia")?
         assert gaia.get("source")?.as_str() == Option.Some("gaia-xp-mirror") && gaia.get("catalogue")?.as_str() == Option.Some(MADE_CATALOGUE) && number_at(gaia, "requests")? == 3.0
         assert number_at(gaia, "bytesFetched")? == 442_464.0 + 1024.0 + 150.0 * 196.0 && number_at(gaia.get("grid")?, "points")? == 172.0
@@ -82,33 +66,32 @@ test "a mirror gives the picture of the same local catalogue, and the next run n
         assert files_in("$base/cache") == ["v2"] && files_in(place) == ["L5", "head.bin", "index.bin"] && std.path.file_name(place)?.len() == 16
         assert files_in("$place/L5") == [block_name(site.tiles[0], band_at(0, own))] && block_name(7, band_at(2, own)) == "00007-g15.bin"
         let again = answer_with(made_words(base, ["-o", "$base/again.fits", "--offline", "--gaia-mirror", MADE_MIRROR]), config)?
-        assert again.code == 0 && calls_to(base) == 2 && again.out.contains("spectra    stars.example, from the star cache")
+        assert again.code == 0 && calls() == 3 && again.out.contains("spectra    stars.example, from the star cache")
         assert std.sys.Fs.read("$base/again.fits")? == std.sys.Fs.read("$base/local.fits")?
-        assert answer_with(made_words(base, ["-o", "$base/third.fits", "--gaia-mirror", MADE_MIRROR, "--gaia-source", "mirror"]), config)?.code == 0 && calls_to(base) == 2
+        assert answer_with(made_words(base, ["-o", "$base/third.fits", "--gaia-mirror", MADE_MIRROR, "--gaia-source", "mirror"]), config)?.code == 0 && calls() == 3
     }
 }
 
-test "several pieces go out in one curl run, each with all the limits" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+test "every piece is a request of its own, with all the limits" {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
         let site = site_in(base, long_shot())?
         assert site.tiles.len() > 3
-        let config = Config { target_stars: 10, join_gap_bytes: 0, ..mirror_service(base, "")? }
+        let config = Config { target_stars: 10, join_gap_bytes: 0, ..mirror_service(Script { base: base.clone() }) }
         let haul = gathered_from(base, site.map, .Auto, false, config)?
-        assert haul.provider == .Mirror && haul.list.stars.len() == 150 && calls_to(base) == 2 && haul.grid == XP_GRID
-        let blocks = pieces_asked(base).len() - 2
-        assert blocks > 3 && haul.requests == blocks + 2 && haul.fetched == blocks
-        for words in all_words(base)? {
-            let pieces = times_in(words, "\n--url\n")
-            assert words.starts_with("-q\n--fail-early\n") && (pieces == 2 || pieces == blocks) && times_in(words, "\n--next\n") == pieces - 1
-            for limit in ["\n--proto\n=https\n", "\n--max-redirs\n0\n", "\n--max-filesize\n", "\n--connect-timeout\n10\n", "\n--max-time\n20\n", "\n--tlsv1.2\n", "\n--globoff\n", "\n--fail\n", "\n--range\n", "\n--user-agent\nbfits/1.2\n"] { assert times_in(words, limit) == pieces }
-            for banned in ["\n-L\n", "\n--location", "\n-k\n", "\n--insecure", "\n-H\n", "\n--header", "\n--referer", "\n--cookie", "\n--user\n", "\n-x\n", base.clone()] { assert !words.contains(banned) }
+        assert haul.provider == .Mirror && haul.list.stars.len() == 150 && haul.grid == XP_GRID
+        let blocks = pieces_asked().len() - 2
+        assert blocks > 3 && calls() == blocks + 2 && haul.requests == blocks + 2 && haul.fetched == blocks
+        for request in Sky.requests() {
+            let (first, last) = range_of(request)
+            assert request.method == .Get && request.url.starts_with("$MADE_MIRROR/") && request.body.is_empty() && header_names(request) == ["Range", "User-Agent"] && request.headers.get("User-Agent") == Option.Some("bfits/1.2")
+            assert request.max_response_bytes == last - first + 1 && request.timeout.connect_ms == 10_000 && request.timeout.total_ms <= 20_000 && request.timeout.idle_ms == request.timeout.total_ms && request.timeout.headers_ms == request.timeout.total_ms
         }
         let batched = Config { gaia_mirror_pieces: 2, ..config.clone() }
         clear_marks(base)
-        assert gathered_from(base, site.map, .Auto, false, batched)?.list.stars.len() == 150 && calls_to(base) == 1 + (blocks + 1) / 2
+        assert gathered_from(base, site.map, .Auto, false, batched)?.list.stars.len() == 150 && calls() == blocks + 2
         clear_marks(base)
         let joined = gathered_from(base, site.map, .Auto, false, Config { join_gap_bytes: 262_144, ..config })?
         assert joined.fetched == blocks && joined.requests < blocks + 2
@@ -117,74 +100,79 @@ test "several pieces go out in one curl run, each with all the limits" {
 }
 
 test "every wrong answer of a mirror leads to GAVO, and good pieces before it are kept" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
         let site = site_in(base, long_shot())?
-        for case in [
-            ("cat \"$$f\"; reply 200 application/octet-stream ''; exit 63", "status 200, not with a part of the file", 2u64),
-            ("tail -c +5 \"$$f\" | head -c $$((b - a + 1)); reply 206 application/octet-stream '' 'bytes 4-999/99999'", "another part of the file", 2),
-            ("printf abc; reply 206 application/octet-stream '' \"bytes $$a-$$b/$$(wc -c < \"$$f\" | tr -d ' ')\"; exit 0", "another part of the file", 2),
-            ("printf abc; reply 206 application/octet-stream '' \"bytes $$a-$$b/$$(wc -c < \"$$f\" | tr -d ' ')\"; exit 18", "curl error 18", 4),
-            ("head -c $$((b - a + 1)) \"$$f\"; reply 206 application/octet-stream '' \"bytes $$a-$$b/77\"", "another size", 4),
-            ("reply 416 text/html ''; exit 22", "shorter file", 4),
-            ("reply 404 text/html ''; exit 22", "status 404", 2),
-            ("reply 302 text/html ''", "status 302", 2),
-            ("reply 429 text/html ''; exit 22", "status 429", 4),
-            ("reply 429 text/html 60; exit 22", "no time left", 2),
-            ("reply 503 text/html ''; exit 22", "status 503", 4),
-            ("reply 000 '' ''; exit 28", "took too long", 4),
-            ("exit 60", "certificate", 2),
-        ] {
-            let config = Config { target_stars: 10, join_gap_bytes: 0, ..mirror_service(base, "extra() { late || return 1; ${case.0}; }")? }
+        let cases: Vec<(Act, str, u64)> = [
+            (.Say(reply(200, "application/octet-stream", "")), "status 200, not with a part of the file", 5),
+            (.Say(reply_with(206, [("Content-Range", "bytes 4-999/99999")], [])), "another part of the file", 5),
+            (.Say(reply(206, "application/octet-stream", "")), "another part of the file", 5),
+            (.ShortPart, "another part of the file", 5),
+            (.LongPart, "another part of the file", 5),
+            (.BrokenOff, "can't be reached, or the connection broke (cut off)", 7),
+            (.OtherTotal, "another size", 8),
+            (.Say(reply(416, "text/html", "")), "shorter file", 8),
+            (.Say(reply(404, "text/html", "")), "status 404", 5),
+            (.Say(reply(302, "text/html", "")), "status 302", 5),
+            (.Say(reply(429, "text/html", "")), "status 429", 7),
+            (.Say(reply(429, "text/html", "60")), "no time left", 5),
+            (.Say(reply(503, "text/html", "")), "status 503", 7),
+            (.Say(too_slow()), "took too long", 7),
+            (.Say(distrusted()), "certificate", 5),
+        ]
+        for case in cases {
+            let config = Config { target_stars: 10, join_gap_bytes: 0, ..mirror_answer(base, .LateFrom(2), case.0.clone()) }
             let haul = gathered_from(base, site.map, .Auto, false, config)?
-            assert haul.provider == .Gavo && haul.list.stars.len() == 150 && gavo_calls(base) == 1 && haul.failed == [Provider.Mirror]
+            assert haul.provider == .Gavo && haul.list.stars.len() == 150 && gavo_calls() == 1 && haul.failed == [Provider.Mirror]
             assert (haul.fallback_reason ?? "").contains(case.1)
-            assert calls_to(base) == case.2 + 1
+            assert calls() == case.2
             assert files_in(block_folder("$base/cache", config)).len() == 1
-            std.sys.Fs.remove("$base/stuck")?
-            let healthy = Config { target_stars: 10, join_gap_bytes: 0, ..mirror_service(base, "")? }
-            let before = pieces_asked(base).len()
+            Sky.forget()
+            let healthy = Config { target_stars: 10, join_gap_bytes: 0, ..mirror_service(Script { base: base.clone() }) }
             let next = gathered_from(base, site.map, .Mirror, false, healthy)?
-            assert next.provider == .Mirror && next.from_cache == 1 && pieces_asked(base).len() - before == next.fetched
+            assert next.provider == .Mirror && next.from_cache == 1 && pieces_asked().len() == next.fetched
             clear_marks(base)
         }
-        let config = Config { target_stars: 10, ..mirror_service(base, "extra() { case \"$$u\" in *index.bin) cat \"$$f\" | tr 'X' 'Y'; reply 206 application/octet-stream '' \"bytes $$a-$$b/442464\"; return 0;; esac; return 1; }")? }
+        let index = std.sys.Fs.read("$base/site/index.bin")?
+        index[7] = 'Y'
+        std.sys.Fs.write("$base/site/index.bin", index)?
+        let config = Config { target_stars: 10, ..mirror_service(Script { base: base.clone() }) }
         let haul = gathered_from(base, site.map, .Auto, false, config)?
         assert haul.provider == .Gavo && (haul.fallback_reason ?? "").contains("the reply of stars.example can't be used") && !files_in("$base/cache").contains("v2")
     }
 }
 
 test "a broken connection goes on with the pieces that are missing" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
         let site = site_in(base, long_shot())?
-        let config = Config { target_stars: 10, join_gap_bytes: 0, ..mirror_service(base, "extra() { [ $$call = 2 ] && [ $$n = 3 ] || return 1; printf abc; reply 206 application/octet-stream '' \"bytes $$a-$$b/$$(wc -c < \"$$f\" | tr -d ' ')\"; exit 56; }")? }
+        let config = Config { target_stars: 10, join_gap_bytes: 0, ..mirror_answer(base, .LateIs(3), .BrokenOff) }
         let haul = gathered_from(base, site.map, .Mirror, false, config)?
-        let asked = pieces_asked(base)
-        assert haul.list.stars.len() == 150 && calls_to(base) == 3 && asked[4] == asked[5] && asked.len() == haul.fetched + 3 && haul.requests == asked.len()
+        let asked = pieces_asked()
+        assert haul.list.stars.len() == 150 && calls() == asked.len() && asked[4] == asked[5] && asked.len() == haul.fetched + 3 && haul.requests == asked.len()
     }
 }
 
 test "a mirror that changed gets its index read once more, and one that stays wrong is left" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
         let site = site_in(base, Shot {})?
-        let config = Config { target_stars: 10, ..mirror_service(base, "")? }
-        assert gathered_from(base, site.map, .Auto, false, config)?.provider == .Mirror && index_requests(base) == 1
+        let config = Config { target_stars: 10, ..mirror_service(Script { base: base.clone() }) }
+        assert gathered_from(base, site.map, .Auto, false, config)?.provider == .Mirror && index_requests() == 1
         let changed: Vec<MadeStar> = []
         for star in site.stars { changed.push(MadeStar { flux: made_flux(0.4, 1.0), ..star.clone() }) }
         write_catalog("$base/site", MadeCatalog { tiles: site.tiles.clone(), stars: changed, name: "second" })?
         let kept = gathered_from(base, site.map, .Auto, false, config)?
-        assert kept.catalogue == Option.Some(MADE_CATALOGUE) && index_requests(base) == 1
+        assert kept.catalogue == Option.Some(MADE_CATALOGUE) && index_requests() == 1
         std.sys.Fs.remove_tree(block_folder("$base/cache", config))?
         let fresh = gathered_from(base, site.map, .Auto, false, config)?
-        assert fresh.provider == .Mirror && fresh.catalogue == Option.Some("second") && index_requests(base) == 2 && fresh.list.stars.len() == 150
+        assert fresh.provider == .Mirror && fresh.catalogue == Option.Some("second") && index_requests() == 2 && fresh.list.stars.len() == 150
         assert gathered_from(base, site.map, .Auto, true, config)?.catalogue == Option.Some("second")
 
         clear_marks(base)
@@ -193,18 +181,18 @@ test "a mirror that changed gets its index read once more, and one that stays wr
         file[2000] = file[2000] ^ 1
         std.sys.Fs.write(shard, file)?
         let failed = gathered_from(base, site.map, .Auto, false, config)?
-        assert failed.provider == .Gavo && index_requests(base) == 2 && (failed.fallback_reason ?? "").contains("wrong checksum")
+        assert failed.provider == .Gavo && index_requests() == 2 && (failed.fallback_reason ?? "").contains("wrong checksum")
         assert !files_in(mirror_folder("$base/cache", config)).contains("L5")
     }
 }
 
 test "damaged mirror tiles in the cache count as missing and are replaced" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
         let site = site_in(base, Shot {})?
-        let config = Config { target_stars: 10, ..mirror_service(base, "")? }
+        let config = Config { target_stars: 10, ..mirror_service(Script { base: base.clone() }) }
         let _ = gathered_from(base, site.map, .Mirror, false, config)?
         let path = "${block_folder("$base/cache", config)}/${block_name(site.tiles[0], band_at(0, config))}"
         let good = std.sys.Fs.read(path)?
@@ -213,85 +201,87 @@ test "damaged mirror tiles in the cache count as missing and are replaced" {
         for bad in [flipped, good[0..good.len() - 196].to_vec(), Vec.new<u8>()] {
             std.sys.Fs.write(path, bad)?
             assert (try gathered_from(base, site.map, .Mirror, true, config)) is .Err(NetworkFault { reason }) && reason.contains("1 of 1 sky tiles are not in the star cache")
-            let before = pieces_asked(base).len()
+            let before = pieces_asked().len()
             assert gathered_from(base, site.map, .Mirror, false, config)?.fetched == 1 && std.sys.Fs.read(path)? == good
-            assert index_requests(base) == 1 && pieces_asked(base).len() == before + 1
+            assert index_requests() == 1 && pieces_asked().len() == before + 1
         }
     }
 }
 
 test "sources are asked in their order, and a chosen one is asked alone" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
         let _ = write_scene(base, Shot {})?
         let _ = site_in(base, Shot {})?
-        let down = Config { target_stars: 10, ..mirror_service(base, "extra() { exit 7; }")? }
+        let down = Config { target_stars: 10, ..mirror_answer(base, .Always, .Say(unreachable())) }
         let words = made_words(base, ["-o", "$base/out.fits", "--overwrite", "--json", "$base/out.json", "--gaia-mirror", MADE_MIRROR])
         let cached = answer_with(words, down)?
-        assert cached.code == 0 && calls_to(base) == 3 && gavo_calls(base) == 0
+        assert cached.code == 0 && calls() == 3 && gavo_calls() == 0
         assert cached.err.contains("the star spectra came from dc.g-vo.org, because stars.example can't be reached") && report_in(std.sys.Fs.read_text("$base/out.json")?)?.get("gaia")?.get("source")?.as_str() == Option.Some("gavo-gdr3spec")
         let only = words.clone()
         for word in ["--gaia-source", "mirror"] { only.push(word.clone()) }
         let alone = answer_with(only, down)?
-        assert alone.code == 1 && alone.err.contains("curl error 7") && gavo_calls(base) == 0
-        let up = Config { target_stars: 10, ..mirror_service(base, "")? }
+        assert alone.code == 1 && alone.err.contains("stars.example can't be reached") && gavo_calls() == 0
+        let up = Config { target_stars: 10, ..mirror_service(Script { base: base.clone() }) }
         for case in [("auto", "stars.example\n"), ("mirror", "stars.example, from the star cache\n"), ("gavo", "dc.g-vo.org, from the star cache\n")] {
             let asked = words.clone()
             for word in ["--gaia-source", case.0.clone()] { asked.push(word.clone()) }
             assert answer_with(asked, up)?.out.contains("spectra    ${case.1}")
         }
-        let before = calls_to(base)
+        let before = calls()
         let near = words.clone()
         for word in ["--gaia-catalog", "$base/site"] { near.push(word.clone()) }
-        assert answer_with(near, up)?.out.contains("from the local catalogue") && calls_to(base) == before
+        assert answer_with(near, up)?.out.contains("from the local catalogue") && calls() == before
     }
 }
 
 test "sky that a mirror lacks comes from GAVO" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
         let site = site_in(base, Shot {})?
         write_catalog("$base/site", MadeCatalog { tiles: [3], stars: [] })?
-        let config = Config { target_stars: 10, ..mirror_service(base, "")? }
+        let config = Config { target_stars: 10, ..mirror_service(Script { base: base.clone() }) }
         let haul = gathered_from(base, site.map, .Auto, false, config)?
-        assert haul.provider == .Gavo && (haul.fallback_reason ?? "") == "1 of 1 sky tiles are not in the star catalogue of stars.example" && index_requests(base) == 1
+        assert haul.provider == .Gavo && (haul.fallback_reason ?? "") == "1 of 1 sky tiles are not in the star catalogue of stars.example" && index_requests() == 1
     }
 }
 
 test "a mirror gets 20 seconds, and never waits past them" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
         let site = site_in(base, Shot {})?
-        for case in [("30", 0u64, 1u64), ("8", 16, 3), ("12", 12, 2)] {
-            let config = Config { target_stars: 10, ..mirror_service(base, "extra() { reply 503 text/html ${case.0}; exit 22; }")? }
+        let cases: Vec<(str, u64, u64)> = [("30", 0, 1), ("8", 16, 3), ("12", 12, 2)]
+        for case in cases {
+            let config = Config { target_stars: 10, ..mirror_answer(base, .Always, .Say(reply(503, "text/html", case.0.clone()))) }
             provide { std.sys.Clock.Test } {
                 let before = std.sys.Clock.now()
                 assert gathered_from(base, site.map, .Auto, false, config)?.provider == .Gavo
-                assert (std.sys.Clock.now() - before) / 1_000_000_000 == case.1 && calls_to(base) == case.2 + 1
+                assert (std.sys.Clock.now() - before) / 1_000_000_000 == case.1 && calls() == case.2 + 1
             }
             clear_marks(base)
         }
-        let brief = Config { target_stars: 10, network_seconds: 30, ..mirror_service(base, "")? }
+        let brief = Config { target_stars: 10, network_seconds: 30, ..mirror_service(Script { base: base.clone() }) }
         let _ = gathered_from(base, site.map, .Auto, false, brief)?
-        for words in all_words(base)? { assert words.contains("\n--max-time\n15\n") }
+        assert !pieces_asked().is_empty()
+        for request in Sky.requests() { assert request.timeout.total_ms > 10_000 && request.timeout.total_ms <= 15_000 }
     }
 }
 
 test "the input is safe in the place of mirror tiles, and old leftovers there go" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
         let _ = write_scene(base, Shot {})?
         let site = site_in(base, Shot {})?
         std.sys.Fs.remove_tree("$base/cache")?
-        let config = Config { stale_temporary_hours: -1, ..mirror_service(base, "")? }
+        let config = Config { stale_temporary_hours: -1, ..mirror_service(Script { base: base.clone() }) }
         let place = mirror_folder("$base/cache", config)
         std.sys.Fs.make_dir_all("$place/L5")?
         let picture = std.sys.Fs.read("$base/in.fits")?
@@ -300,7 +290,7 @@ test "the input is safe in the place of mirror tiles, and old leftovers there go
         for name in ["index.bin", "head.bin", "L5/$block"] {
             std.sys.Fs.link_os(std.path.OsPath.from_str("$base/in.fits"), std.path.OsPath.from_str("$place/$name"))?
             let answer = answer_with(words, config)?
-            assert answer.code == 2 && answer.err.contains("is where the star cache keeps its own files") && calls_to(base) == 0
+            assert answer.code == 2 && answer.err.contains("is where the star cache keeps its own files") && calls() == 0
             std.sys.Fs.remove("$place/$name")?
         }
         for name in [".index.bin.blood-tmp-1-2", ".mine.bin.blood-tmp-1-2", "L5/.$block.blood-tmp-1-2", "L5/.00001-g14.bin.blood-tmp-9", "L5/.notes.blood-tmp-1"] { std.sys.Fs.write("$place/$name", std.bytes.of_str("left"))? }

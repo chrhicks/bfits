@@ -23,7 +23,7 @@ priv fn vignette(i: u64) -> f64 {
 }
 
 test "hot, cold and dead pixels are repaired, in corners, pairs and on patch seams" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let bad: [(u64, u64); 9] = [(0, 0), (99, 0), (0, 149), (99, 149), (40, 63), (42, 63), (41, 64), (40, 65), (17, 90)]
@@ -49,7 +49,7 @@ test "hot, cold and dead pixels are repaired, in corners, pairs and on patch sea
 }
 
 test "a flat removes vignetting and flicker and leaves the sky's colour alone" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let panel: [f64; 3] = [19500.0, 30000.0, 17400.0]
@@ -92,7 +92,7 @@ test "a flat removes vignetting and flicker and leaves the sky's colour alone" {
 }
 
 test "dark-flat subtraction is exact and a dead flat pixel is repaired" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let shape: Vec<f64> = [if p % 7 == 0 { 0.5 } else { 1.0 } for p in 0..WIDTH * HEIGHT]
@@ -109,7 +109,7 @@ test "dark-flat subtraction is exact and a dead flat pixel is repaired" {
 }
 
 test "masters do not depend on the number of threads" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let darks: Vec<str> = []
@@ -126,7 +126,7 @@ test "masters do not depend on the number of threads" {
 }
 
 test "a dense hot-pixel map is exact and takes no more memory than an empty one" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let light = bfits.night.write(dir, "light.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, bfits.night.even(WIDTH, HEIGHT, 700.0))?
@@ -159,7 +159,7 @@ priv fn grainy(levels: Vec<f64>, seed: u64) -> Vec<f64> {
 }
 
 test "amplifier glow is not hot pixels, and hot and dead pixels inside it still are" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let bad: [(u64, u64); 8] = [(99, 75), (98, 77), (90, 80), (91, 80), (0, 0), (50, 10), (99, 149), (70, 63)]
@@ -194,7 +194,7 @@ priv fn written_floats(path: str, kind: str, exposure: f64, levels: Vec<f64>) ne
 }
 
 test "float masters, in camera levels or from 0 to 1, calibrate like 16-bit ones" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let dark = [500.0 + (p % 7).to_f64() for p in 0..WIDTH * HEIGHT]
@@ -218,7 +218,7 @@ test "float masters, in camera levels or from 0 to 1, calibrate like 16-bit ones
 }
 
 test "without darks the bias comes off the lights as well, with darks it does not" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let light = bfits.night.write(dir, "light.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, [2000.0 + 600.0 * vignette(p) for p in 0..WIDTH * HEIGHT])?
