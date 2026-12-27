@@ -1,10 +1,7 @@
 namespace bfits_bg
 
-const SIDECAR_ENDINGS: [str; 3] = [".json", ".stats.json", ".png"]
-
 pub struct OutputPlace {
     label: str
-    standing: str
     path: str
     file: Option<std.sys.FileId>
     exists: bool
@@ -21,7 +18,6 @@ pub fn guard_paths(options: Background) -> OutputPlaces needs { std.sys.Fs } fai
     let input = path_text("the input", options.input)?
     let input_path = std.path.resolve(input)?
     let input_file = std.sys.Fs.stat_follow_os(options.input)?.file_id()
-    let sidecars = sidecars_of([standing_path(input)?, input_path.clone()])?
     let result = place_for("--out", options.out)?
     let preview = optional_place("--preview", options.preview)?
     let model = optional_place("--model", options.model)?
@@ -33,9 +29,6 @@ pub fn guard_paths(options: Background) -> OutputPlaces needs { std.sys.Fs } fai
     for i in 0..places.len() {
         let place = places[i]
         if place.path == input_path || same_file(place.file, input_file) { fail Refusal { reason: "${place.label} is the input file. The input is never replaced" } }
-        for sidecar in sidecars {
-            if sidecar.path == place.standing || sidecar.path == place.path || same_file(sidecar.file, place.file) { fail Refusal { reason: "${place.label} is a ${sidecar.ending} file beside the input. Those belong to the input and are never written" } }
-        }
         for j in 0..i {
             if places[j].path == place.path || same_file(places[j].file, place.file) { fail Refusal { reason: "${places[j].label} and ${place.label} are the same file" } }
         }
@@ -44,28 +37,6 @@ pub fn guard_paths(options: Background) -> OutputPlaces needs { std.sys.Fs } fai
         if place.exists && !options.overwrite { fail Refusal { reason: "the ${place.label} file already exists. Add --overwrite to replace it" } }
     }
     OutputPlaces { result, preview, model, report }
-}
-
-struct Sidecar {
-    ending: str
-    path: str
-    file: Option<std.sys.FileId>
-}
-
-priv fn sidecars_of(inputs: Vec<str>) -> Vec<Sidecar> needs { std.sys.Fs } fails { Refusal } {
-    let sidecars: Vec<Sidecar> = []
-    for input in inputs {
-        for ending in SIDECAR_ENDINGS {
-            let path = "$input$ending"
-            let entry = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
-            let file = match entry {
-                .Ok(found) => found.file_id(),
-                .Err(e) => if e.kind is .NotFound { Option<std.sys.FileId>.None } else { fail Refusal { reason: "the $ending file beside the input can't be checked: ${io_reason(e.kind)}" } },
-            }
-            sidecars.push(Sidecar { ending: ending.clone(), path, file })
-        }
-    }
-    sidecars
 }
 
 priv fn standing_path(text: str) -> str needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
@@ -107,7 +78,7 @@ priv fn existing_place(label: str, path: std.path.OsPath, text: str) -> OutputPl
     let target = try std.sys.Fs.stat_follow_os(path)
     let .Ok(found) = target else { fail Refusal { reason: "$label is a link that points to nothing" } }
     if !(found.kind is .File) { fail Refusal { reason: "$label exists and is not a plain file" } }
-    OutputPlace { label: label.clone(), standing: standing_path(text)?, path: std.path.resolve(text)?, file: found.file_id(), exists: true }
+    OutputPlace { label: label.clone(), path: std.path.resolve(text)?, file: found.file_id(), exists: true }
 }
 
 priv fn new_place(label: str, text: str) -> OutputPlace needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
@@ -115,8 +86,7 @@ priv fn new_place(label: str, text: str) -> OutputPlace needs { std.sys.Fs } fai
     let parent = if given_parent.is_empty() { "." } else { given_parent }
     let folder = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(parent))
     if !(folder is .Ok(found) && found.kind is .Dir) { fail Refusal { reason: "the folder for $label does not exist" } }
-    let standing = standing_path(text)?
-    OutputPlace { label: label.clone(), standing: standing.clone(), path: standing, file: .None, exists: false }
+    OutputPlace { label: label.clone(), path: standing_path(text)?, file: .None, exists: false }
 }
 
 pub fn io_reason(kind: std.sys.IoKind) -> str {

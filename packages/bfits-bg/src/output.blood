@@ -1,7 +1,7 @@
 namespace bfits_bg
 
 pub const PROGRAM_NAME: str = "bfits"
-pub const PROGRAM_VERSION: str = "1.0.1"
+pub const PROGRAM_VERSION: str = "1.1.0"
 
 pub fn number_text(value: f64) -> str {
     let text = ""
@@ -31,16 +31,19 @@ priv fn begin_image(width: u64, height: u64, frame: Frame) -> HeaderWriter {
     out
 }
 
-pub fn result_header(cards: [Card], metadata: Metadata, frame: Frame, analysis: Analysis, config: Config) -> std.bytes.Bytes {
+pub struct Source {
+    head: Vec<u8>
+    cards: Vec<Card>
+    metadata: Metadata
+    excluded: Vec<str>
+}
+
+pub fn result_header(source: Source, frame: Frame, analysis: Analysis, config: Config) -> std.bytes.Bytes {
     let out = begin_image(frame.width, frame.height, frame)
-    for card in metadata.cards {
-        match card.value {
-            .Number(text) => out.number(card.name, if card.name == "PEDESTAL" { lifted_pedestal(cards, text, analysis.levels.lift) } else { text.clone() }),
-            .Text(text) => out.text(card.name, text),
-            _ => {},
-        }
-    }
     out.text("PROGRAM", "$PROGRAM_NAME $PROGRAM_VERSION")
+    out.cards(source.metadata.position)
+    if analysis.levels.lift != 0.0 && !source.excluded.contains("PEDESTAL") && find_card(source.cards, "PEDESTAL") is .Some(at) && source.cards[at].value is .Number(text) { out.number("PEDESTAL", lifted_pedestal(source.cards, text, analysis.levels.lift)) }
+    out.kept(source.head, source.metadata, source.excluded)
     out.history(settings_text(config))
     if frame.planes > 1 { out.history("sky level ${analysis.levels.policy.name()}") }
     for c in 0..analysis.channels.len() {

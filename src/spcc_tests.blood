@@ -36,7 +36,7 @@ test "a made-up stack gets its colours back, the same for every thread count" {
         assert first == std.sys.Fs.read("$root/4.fits")? && first == std.sys.Fs.read("$root/8.fits")?
         assert std.sys.Fs.read("$root/1.png")? == std.sys.Fs.read("$root/8.png")?
         let report = bfits_spcc.report_in(std.sys.Fs.read_text("$root/8.json")?)?
-        assert report.get("version")?.as_str() == Option.Some("1.0.1") && report.get("program")?.as_str() == Option.Some("bfits")
+        assert report.get("version")?.as_str() == Option.Some("1.1.0") && report.get("program")?.as_str() == Option.Some("bfits")
         let gains = bfits_spcc.numbers_at(report, "gains")?
         for plane in 0u64..3 { assert (gains[plane] / bfits_spcc.MADE_GAINS[plane] - 1.0).abs() < 0.005 }
         assert say(root, "$ASKED --out @plain.fits --no-bg-neutralize")?.code == 0
@@ -74,17 +74,19 @@ test "both ways of writing two narrow bands give one picture" {
     }
 }
 
-test "the input and its side files are never replaced" {
+test "the input is never replaced, and the names beside it are free" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.r#test.TempDir.with_prefix("bfits-spcc")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let root = folder.path().clone()
         let _ = bfits_spcc.write_scene(root, bfits_spcc.Shot {})?
         let before = std.sys.Fs.read("$root/in.fits")?
-        for ending in ["--out @in.fits", "--out @in.fits.json", "--out @out.fits --json @in.fits.stats.json", "--out @out.fits --preview @in.fits.png", "--out @cache/out.fits", "--out @out.fits --json @out.fits"] { assert say(root, "$ASKED $ending --overwrite")?.code == 2 }
+        for ending in ["--out @in.fits", "--out @out.fits --json @in.fits", "--out @cache/out.fits", "--out @out.fits --json @out.fits"] { assert say(root, "$ASKED $ending --overwrite")?.code == 2 }
         assert std.sys.Fs.read("$root/in.fits")? == before
         assert bfits_spcc.files_in(root) == ["cache", "curves", "in.fits"]
         assert say(root, "@in.fits --out @out.fits")?.code == 2 && say(root, "--threads x")?.code == 2
+        assert say(root, "$ASKED --out @out.fits --json @in.fits.stats.json --preview @in.fits.png")?.code == 0
+        assert bfits_spcc.files_in(root) == ["cache", "curves", "in.fits", "in.fits.png", "in.fits.stats.json", "out.fits"] && std.sys.Fs.read("$root/in.fits")? == before
     }
 }
 

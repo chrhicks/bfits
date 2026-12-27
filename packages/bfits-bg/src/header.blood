@@ -256,6 +256,18 @@ pub fn HeaderWriter.history(mut out: HeaderWriter, text: str) {
     pad_to(mut out.bytes, start + CARD_BYTES)
 }
 
+pub fn HeaderWriter.cards(mut out: HeaderWriter, cards: [Card]) {
+    for card in cards {
+        match card.value {
+            .Number(text) => out.number(card.name, text),
+            .Text(text) => out.text(card.name, text),
+            _ => {},
+        }
+    }
+}
+
+pub fn HeaderWriter.copied(mut out: HeaderWriter, head: [u8], excluded: [str], is_left_out: (str) -> bool) { bfits_fits.push_kept_cards(head, excluded, mut out.bytes, is_left_out) }
+
 pub fn HeaderWriter.finish(move out: HeaderWriter) -> std.bytes.Bytes {
     let start = out.bytes.len()
     out.bytes.push_str("END")

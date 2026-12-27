@@ -9,6 +9,7 @@ struct Choices {
     scaling: bfits.normal.Scaling
     range: bfits.picture.Range
     max_rms: f64
+    excluded: Vec<str>
 }
 
 struct Outcome {
@@ -82,6 +83,7 @@ priv fn choices(args: bfits.Stack) -> Choices fails { cli.Usage } {
             _ => fail cli.refuse("--output-norm must be fixed or minmax"),
         },
         max_rms: bfits.options.above_zero("--max-rms", args.max_rms)?,
+        excluded: bfits.options.excluded_cards(args.exclude_header)?,
     }
 }
 
@@ -141,7 +143,7 @@ priv fn produce(args: bfits.Stack, choices: Choices, mut watch: bfits.timing.Wat
     let bottom_up = night.header.bottom_up
     let finish = bfits.picture.finish(mut done.stack.planes, done.stack.uncovered, choices.range, args.rgb_equal, plan.workers)
     watch.lap("finish")
-    let facts = facts(night, done.used, done.reference_index, finish)
+    let facts = facts(night, done.used, done.reference_index, finish, choices.excluded)
     bfits.fits_out.write(args.out, facts, done.stack.planes, bottom_up)?
     watch.lap("write")
     if args.preview is .Some(path) {
@@ -268,7 +270,7 @@ priv fn calibration(night: bfits.sets.Night, masters: bfits.cal.Masters) -> bfit
     }
 }
 
-priv fn facts(night: bfits.sets.Night, used: Vec<u64>, reference: Option<u64>, finish: bfits.picture.Finish) -> bfits.fits_out.Facts {
+priv fn facts(night: bfits.sets.Night, used: Vec<u64>, reference: Option<u64>, finish: bfits.picture.Finish, excluded: [str]) -> bfits.fits_out.Facts {
     let exposures: Vec<f64> = []
     let facts = bfits.fits_out.Facts {
         width: night.header.width,
@@ -279,22 +281,11 @@ priv fn facts(night: bfits.sets.Night, used: Vec<u64>, reference: Option<u64>, f
         live: .None,
         across_binning: .None,
         down_binning: .None,
-        instrument: .None,
-        object: .None,
-        filter: .None,
-        pointing: [],
+        pixel_sizes: [],
+        source: if night.lights[reference ?? used[0]].shot is .Some(shot) { shot.cards.clone() } else { [] },
+        excluded: excluded.to_vec(),
         scale: finish.scale,
         pedestal: finish.pedestal,
-    }
-    if night.lights[used[0]].shot is .Some(shot) {
-        facts.across_binning = shot.labels.across_binning
-        facts.down_binning = shot.labels.down_binning
-        facts.instrument = shot.labels.instrument.clone()
-        facts.object = shot.labels.object.clone()
-        facts.filter = shot.labels.filter.clone()
-    }
-    if reference is .Some(index) {
-        if night.lights[index].shot is .Some(shot) { facts.pointing = shot.labels.pointing.clone() }
     }
     for i in used {
         if night.lights[i].shot is .Some(shot) {

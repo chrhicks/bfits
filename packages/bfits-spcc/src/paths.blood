@@ -1,7 +1,5 @@
 namespace bfits_spcc
 
-const SIDECAR_ENDINGS: [str; 3] = [".json", ".stats.json", ".png"]
-
 pub struct OutputPlace {
     label: str
     standing: str
@@ -33,7 +31,6 @@ pub fn guard_paths(job: Job, options: Spcc, folders: [ProtectedFolder], tiles: [
     let input_path = std.path.resolve(input)?
     let input_file = std.sys.Fs.stat_follow_os(job.input)?.file_id()
     let input_standing = standing_path(input)?
-    let sidecars = sidecars_of([input_standing.clone(), input_path.clone()])?
     let result = place_for("--out", job.out)?
     let is_report_printed = options.json is .Some(path) && path.is_dash()
     let report = if is_report_printed { Option<OutputPlace>.None } else { optional_place("--json", options.json)? }
@@ -45,9 +42,6 @@ pub fn guard_paths(job: Job, options: Spcc, folders: [ProtectedFolder], tiles: [
     for i in 0..places.len() {
         let place = places[i]
         if place.path == input_path || same_file(place.file, input_file) { fail Refusal { reason: "${place.label} is the input file. The input is never replaced" } }
-        for sidecar in sidecars {
-            if sidecar.path == place.standing || sidecar.path == place.path || same_file(sidecar.file, place.file) { fail Refusal { reason: "${place.label} is a ${sidecar.ending} file beside the input. Those belong to the input and are never written" } }
-        }
         for folder in folders {
             if is_within(place, folder.path) { fail Refusal { reason: "${place.label} is inside the ${folder.label}. Results are never written there" } }
         }
@@ -63,7 +57,6 @@ pub fn guard_paths(job: Job, options: Spcc, folders: [ProtectedFolder], tiles: [
     }
     let kept: Vec<KeptFile> = []
     for path in [input_standing, input_path] { kept.push(KeptFile { label: "the input file", path: path.clone(), file: input_file }) }
-    for sidecar in sidecars { kept.push(KeptFile { label: "the ${sidecar.ending} file beside the input", path: sidecar.path.clone(), file: sidecar.file }) }
     for place in places {
         for path in [place.standing.clone(), place.path.clone()] { kept.push(KeptFile { label: "the ${place.label} file", path: path.clone(), file: place.file }) }
     }
@@ -112,29 +105,6 @@ priv fn file_id_at(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
     let entry = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
     let .Ok(found) = entry else { return .None }
     found.file_id()
-}
-
-struct Sidecar {
-    ending: str
-    path: str
-    file: Option<std.sys.FileId>
-}
-
-priv fn sidecars_of(inputs: Vec<str>) -> Vec<Sidecar> needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
-    let sidecars: Vec<Sidecar> = []
-    for input in inputs {
-        for ending in SIDECAR_ENDINGS {
-            let path = "$input$ending"
-            let entry = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
-            let file = match entry {
-                .Ok(found) => found.file_id(),
-                .Err(e) => if e.kind is .NotFound { Option<std.sys.FileId>.None } else { fail Refusal { reason: "the $ending file beside the input can't be checked: ${bfits_bg.io_reason(e.kind)}" } },
-            }
-            if entry is .Ok(_) { sidecars.push(Sidecar { ending: ending.clone(), path: std.path.resolve(path)?, file }) }
-            sidecars.push(Sidecar { ending: ending.clone(), path, file })
-        }
-    }
-    sidecars
 }
 
 priv fn standing_path(text: str) -> str needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {

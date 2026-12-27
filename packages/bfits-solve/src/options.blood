@@ -2,7 +2,7 @@ namespace bfits_solve
 
 /// Find where in the sky a picture points, from its stars alone.
 @derive(cli.Command)
-@cli.Command(name: "bfits-solve", version: "1.0.1")
+@cli.Command(name: "bfits-solve", version: "1.1.0")
 pub struct Solve {
     @cli.Command(positional: true, help: "FITS or .fits.fz picture: 16-bit or 32-bit float, 1 or 3 planes")
     input: std.path.OsPath,
@@ -36,6 +36,8 @@ pub struct Solve {
     hdu: Option<str>,
     @cli.Command(help: "Read the whole picture. If absent, only the part named by TRIMSEC or DATASEC in the header is read", section: "Picture options")
     no_trim: bool,
+    @cli.Command(help: "Leave this header card out of the result, in any case; repeat for more. All other cards are copied, and the cards that describe the pixels always stay", value_name: "CARD", section: "Picture options")
+    exclude_header: Vec<str>,
 }
 
 pub struct Asked {

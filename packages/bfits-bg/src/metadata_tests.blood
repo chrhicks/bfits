@@ -20,116 +20,73 @@ priv fn solution(suffix: str) -> Vec<Card> {
     ]
 }
 
-priv fn has(metadata: Metadata, name: str) -> bool { find_card(metadata.cards, name).is_some() }
-
-test "camera, target and exposure cards stay" {
-    let cards: Vec<Card> = [
-        text_card("INSTRUME", "Example Cam 2600MC"),
-        text_card("OBJECT", "M 42"),
-        text_card("FILTER", "Ha/OIII"),
-        number_card("EXPTIME", "300.0"),
-        number_card("LIVETIME", "7200.0"),
-        number_card("STACKCNT", "24"),
-        number_card("XBINNING", "1"),
-        number_card("YBINNING", "1"),
-        number_card("ADUSCALE", "65535.0"),
-        number_card("PEDESTAL", "0.0"),
-    ]
-    let metadata = kept_metadata(cards)
-    assert metadata.cards.len() == 10
-    assert metadata.notes.is_empty()
-}
-
-test "place, person, time and free text cards go" {
-    let cards: Vec<Card> = [
-        number_card("SITELAT", "33.45"),
-        number_card("SITELONG", "-112.07"),
-        number_card("OBJCTALT", "51.0"),
-        text_card("OBSERVER", "Someone"),
-        text_card("DATE-OBS", "2020-01-01T03:00:00"),
-        text_card("TELESCOP", "Someone's telescope"),
-        text_card("SWCREATE", "Tool"),
-        number_card("MJD-OBS", "58849.1"),
-    ]
-    assert kept_metadata(cards).cards.is_empty()
-}
-
-test "private text leaves every text card, and the note does not repeat it" {
-    for name in TEXT_CARDS {
-        for text in ["33.45N 112.07W", "20200101T123456", "someone@example.org"] {
-            let metadata = kept_metadata([Card { name: name.clone(), value: .Text(text.clone()) }])
-            assert metadata.cards.is_empty() && metadata.notes.len() == 1 && !metadata.notes[0].contains(text)
-        }
-        let kept = kept_metadata([Card { name: name.clone(), value: .Text("M 42") }])
-        assert kept.cards.len() == 1 && kept.notes.is_empty()
-    }
-}
+priv fn has(metadata: Metadata, name: str) -> bool { find_card(metadata.position, name).is_some() }
 
 test "a complete sky position stays, with its axes card first" {
-    let metadata = kept_metadata(solution(""))
-    assert metadata.cards.len() == 11
-    assert metadata.cards[0].name == "WCSAXES"
+    let metadata = kept_metadata(solution(""), [])
+    assert metadata.position.len() == 11
+    assert metadata.position[0].name == "WCSAXES"
     let late = solution("")
     let axes = late.remove(0)?
     late.push(move axes)
-    assert kept_metadata(late).cards[0].name == "WCSAXES"
+    assert kept_metadata(late, []).position[0].name == "WCSAXES"
 }
 
 test "a broken sky position goes as a whole" {
     for missing in ["CTYPE1", "CTYPE2", "CRVAL1", "CRPIX2"] {
         let cards = solution("").filter { card => card.name != missing }
-        let metadata = kept_metadata(cards)
-        assert metadata.cards.is_empty()
+        let metadata = kept_metadata(cards, [])
+        assert metadata.position.is_empty()
         assert metadata.notes.len() == 1
     }
     let mixed = solution("")
     mixed.push(number_card("PC1_1", "1.0"))
-    assert kept_metadata(mixed).cards.is_empty()
+    assert kept_metadata(mixed, []).position.is_empty()
     let singular = solution("").filter { card => !card.name.starts_with("CD") }
     singular.push(number_card("CD1_1", "1.0"))
     singular.push(number_card("CD1_2", "1.0"))
     singular.push(number_card("CD2_1", "1.0"))
     singular.push(number_card("CD2_2", "1.0"))
-    assert kept_metadata(singular).cards.is_empty()
+    assert kept_metadata(singular, []).position.is_empty()
 }
 
 test "distortion stays only as whole groups" {
     let forward = solution("-SIP")
     for card in [("A_ORDER", "2"), ("B_ORDER", "2"), ("A_2_0", "0.00001"), ("B_0_2", "0.00002")] { forward.push(number_card(card.0, card.1)) }
-    let metadata = kept_metadata(forward)
+    let metadata = kept_metadata(forward, [])
     assert has(metadata, "A_2_0") && has(metadata, "B_ORDER")
     forward.push(number_card("AP_ORDER", "2"))
     forward.push(number_card("AP_1_0", "0.00001"))
-    let half_inverse = kept_metadata(forward)
+    let half_inverse = kept_metadata(forward, [])
     assert has(half_inverse, "A_2_0") && !has(half_inverse, "AP_1_0") && !has(half_inverse, "AP_ORDER")
-    assert kept_metadata(solution("-SIP")).cards.is_empty()
+    assert kept_metadata(solution("-SIP"), []).position.is_empty()
     let undeclared = solution("")
     undeclared.push(number_card("A_ORDER", "2"))
     undeclared.push(number_card("A_2_0", "0.00001"))
-    let plain = kept_metadata(undeclared)
-    assert plain.cards.len() == 11 && !has(plain, "A_2_0")
+    let plain = kept_metadata(undeclared, [])
+    assert plain.position.len() == 11 && !has(plain, "A_2_0")
 }
 
-test "text that is private inside a sky card removes the position" {
+test "an unknown sky frame removes the position" {
     let cards = solution("")
-    cards.push(text_card("RADESYS", "someone's frame"))
-    assert kept_metadata(cards).cards.is_empty()
+    cards.push(text_card("RADESYS", "OTHER"))
+    assert kept_metadata(cards, []).position.is_empty()
 }
 
 test "the count of axes is a whole number, 2 or 3" {
     for wrong in ["2.5", "2.0", "2E0", "1", "4", "0", "-2"] {
         let cards = solution("").filter { card => card.name != "WCSAXES" }
         cards.push(number_card("WCSAXES", wrong))
-        let metadata = kept_metadata(cards)
-        assert metadata.cards.is_empty()
+        let metadata = kept_metadata(cards, [])
+        assert metadata.position.is_empty()
         assert metadata.notes.len() == 1
     }
     for right in ["2", "3"] {
         let cards = solution("").filter { card => card.name != "WCSAXES" }
         cards.push(number_card("WCSAXES", right))
-        assert kept_metadata(cards).cards.len() == 11
+        assert kept_metadata(cards, []).position.len() == 11
     }
-    assert kept_metadata(solution("").filter { card => card.name != "WCSAXES" }).cards.len() == 10
+    assert kept_metadata(solution("").filter { card => card.name != "WCSAXES" }, []).position.len() == 10
 }
 
 priv fn projected(first: str, second: str) -> Vec<Card> {
@@ -140,16 +97,16 @@ priv fn projected(first: str, second: str) -> Vec<Card> {
 }
 
 test "only projections of the FITS standard are known" {
-    for code in PROJECTIONS { assert kept_metadata(projected("RA---$code", "DEC--$code")).cards.len() == 11 }
-    assert kept_metadata(projected("GLON-CAR", "GLAT-CAR")).cards.len() == 11
+    for code in PROJECTIONS { assert kept_metadata(projected("RA---$code", "DEC--$code"), []).position.len() == 11 }
+    assert kept_metadata(projected("GLON-CAR", "GLAT-CAR"), []).position.len() == 11
     for code in ["ZZZ", "ABC", "tan", "TA", "TANX", "TAN-", "TAN-XYZ", "SIN-SIP", "ZZZ-SIP"] {
         let cards = projected("RA---$code", "DEC--$code")
         for card in [("A_ORDER", "2"), ("B_ORDER", "2"), ("A_2_0", "0.00001"), ("B_0_2", "0.00002")] { cards.push(number_card(card.0, card.1)) }
-        let metadata = kept_metadata(cards)
-        assert metadata.cards.is_empty()
+        let metadata = kept_metadata(cards, [])
+        assert metadata.position.is_empty()
         assert metadata.notes.len() == 1
     }
-    assert kept_metadata(projected("RA---TAN", "DEC--SIN")).cards.is_empty()
+    assert kept_metadata(projected("RA---TAN", "DEC--SIN"), []).position.is_empty()
 }
 
 test "a complete distorted position keeps both groups" {
@@ -158,8 +115,8 @@ test "a complete distorted position keeps both groups" {
         ("A_ORDER", "2"), ("B_ORDER", "2"), ("A_2_0", "0.00001"), ("B_0_2", "0.00002"),
         ("AP_ORDER", "2"), ("BP_ORDER", "2"), ("AP_1_0", "0.00001"), ("BP_0_1", "0.00002"),
     ] { cards.push(number_card(card.0, card.1)) }
-    let metadata = kept_metadata(cards)
-    assert metadata.cards.len() == 19
+    let metadata = kept_metadata(cards, [])
+    assert metadata.position.len() == 19
     assert metadata.notes.is_empty()
 }
 
@@ -172,25 +129,32 @@ priv fn polynomial(terms: [(str, str)]) -> Vec<Card> {
 test "a TPV position stays whole, with its polynomial" {
     let cards = polynomial([("PV1_0", "0.0"), ("PV1_1", "1.0"), ("PV1_4", "0.00012"), ("PV2_1", "1.0"), ("PV2_7", "-0.00003"), ("PV2_39", "0.0"), ("LONPOLE", "180.0"), ("LATPOLE", "33.25"), ("EQUINOX", "2000.0")])
     cards.push(text_card("RADESYS", "ICRS"))
-    let metadata = kept_metadata(cards)
-    assert metadata.notes.is_empty() && metadata.cards.len() == cards.len()
+    let metadata = kept_metadata(cards, [])
+    assert metadata.notes.is_empty() && metadata.position.len() == cards.len()
     for card in cards { assert has(metadata, card.name) }
-    assert card_text(metadata.cards, "CTYPE1") == Option.Some("RA---TPV") && card_number(metadata.cards, "PV2_7") == Option.Some(-0.00003)
-    assert kept_metadata(polynomial([])).cards.len() == 11
+    assert card_text(metadata.position, "CTYPE1") == Option.Some("RA---TPV") && card_number(metadata.position, "PV2_7") == Option.Some(-0.00003)
+    assert kept_metadata(polynomial([]), []).position.len() == 11
     let scaled = polynomial([("PV1_1", "1.0"), ("CDELT1", "-0.0003"), ("CDELT2", "0.0003"), ("PC1_1", "1.0"), ("PC2_2", "1.0")]).filter { card => !card.name.starts_with("CD1_") && !card.name.starts_with("CD2_") }
-    assert kept_metadata(scaled).cards.len() == scaled.len()
+    assert kept_metadata(scaled, []).position.len() == scaled.len()
 }
 
 test "a broken TPV position goes as a whole" {
     for wrong in ["PV1_40", "PV2_99", "PV3_1", "PV0_1", "PV1_100", "PV12_1", "PV1_", "PV1_X", "PV1_2_3"] {
-        let metadata = kept_metadata(polynomial([("PV1_1", "1.0"), (wrong.clone(), "0.5")]))
-        assert metadata.cards.is_empty() && metadata.notes.len() == 1
+        let metadata = kept_metadata(polynomial([("PV1_1", "1.0"), (wrong.clone(), "0.5")]), [])
+        assert metadata.position.is_empty() && metadata.notes.len() == 1
     }
-    let unrelated = kept_metadata(polynomial([("PV1_1", "1.0"), ("PVTEMP", "0.5"), ("PV_MODE", "0.5"), ("PVALVE_1", "0.5")]))
-    assert unrelated.notes.is_empty() && has(unrelated, "PV1_1") && unrelated.cards.len() == 12
+    let unrelated = kept_metadata(polynomial([("PV1_1", "1.0"), ("PVTEMP", "0.5"), ("PV_MODE", "0.5"), ("PVALVE_1", "0.5")]), [])
+    assert unrelated.notes.is_empty() && has(unrelated, "PV1_1") && unrelated.position.len() == 12
     let worded = polynomial([("PV1_1", "1.0")])
     worded.push(text_card("PV1_4", "0.1"))
-    assert kept_metadata(worded).cards.is_empty()
-    assert kept_metadata(polynomial([("PV1_1", "1.0")]).filter { card => card.name != "CRPIX2" }).cards.is_empty()
-    assert kept_metadata(projected("RA---TPV", "DEC--TAN")).cards.is_empty()
+    assert kept_metadata(worded, []).position.is_empty()
+    assert kept_metadata(polynomial([("PV1_1", "1.0")]).filter { card => card.name != "CRPIX2" }, []).position.is_empty()
+    assert kept_metadata(projected("RA---TPV", "DEC--TAN"), []).position.is_empty()
+}
+
+test "a sky frame without axes is no position, and an excluded position card goes alone" {
+    let frame = kept_metadata([text_card("RADESYS", "ICRS"), number_card("EQUINOX", "2000.0"), text_card("OBJECT", "M 42")], [])
+    assert !frame.has_position && frame.position.is_empty() && frame.notes.is_empty()
+    let cut = kept_metadata(solution(""), ["CRVAL1"])
+    assert cut.position.len() == 10 && !has(cut, "CRVAL1") && cut.notes.is_empty()
 }

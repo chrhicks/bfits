@@ -123,3 +123,67 @@ pub fn Plain.framed(plain: Plain, border: Border, section: str, shifted: [(str, 
     cards.push("$section= '[${border.left + 1}:${border.left + width},${border.top + 1}:${border.top + height}]'")
     plain_of(cards, data)
 }
+
+pub const NIGHT_CARDS: [str; 21] = [
+    "DATE-OBS= '2026-12-25T03:04:05.123' / start of the exposure",
+    "OBSERVER= 'Planted Person'",
+    "TELESCOP= 'Planted Mount'",
+    "SITELAT =              33.4484 / degrees",
+    "SITELONG=             -112.074",
+    "SITEELEV=                331.0",
+    "OBJECT  = 'M 42 2026-12-25'    / name of the target",
+    "FILTER  = 'Ha/OIII/SII'",
+    "INSTRUME= 'Planted Camera''s'",
+    "GAIN    =                  100",
+    "OFFSET  =                   50",
+    "CCD-TEMP=                -10.0",
+    "MOONUP  =                    F",
+    "LONGNOTE= 'a text that goes on in the &'",
+    "CONTINUE  'next card'",
+    "RA      =              150.001",
+    "OBJCTRA = '10 00 00'",
+    "HIERARCH Planted Dome Angle = 12.5",
+    "COMMENT planted remark one",
+    "HISTORY planted step one",
+    "HISTORY planted step two",
+]
+pub const NIGHT_EXCLUSIONS: [str; 12] = ["--exclude-header", "SITELAT", "--exclude-header", "sitelong", "--exclude-header", "OBSERVER", "--exclude-header", "HISTORY", "--exclude-header", "LongNote", "--exclude-header", "object"]
+const NIGHT_EXCLUDED: [str; 7] = ["SITELAT ", "SITELONG", "OBSERVER", "HISTORY planted", "LONGNOTE", "CONTINUE", "OBJECT  "]
+
+pub fn with_cards(file: [u8], cards: [str]) -> Vec<u8> {
+    let end = find_card(file, "END") ?? 0
+    let old: Vec<str> = card_lines(file).filter { line => !(cards.any { card => card.len() > KEYWORD_BYTES && line.starts_with(card[0..KEYWORD_BYTES + 1]) }) }
+    for card in cards { old.push(card.clone()) }
+    made_part(old, file[end + CARD_BYTES + padding_after(end + CARD_BYTES)..])
+}
+
+pub fn card_lines(file: [u8]) -> Vec<str> {
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    while at < file.len() && !card_is(file, at, "END") {
+        lines.push(std.text.trim_view(std.text.from_utf8_slice(file[at..at + CARD_BYTES]) ?? "").to_owned())
+        at += CARD_BYTES
+    }
+    lines
+}
+
+pub fn has_each_value_once(file: [u8]) -> bool {
+    let seen: Vec<str> = []
+    for line in card_lines(file) {
+        if line.len() < KEYWORD_BYTES + 2 || line.byte(KEYWORD_BYTES) != '=' { continue }
+        let name = line[0..KEYWORD_BYTES]
+        if seen.contains(name) { return false }
+        seen.push(name.clone())
+    }
+    true
+}
+
+pub fn keeps_night(file: [u8]) -> bool {
+    let lines = card_lines(file)
+    has_each_value_once(file) && NIGHT_CARDS.all { card => lines.contains(card) }
+}
+
+pub fn lacks_only_excluded(whole: [u8], cut: [u8]) -> bool {
+    let left = card_lines(whole).filter { line => !(NIGHT_EXCLUDED.any { start => line.starts_with(start) }) }
+    card_lines(cut) == left && left.len() + 8 == card_lines(whole).len()
+}

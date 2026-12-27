@@ -1,16 +1,10 @@
 namespace bfits_bg
 
 pub struct Metadata {
-    cards: Vec<Card>
+    position: Vec<Card>
     notes: Vec<str>
+    has_position: bool
 }
-
-const TEXT_CARDS: [str; 4] = ["INSTRUME", "OBJECT", "FILTER", "BUNIT"]
-
-const NUMBER_CARDS: [str; 15] = [
-    "EXPTIME", "EXPOSURE", "LIVETIME", "STACKCNT", "XBINNING", "YBINNING", "GAIN", "EGAIN",
-    "OFFSET", "CCD-TEMP", "XPIXSZ", "YPIXSZ", "FOCALLEN", "ADUSCALE", "PEDESTAL",
-]
 
 const ANGLE_UNITS: [str; 5] = ["", "deg", "arcmin", "arcsec", "rad"]
 const SKY_FRAMES: [str; 5] = ["ICRS", "FK5", "FK4", "FK4-NO-E", "GAPPT"]
@@ -100,33 +94,33 @@ priv fn is_listed(names: [str], name: str) -> bool {
 
 priv fn is_first(cards: [Card], at: u64) -> bool { find_card(cards, cards[at].name) == Option.Some(at) }
 
-pub fn kept_metadata(cards: [Card]) -> Metadata {
-    let kept: Vec<Card> = []
-    let notes: Vec<str> = []
-    for i in 0..cards.len() {
-        if !is_first(cards, i) { continue }
-        let name = cards[i].name.clone()
-        match cards[i].value {
-            .Number(_) => {
-                if is_listed(NUMBER_CARDS, name) { kept.push(cards[i].clone()) }
-            },
-            .Text(text) => {
-                if !is_listed(TEXT_CARDS, name) { continue }
-                if bfits_fits.text_is_private(text) { notes.push("$name was left out: its text may name a place, a time or a file") } else { kept.push(cards[i].clone()) }
-            },
-            _ => {},
-        }
+pub fn is_stale_range(name: str) -> bool { name == "DATAMIN" || name == "DATAMAX" }
+
+priv fn is_left_out(name: str, has_position: bool) -> bool {
+    is_stale_range(name) || has_position && (sky_card(name).is_some() || names_projection_term(name))
+}
+
+priv fn is_axis_card(name: str) -> bool {
+    match sky_card(name) {
+        .None | .Some(.Pole | .SkyFrame) => false,
+        .Some(_) => true,
     }
-    keep_sky_position(cards, mut kept, mut notes)
-    Metadata { cards: kept, notes }
+}
+
+pub fn kept_metadata(cards: [Card], excluded: [str]) -> Metadata {
+    if !cards.any({ card => is_axis_card(card.name) }) { return Metadata { position: [], notes: [], has_position: false } }
+    let position: Vec<Card> = []
+    let notes: Vec<str> = []
+    keep_sky_position(cards, mut position, mut notes)
+    Metadata { position: position.filter { card => !is_listed(excluded, card.name) }, notes, has_position: true }
+}
+
+pub fn HeaderWriter.kept(mut out: HeaderWriter, head: [u8], metadata: Metadata, excluded: [str]) {
+    let is_solution_lost = metadata.has_position && metadata.position.is_empty()
+    out.copied(head, excluded) { name => is_left_out(name, metadata.has_position) || is_solution_lost && name == "PLTSOLVD" }
 }
 
 priv fn keep_sky_position(cards: [Card], mut kept: Vec<Card>, mut notes: Vec<str>) {
-    let present = false
-    for card in cards {
-        if sky_card(card.name).is_some() { present = true }
-    }
-    if !present { return }
     if !position_is_complete(cards) {
         notes.push("the sky position cards were left out: they are not one complete, valid solution")
         return
@@ -186,7 +180,7 @@ priv fn sky_card_is_valid(card: Card, kind: SkyCard) -> bool {
         },
         .Text(text) => {
             if kind is .SkyFrame { return is_listed(SKY_FRAMES, text) }
-            if !(kind is .AxisText) || bfits_fits.text_is_private(text) { return false }
+            if !(kind is .AxisText) { return false }
             index_after(card.name, "CUNIT", PIXEL_AXES).is_none() || is_listed(ANGLE_UNITS, text)
         },
         _ => false,

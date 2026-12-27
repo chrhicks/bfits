@@ -4,15 +4,6 @@ const POSITION_SKIPPED: [str; 9] = ["SIMPLE", "BITPIX", "NAXIS", "EXTEND", "IMAG
 
 pub struct NoPosition { reason: str }
 
-priv fn shared_value(value: bfits_solve.CardValue) -> bfits_bg.CardValue {
-    match value {
-        .Number(text) => .Number(text.clone()),
-        .Text(text) => .Text(text.clone()),
-        .Logical(flag) => .Logical(flag),
-        .Unusable => .Unusable,
-    }
-}
-
 priv fn is_skipped(name: str) -> bool {
     for one in POSITION_SKIPPED {
         if one == name { return true }
@@ -20,7 +11,7 @@ priv fn is_skipped(name: str) -> bool {
     false
 }
 
-pub fn solved_cards(picture: bfits_fits.Picture, pixels: [u8], catalogue: str, workers: u64) -> Vec<bfits_bg.Card> needs { std.sys.Fs, std.tasks.Tasks } fails { Refusal, NoPosition, bfits_solve.CatalogueError } {
+pub fn solved_cards(picture: bfits_fits.Picture, own: [bfits_bg.Card], pixels: [u8], catalogue: str, workers: u64) -> Vec<bfits_bg.Card> needs { std.sys.Fs, std.tasks.Tasks } fails { Refusal, NoPosition, bfits_solve.CatalogueError } {
     let config = bfits_solve.Config {}
     let solution = try {
         let header = bfits_solve.Header { data_at: picture.pixels_at(), ..bfits_solve.read_header(picture.head)? }
@@ -30,8 +21,7 @@ pub fn solved_cards(picture: bfits_fits.Picture, pixels: [u8], catalogue: str, w
         let stars = if bfits_solve.sky_mesh(light, config, workers) is .Some(mesh) { bfits_solve.find_stars(light, mesh, config, workers) } else { Vec.new<bfits_solve.Star>() }
         let outcome = bfits_solve.solve_stars(catalogue, stars, frame, plan.limits, config, workers)?
         let .Solved(found) = outcome.ending else { fail NoPosition { reason: "--solve found no sky position that fits the stars" } }
-        let cards: Vec<bfits_bg.Card> = []
-        for card in bfits_solve.kept_metadata(header.cards).cards { cards.push(bfits_bg.Card { name: card.name.clone(), value: shared_value(card.value) }) }
+        let cards = [card.clone() for card in own if !bfits_fits.is_position_card(card.name)]
         let position = bfits_bg.read_header(bfits_solve.position_file(found).view_of())?
         for card in position.cards {
             if !is_skipped(card.name) { cards.push(card.clone()) }

@@ -2,7 +2,7 @@ namespace bfits_bg
 
 /// Flatten the sky background of a finished stack.
 @derive(cli.Command)
-@cli.Command(name: "bfits-bg", version: "1.0.1")
+@cli.Command(name: "bfits-bg", version: "1.1.0")
 pub struct Background {
     @cli.Command(positional: true, help: "Finished stack: 32-bit float FITS or .fits.fz, 1 or 3 planes")
     input: std.path.OsPath,
@@ -34,6 +34,8 @@ pub struct Background {
     hdu: Option<str>,
     @cli.Command(help: "Read the whole picture. If absent, only the part named by TRIMSEC or DATASEC in the header is read", section: "Picture options")
     no_trim: bool,
+    @cli.Command(help: "Leave this header card out of the result, in any case; repeat for more. All other cards are copied, and the cards that describe the pixels always stay", value_name: "CARD", section: "Picture options")
+    exclude_header: Vec<str>,
 }
 
 const BOXES_LEAST: u64 = 8

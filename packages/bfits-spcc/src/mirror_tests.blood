@@ -103,7 +103,7 @@ test "several pieces go out in one curl run, each with all the limits" {
         for words in all_words(base)? {
             let pieces = times_in(words, "\n--url\n")
             assert words.starts_with("-q\n--fail-early\n") && (pieces == 2 || pieces == blocks) && times_in(words, "\n--next\n") == pieces - 1
-            for limit in ["\n--proto\n=https\n", "\n--max-redirs\n0\n", "\n--max-filesize\n", "\n--connect-timeout\n10\n", "\n--max-time\n20\n", "\n--tlsv1.2\n", "\n--globoff\n", "\n--fail\n", "\n--range\n", "\n--user-agent\nbfits/1.0\n"] { assert times_in(words, limit) == pieces }
+            for limit in ["\n--proto\n=https\n", "\n--max-redirs\n0\n", "\n--max-filesize\n", "\n--connect-timeout\n10\n", "\n--max-time\n20\n", "\n--tlsv1.2\n", "\n--globoff\n", "\n--fail\n", "\n--range\n", "\n--user-agent\nbfits/1.1\n"] { assert times_in(words, limit) == pieces }
             for banned in ["\n-L\n", "\n--location", "\n-k\n", "\n--insecure", "\n-H\n", "\n--header", "\n--referer", "\n--cookie", "\n--user\n", "\n-x\n", base.clone()] { assert !words.contains(banned) }
         }
         let batched = Config { gaia_mirror_pieces: 2, ..config.clone() }
@@ -283,7 +283,7 @@ test "a mirror gets 20 seconds, and never waits past them" {
     }
 }
 
-test "the input and its side files are safe in the place of mirror tiles, and old leftovers there go" {
+test "the input is safe in the place of mirror tiles, and old leftovers there go" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
@@ -294,17 +294,14 @@ test "the input and its side files are safe in the place of mirror tiles, and ol
         let config = Config { stale_temporary_hours: -1, ..mirror_service(base, "")? }
         let place = mirror_folder("$base/cache", config)
         std.sys.Fs.make_dir_all("$place/L5")?
-        std.sys.Fs.write("$base/in.fits.json", std.bytes.of_str("mine"))?
         let picture = std.sys.Fs.read("$base/in.fits")?
         let words = made_words(base, ["-o", "$base/out.fits", "--gaia-mirror", MADE_MIRROR])
         let block = block_name(site.tiles[0], band_at(0, config))
         for name in ["index.bin", "head.bin", "L5/$block"] {
-            for own in ["in.fits", "in.fits.json"] {
-                std.sys.Fs.link_os(std.path.OsPath.from_str("$base/$own"), std.path.OsPath.from_str("$place/$name"))?
-                let answer = answer_with(words, config)?
-                assert answer.code == 2 && answer.err.contains("is where the star cache keeps its own files") && calls_to(base) == 0
-                std.sys.Fs.remove("$place/$name")?
-            }
+            std.sys.Fs.link_os(std.path.OsPath.from_str("$base/in.fits"), std.path.OsPath.from_str("$place/$name"))?
+            let answer = answer_with(words, config)?
+            assert answer.code == 2 && answer.err.contains("is where the star cache keeps its own files") && calls_to(base) == 0
+            std.sys.Fs.remove("$place/$name")?
         }
         for name in [".index.bin.blood-tmp-1-2", ".mine.bin.blood-tmp-1-2", "L5/.$block.blood-tmp-1-2", "L5/.00001-g14.bin.blood-tmp-9", "L5/.notes.blood-tmp-1"] { std.sys.Fs.write("$place/$name", std.bytes.of_str("left"))? }
         assert answer_with(words, config)?.code == 0
@@ -317,7 +314,7 @@ test "the input and its side files are safe in the place of mirror tiles, and ol
                 assert answer.code == 2 && answer.err.contains("star cache")
             }
         }
-        assert std.sys.Fs.read("$base/in.fits")? == picture && std.sys.Fs.read_text("$base/in.fits.json")? == "mine"
+        assert std.sys.Fs.read("$base/in.fits")? == picture
     }
 }
 

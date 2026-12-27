@@ -3,20 +3,12 @@ namespace bfits.labels
 @derive(Copy, Eq)
 pub enum Kind { Light, Dark, Flat, Bias, Other, Unstated }
 
-const POINTING: [str; 9] = ["RA", "DEC", "OBJCTRA", "OBJCTDEC", "FOCALLEN", "XPIXSZ", "YPIXSZ", "PIXSIZE1", "PIXSIZE2"]
-const SEXAGESIMAL: str = "0123456789 :.+-hmsdHMSD"
+const PIXEL_SIZES: [str; 4] = ["XPIXSZ", "YPIXSZ", "PIXSIZE1", "PIXSIZE2"]
 
-pub enum Value {
-    Number { value: f64 }
-    Text { value: str }
-}
-
-pub struct Card {
+pub struct PixelSize {
     pub name: str
-    pub value: Value
+    pub value: f64
 }
-
-pub fn Card.is_pixel_size(card: Card) -> bool { card.name.contains("PIX") }
 
 pub struct Labels {
     pub kind: Kind
@@ -29,8 +21,7 @@ pub struct Labels {
     pub down_binning: Option<f64>
     pub filter: Option<str>
     pub object: Option<str>
-    pub instrument: Option<str>
-    pub pointing: Vec<Card>
+    pub pixel_sizes: Vec<PixelSize>
 }
 
 pub fn read(cards: [u8]) -> Labels fails { bfits.fits.Refusal } {
@@ -45,8 +36,7 @@ pub fn read(cards: [u8]) -> Labels fails { bfits.fits.Refusal } {
         down_binning: bfits.fits.number(cards, "YBINNING")?,
         filter: bfits.fits.text(cards, "FILTER")?,
         object: bfits.fits.text(cards, "OBJECT")?,
-        instrument: bfits.fits.text(cards, "INSTRUME")?,
-        pointing: pointing(cards),
+        pixel_sizes: pixel_sizes(cards),
     }
 }
 
@@ -58,23 +48,12 @@ priv fn number_or(cards: [u8], keyword: str, others: Vec<str>) -> Option<f64> fa
     .None
 }
 
-priv fn pointing(cards: [u8]) -> Vec<Card> {
-    let kept: Vec<Card> = []
-    for name in POINTING {
-        if bfits.fits.number_if_valid(cards, name) is .Some(value) {
-            kept.push(Card { name: name.clone(), value: .Number(value) })
-        } else if sexagesimal(cards, name) is .Some(value) {
-            kept.push(Card { name: name.clone(), value: .Text(value) })
-        }
+priv fn pixel_sizes(cards: [u8]) -> Vec<PixelSize> {
+    let sizes: Vec<PixelSize> = []
+    for name in PIXEL_SIZES {
+        if bfits.fits.number_if_valid(cards, name) is .Some(value) { sizes.push(PixelSize { name: name.clone(), value }) }
     }
-    kept
-}
-
-priv fn sexagesimal(cards: [u8], name: str) -> Option<str> {
-    let written = bfits.fits.text_if_valid(cards, name) ?? ""
-    let allowed = std.bytes.of_str(SEXAGESIMAL)
-    if written.is_empty() || !(std.bytes.of_str(written).all { byte => allowed.contains(byte) }) { return .None }
-    .Some(written)
+    sizes
 }
 
 pub fn kind(cards: [u8]) -> Kind fails { bfits.fits.Refusal } {

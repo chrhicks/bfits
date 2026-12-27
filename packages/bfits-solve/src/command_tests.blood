@@ -28,7 +28,7 @@ priv fn without_times(text: str) -> str {
     kept
 }
 
-test "a solved picture is copied with its position and without private cards" {
+test "a solved picture is copied with its cards and a new position" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-solve")?
         defer std.test.TempDir.close_quiet(move folder)
@@ -48,14 +48,15 @@ test "a solved picture is copied with its position and without private cards" {
         let before = read_frame(read_header(input)?, input.len())?
         assert copy[frame.data_at..frame.data_at + frame.data_bytes()] == input[before.data_at..before.data_at + before.data_bytes()]
         assert copy.len() == frame.data_at + frame.data_bytes() + padding_after(frame.data_bytes()) && position.len() % BLOCK_BYTES == 0
-        for card in [("INSTRUME", "Example Cam"), ("OBJECT", "M 42"), ("FILTER", "Ha/OIII"), ("BAYERPAT", "RGGB"), ("ROWORDER", "TOP-DOWN"), ("CTYPE1", "RA---TAN-SIP"), ("CTYPE2", "DEC--TAN-SIP"), ("PROGRAM", "bfits 1.0.1")] { assert card_text(header.cards, card.0) == Option.Some(card.1.clone()) }
+        for card in [("INSTRUME", "Example Cam"), ("OBJECT", "M 42"), ("FILTER", "Ha/OIII"), ("BAYERPAT", "RGGB"), ("ROWORDER", "TOP-DOWN"), ("CTYPE1", "RA---TAN-SIP"), ("CTYPE2", "DEC--TAN-SIP"), ("PROGRAM", "bfits 1.1.0")] { assert card_text(header.cards, card.0) == Option.Some(card.1.clone()) }
         for card in [("BZERO", 32768.0f64), ("EXPTIME", 300.0), ("GAIN", 100.0), ("FOCALLEN", 55.0)] { assert card_number(header.cards, card.0) == Option.Some(card.1) }
-        for gone in ["RA", "DEC", "OBJCTRA", "OBJCTDEC", "SITELAT", "SITELONG", "OBSERVER", "DATE-OBS", "TELESCOP", "CDELT1", "CROTA2", "PV2_1"] { assert find_card(header.cards, gone).is_none() }
+        for name in ["RA", "DEC", "OBJCTRA", "OBJCTDEC", "SITELAT", "SITELONG", "OBSERVER", "DATE-OBS", "TELESCOP"] { assert find_card(header.cards, name).is_some() }
+        for gone in ["CDELT1", "CROTA2", "PV2_1"] { assert find_card(header.cards, gone).is_none() }
         let names = Set.new<str>()
         for card in header.cards {
             if card.name != "HISTORY" { assert names.insert(card.name.clone()) }
         }
-        for file in [copy[0..header.data_at].clone(), position.clone(), std.bytes.of_str(text).clone(), std.bytes.of_str(answer.err).clone()] {
+        for file in [position.clone(), std.bytes.of_str(text).clone(), std.bytes.of_str(answer.err).clone()] {
             let shown = file.to_str()?
             for secret in ["Planted", "33.45", "112.07", "2020-01", "150.2", "10 00 48", base.clone()] { assert !shown.contains(secret) }
         }
@@ -261,56 +262,45 @@ priv fn overwrite_answer(input: str, option: str, output: str, catalogue: str) -
     answer_to([input.clone(), "--catalog", catalogue.clone(), option.clone(), output.clone(), "--overwrite"])?
 }
 
-test "files beside the input are never replaced, under any name" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let folder = std.test.TempDir.with_prefix("bfits-solve")?
-        defer std.test.TempDir.close_quiet(move folder)
-        let base = std.test.TempDir.path(folder).clone()
-        let sky = "$base/sky"
-        write_made_sky(sky)?
-        for made in ["real", "links", "far"] { std.sys.Fs.create_dir("$base/$made")? }
-        std.sys.Fs.write("$base/real/in.fits", stored(made_field(sky, SHOT)?, .Unsigned, ExtraCards {}))?
-        std.sys.Fs.symlink("$base/real/in.fits", "$base/links/as.fits")?
-        std.sys.Fs.symlink("$base/real", "$base/folder")?
-        for ending in ["json", "stats.json", "png"] {
-            let beside = "$base/real/in.fits.$ending"
-            let linked = "$base/links/as.fits.$ending"
-            let kept = "$base/far/kept.$ending"
-            std.sys.Fs.write(beside, std.bytes.of_str("beside $ending"))?
-            std.sys.Fs.write(kept, std.bytes.of_str("kept $ending"))?
-            std.sys.Fs.symlink(kept, linked)?
-            std.sys.Fs.symlink(beside, "$base/far/to.$ending")?
-            for option in ["--out", "--wcs", "--json"] {
-                for output in [beside.clone(), "$base/folder/in.fits.$ending", "$base/links/../real/in.fits.$ending", "$base/real/missing/../in.fits.$ending", "$base/missing/../real/in.fits.$ending", "$base/far/to.$ending"] {
-                    assert overwrite_answer("$base/real/in.fits", option, output, sky)?.code == EXIT_REFUSED
-                }
-                for output in [beside.clone(), linked.clone(), kept.clone(), "$base/far/to.$ending"] {
-                    let answer = overwrite_answer("$base/links/as.fits", option, output, sky)?
-                    assert answer.code == EXIT_REFUSED
-                    assert answer.err.contains("$option is a .$ending file beside the input") && !answer.err.contains(base) && answer.out.is_empty()
-                }
-            }
-            assert std.sys.Fs.read_text(beside)? == "beside $ending"
-            assert std.sys.Fs.read_text(kept)? == "kept $ending"
-            assert std.sys.Fs.read_link(linked)? == kept
-        }
-        assert std.sys.Fs.list("$base/real")?.len() == 4 && std.sys.Fs.list("$base/links")?.len() == 4 && std.sys.Fs.list("$base/far")?.len() == 6
-    }
-}
-
-test "a file beside the input is refused before it exists, other names are free" {
+test "the usual names beside the input are free, and the input itself never is" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-solve")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
         write_made_sky("$base/sky")?
-        std.sys.Fs.write("$base/in.fits", stored(made_field("$base/sky", SHOT)?, .Unsigned, ExtraCards {}))?
-        for ending in ["json", "stats.json", "png"] {
-            for option in ["--out", "--wcs", "--json"] {
-                assert overwrite_answer("$base/in.fits", option, "$base/in.fits.$ending", "$base/sky")?.code == EXIT_REFUSED
-            }
-            assert !std.sys.Fs.exists("$base/in.fits.$ending")?
+        let input = stored(made_field("$base/sky", SHOT)?, .Unsigned, ExtraCards {})
+        std.sys.Fs.write("$base/in.fits", input)?
+        std.sys.Fs.symlink("$base/in.fits", "$base/link.fits")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$base/in.fits"), std.path.OsPath.from_str("$base/twin.fits"))?
+        for name in ["in.fits.json", "in.fits.stats.json", "in.fits.solve.json"] {
+            assert answer_to(["$base/in.fits", "--catalog", "$base/sky", "--json", "$base/$name"])?.code == EXIT_SOLVED
+            assert std.sys.Fs.exists("$base/$name")?
+            assert answer_to(["$base/in.fits", "--catalog", "$base/sky", "--json", "$base/$name"])?.code == EXIT_REFUSED
         }
-        for name in ["in.fits.solve.json", "in.json", "other.fits.json"] { assert overwrite_answer("$base/in.fits", "--json", "$base/$name", "$base/sky")?.code == EXIT_SOLVED }
+        for option in ["--out", "--wcs", "--json"] {
+            for name in ["in.fits", "link.fits", "twin.fits"] { assert overwrite_answer("$base/in.fits", option, "$base/$name", "$base/sky")?.code == EXIT_REFUSED }
+        }
+        assert std.sys.Fs.read("$base/in.fits")? == input
+    }
+}
+
+test "cards are copied by default, and only the excluded ones are left out" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_made_sky("$base/sky")?
+        let old: Vec<(str, str)> = [("CTYPE1", "RA---ZPN"), ("CTYPE1A", "LINEAR"), ("RADESYS", "FK5")]
+        std.sys.Fs.write("$base/in.fits", bfits_fits.with_cards(stored(made_field("$base/sky", SHOT)?, .Unsigned, ExtraCards { texts: old, numbers: [("CROTA2", "7.5"), ("CRVAL1", "1.5")] }), bfits_fits.NIGHT_CARDS))?
+        assert answer_to(["$base/in.fits", "--catalog", "$base/sky", "--out", "$base/out.fits"])?.code == EXIT_SOLVED
+        let whole = std.sys.Fs.read("$base/out.fits")?
+        let cards = read_header(whole)?.cards
+        assert bfits_fits.keeps_night(whole) && card_text(cards, "RADESYS") == Option.Some("ICRS") && card_number(cards, "BZERO") == Option.Some(32768.0)
+        for gone in ["CTYPE1A", "CROTA2"] { assert find_card(cards, gone).is_none() }
+        let words: Vec<str> = ["$base/in.fits", "--catalog", "$base/sky", "--out", "$base/cut.fits", "--exclude-header", "CRVAL1", "--exclude-header", "bzero"]
+        for word in bfits_fits.NIGHT_EXCLUSIONS { words.push(word.clone()) }
+        assert answer_to(words)?.code == EXIT_SOLVED
+        assert bfits_fits.lacks_only_excluded(whole, std.sys.Fs.read("$base/cut.fits")?)
+        for wrong in ["", " ", "SITE LAT", "SITELATITUDE"] { assert answer_to(["$base/in.fits", "--catalog", "$base/sky", "--exclude-header", wrong.clone()])?.code == EXIT_REFUSED }
     }
 }

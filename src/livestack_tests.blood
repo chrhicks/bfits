@@ -9,7 +9,7 @@ test "wrong options are refused before anything is read" {
         let light = night.lights[0].clone()
         let before = std.sys.Fs.list(root)?.len()
         let ways: Vec<Vec<str>> = [
-            ["--accumulate-bin", "3"], ["--accumulate-bin", "0"], ["--warp", "nearest"], ["--threads", "0"], ["--max-rms", "0"], ["--snr", "nan"],
+            ["--exclude-header", ""], ["--exclude-header", "SITE LAT"], ["--exclude-header", "SITELATITUDE"], ["--accumulate-bin", "3"], ["--accumulate-bin", "0"], ["--warp", "nearest"], ["--threads", "0"], ["--max-rms", "0"], ["--snr", "nan"],
             ["--hot-fraction", "2"], ["--target", "1"], ["--lone-sigma", "0"], ["--bias", "$root/dark-flats"], ["--reject", "sigma"],
             ["--darks", "$root/nowhere"], ["--darks", "$root/flats/f0.fits", "--flats", "$root/flats", "--dark-flats", "$root/dark-flats", "--bias", "$root/dark-flats"],
         ]
@@ -23,7 +23,7 @@ test "wrong options are refused before anything is read" {
         }
         let more: Vec<Vec<str>> = [
             ["--bin", "9", "--out-png", "$root/a.png"], ["--bin", "3", "--accumulate-bin", "4", "--out-png", "$root/a.png"], ["--crop", "1,2,3:$root/a.png"], ["--crop", "1,2,3,-4:$root/a.png"], ["--crop", "1,2,3,4"],
-            ["--out-png", "$light.png"], ["--out-png", "$root/a.jpg"], ["--out-fits", light.clone()], ["--json", "$light.stats.json"], ["--json", light.clone()],
+            ["--out-png", "$root/a.jpg"], ["--out-fits", light.clone()], ["--json", light.clone()],
             ["--out-png", "$root/a.png", "--crop", "0,0,5,5:$root/a.png"], ["--out-png", "$root/none/a.png"],
         ]
         for way in more {
@@ -171,5 +171,51 @@ test "the notes follow the darks each live light really used" {
         }
         assert bfits.run(["stack", "$root/lights", "--darks", "$root/darks", "--out", "$root/s.fit", "--json", "$root/s.json"]) == 0
         assert notes(std.sys.Fs.read_text("$root/s.json")?) == expected[2]
+    }
+}
+
+test "stack and livestack copy the cards of the reference light, and leave out only the excluded ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = bfits.stack_tests.night(dir, 2)?
+        let root = night.root.clone()
+        let raw_only = ["XBINNING= 1", "XPIXSZ  = 3.76", "BUNIT   = 'ADU'", "STACKCNT= 7", "LIVETIME= 7", "PEDESTAL= 7", "CTYPE1  = 'RA---TAN'", "CRVAL1  = 1.5", "DATAMAX = 5"]
+        for light in night.lights {
+            let file = bfits_fits.with_cards(bfits_fits.with_cards(std.sys.Fs.read(light)?, bfits_fits.NIGHT_CARDS), raw_only)
+            std.sys.Fs.write_atomic(light, file)?
+        }
+        let ways: Vec<Vec<str>> = [["stack", "--ref", night.lights[0].clone(), "--out"], ["livestack", "run", "--out-fits"], ["livestack", "run", "--accumulate-bin", "2", "--out-fits"]]
+        for way in ways {
+            let words = [word.clone() for word in way]
+            words.push("$root/whole.fits")
+            for light in night.lights { words.push(light.clone()) }
+            assert bfits.run(words) == 0
+            let whole = std.sys.Fs.read("$root/whole.fits")?
+            assert bfits_fits.keeps_night(whole)
+            let picture = bfits.night_sky.read("$root/whole.fits")?
+            for card in [("STACKCNT", 2.0f64), ("LIVETIME", 120.0), ("EXPTIME", 60.0), ("XBINNING", if way.contains("2") { 2.0 } else { 1.0 }), ("XPIXSZ", if way.contains("2") { 7.52 } else { 3.76 })] { assert "${card.0} ${bfits.night_sky.number(picture.value(card.0))}" == "${card.0} ${card.1}" }
+            for gone in ["BAYERPAT", "BUNIT", "CTYPE1", "CRVAL1", "DATAMAX"] { assert picture.value(gone) == "" }
+            words[way.len()] = "$root/cut.fits"
+            for word in bfits_fits.NIGHT_EXCLUSIONS { words.push(word.clone()) }
+            for word in ["--exclude-header", "BITPIX", "--exclude-header", "pedestal"] { words.push(word.clone()) }
+            assert bfits.run(words) == 0
+            assert bfits_fits.lacks_only_excluded(whole, std.sys.Fs.read("$root/cut.fits")?)
+        }
+    }
+}
+
+test "serve leaves excluded cards out of what it saves" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let light = bfits.stack_tests.night(dir, 1)?.lights[0].clone()
+        std.sys.Fs.write_atomic(light, bfits_fits.with_cards(std.sys.Fs.read(light)?, bfits_fits.NIGHT_CARDS))?
+        let commands: Vec<str> = ["{\"cmd\":\"add\",\"path\":\"$light\"}", "{\"cmd\":\"save\",\"out\":\"${dir.path()}/s.fits\"}"]
+        assert bfits.live_serve_tests.talk([], commands)?.code == 0
+        let whole = std.sys.Fs.read("${dir.path()}/s.fits")?
+        assert bfits_fits.keeps_night(whole)
+        assert bfits.live_serve_tests.talk([word.clone() for word in bfits_fits.NIGHT_EXCLUSIONS], commands)?.code == 0
+        assert bfits_fits.lacks_only_excluded(whole, std.sys.Fs.read("${dir.path()}/s.fits")?)
     }
 }

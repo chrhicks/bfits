@@ -1,24 +1,6 @@
 namespace bfits_solve
 
 const LAYOUT_NUMBER_CARDS: [str; 3] = ["BZERO", "BSCALE", "BLANK"]
-const TEXT_CARDS: [str; 5] = ["INSTRUME", "OBJECT", "FILTER", "BUNIT", "BAYERPAT"]
-
-const NUMBER_CARDS: [str; 17] = [
-    "EXPTIME", "EXPOSURE", "LIVETIME", "STACKCNT", "XBINNING", "YBINNING", "GAIN", "EGAIN", "OFFSET",
-    "CCD-TEMP", "XPIXSZ", "YPIXSZ", "FOCALLEN", "ADUSCALE", "PEDESTAL", "XBAYROFF", "YBAYROFF",
-]
-
-pub struct Metadata {
-    cards: Vec<Card>
-    notes: Vec<str>
-}
-
-priv fn is_listed(names: [str], name: str) -> bool {
-    for listed in names {
-        if listed == name { return true }
-    }
-    false
-}
 
 pub fn layout_cards(cards: [Card]) -> Vec<Card> {
     let kept: Vec<Card> = []
@@ -27,24 +9,4 @@ pub fn layout_cards(cards: [Card]) -> Vec<Card> {
     }
     if card_text(cards, "ROWORDER") is .Some(text) && row_order_from(text).is_some() { kept.push(Card { name: "ROWORDER", value: .Text(text) }) }
     kept
-}
-
-pub fn kept_metadata(cards: [Card]) -> Metadata {
-    let kept: Vec<Card> = []
-    let notes: Vec<str> = []
-    for i in 0..cards.len() {
-        let name = cards[i].name.clone()
-        if find_card(cards, name) != Option.Some(i) { continue }
-        match cards[i].value {
-            .Number(_) => {
-                if is_listed(NUMBER_CARDS, name) { kept.push(cards[i].clone()) }
-            },
-            .Text(text) => {
-                if !is_listed(TEXT_CARDS, name) { continue }
-                if bfits_fits.text_is_private(text) { notes.push("$name was left out: its text may name a place, a time or a file") } else { kept.push(cards[i].clone()) }
-            },
-            _ => {},
-        }
-    }
-    Metadata { cards: kept, notes }
 }

@@ -1,6 +1,6 @@
 namespace bfits_solve
 
-pub fn copy_header(cards: [Card], metadata: Metadata, frame: Frame, solution: Solution) -> std.bytes.Bytes {
+pub fn copy_header(head: [u8], cards: [Card], excluded: [str], frame: Frame, solution: Solution) -> std.bytes.Bytes {
     let out = HeaderWriter.new()
     out.logical("SIMPLE", true)
     out.number("BITPIX", match frame.samples { .Float => "-32", .Whole => "16" })
@@ -9,16 +9,16 @@ pub fn copy_header(cards: [Card], metadata: Metadata, frame: Frame, solution: So
     out.whole("NAXIS2", frame.height)
     if frame.axes == 3 { out.whole("NAXIS3", frame.planes) }
     out.logical("EXTEND", true)
-    for list in [layout_cards(cards), metadata.cards.clone()] {
-        for card in list {
-            match card.value {
-                .Number(text) => out.number(card.name, text),
-                .Text(text) => out.text(card.name, text),
-                _ => {},
-            }
+    for card in layout_cards(cards) {
+        match card.value {
+            .Number(text) => out.number(card.name, text),
+            .Text(text) => out.text(card.name, text),
+            _ => {},
         }
     }
     write_position(solution, mut out)
+    out.copied(head, excluded) { name => bfits_fits.is_position_card(name) }
+    write_history(solution, mut out)
     HeaderWriter.finish(move out)
 }
 
@@ -31,6 +31,7 @@ pub fn position_file(solution: Solution) -> std.bytes.Bytes {
     out.whole("IMAGEW", solution.width)
     out.whole("IMAGEH", solution.height)
     write_position(solution, mut out)
+    write_history(solution, mut out)
     HeaderWriter.finish(move out)
 }
 

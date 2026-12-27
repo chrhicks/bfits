@@ -2,7 +2,7 @@ namespace bfits
 
 /// Measures raw FITS camera frames and draws previews of them.
 @derive(cli.Command)
-@cli.Command(name: "bfits", version: "1.0.1")
+@cli.Command(name: "bfits", version: "1.1.0")
 pub enum App {
     /// Measure one frame, and draw its preview in the same pass if asked.
     Analyze { args: Analyze },
@@ -192,6 +192,8 @@ pub struct Stack {
     hdu: Option<str>,
     @cli.Command(help: "Read whole pictures. If absent, only the part named by TRIMSEC or DATASEC in each header is read", section: "Input")
     no_trim: bool,
+    @cli.Command(help: "Leave this header card of the reference light out of the FITS stack, in any case; repeat for more. All other cards are copied, and the cards that describe the pixels always stay", value_name: "CARD", section: "Output")
+    exclude_header: Vec<str>,
 }
 
 @derive(cli.Command)
@@ -252,6 +254,8 @@ pub struct LiveServe {
     hdu: Option<str>,
     @cli.Command(help: "Read whole pictures. If absent, only the part named by TRIMSEC or DATASEC in each header is read", section: "Input")
     no_trim: bool,
+    @cli.Command(help: "Leave this header card of the reference light out of the FITS stack, in any case; repeat for more. All other cards are copied, and the cards that describe the pixels always stay", value_name: "CARD", section: "Output")
+    exclude_header: Vec<str>,
 }
 
 @derive(cli.Command)
@@ -318,6 +322,8 @@ pub struct LiveRun {
     hdu: Option<str>,
     @cli.Command(help: "Read whole pictures. If absent, only the part named by TRIMSEC or DATASEC in each header is read", section: "Input")
     no_trim: bool,
+    @cli.Command(help: "Leave this header card of the reference light out of the FITS stack, in any case; repeat for more. All other cards are copied, and the cards that describe the pixels always stay", value_name: "CARD", section: "Output")
+    exclude_header: Vec<str>,
 }
 
 const TASKS_THAT_START_THE_POOL: u64 = 2

@@ -85,11 +85,7 @@ priv fn Guard.claim(mut guard: Guard, output: str) needs { std.sys.Fs } fails { 
 }
 
 priv fn Guard.protect(mut guard: Guard, input: str) needs { std.sys.Fs } fails { Refusal } {
-    for path in standing_and_target(input)? {
-        guard.files.insert(stats_beside(path))
-        guard.files.insert(preview_beside(path))
-        guard.files.insert(path.clone())
-    }
+    for path in standing_and_target(input)? { guard.files.insert(path.clone()) }
 }
 
 priv fn gather(input: str, mut guard: Guard, mut found: Vec<Found>) needs { std.sys.Fs } fails { Refusal } {
@@ -173,9 +169,9 @@ pub fn listed(list: str) -> Vec<str> needs { std.sys.Fs } fails { Refusal } {
 pub fn protect_inputs(folders_and_files: Vec<str>, frames: Vec<Source>, outputs: Vec<str>) needs { std.sys.Fs } fails { Refusal } {
     let guard = Guard { trees: [], files: Set.new(), outputs: Set.new() }
     for input in folders_and_files {
-        if is_folder(input)? { guard.trees.push(canonical(input)?) } else { guard.protect_all_sidecars(input)? }
+        if is_folder(input)? { guard.trees.push(canonical(input)?) } else { guard.protect(input)? }
     }
-    for frame in frames { guard.protect_all_sidecars(frame.path)? }
+    for frame in frames { guard.protect(frame.path)? }
     for output in outputs {
         guard.claim(output)?
         ready_for(output)?
@@ -186,10 +182,10 @@ pub struct Protected { priv guard: Guard }
 
 pub fn Protected.new() -> Protected { Protected { guard: Guard { trees: [], files: Set.new(), outputs: Set.new() } } }
 
-pub fn Protected.add_input(mut known: Protected, input: str) needs { std.sys.Fs } fails { Refusal } { known.guard.protect_all_sidecars(input)? }
+pub fn Protected.add_input(mut known: Protected, input: str) needs { std.sys.Fs } fails { Refusal } { known.guard.protect(input)? }
 
 pub fn Protected.add_given(mut known: Protected, input: str) needs { std.sys.Fs } fails { Refusal } {
-    if is_folder(input)? { known.guard.trees.push(canonical(input)?) } else { known.guard.protect_all_sidecars(input)? }
+    if is_folder(input)? { known.guard.trees.push(canonical(input)?) } else { known.guard.protect(input)? }
 }
 
 @derive(Copy, Eq)
@@ -202,9 +198,6 @@ pub fn Protected.check(known: Protected, output: str, written: Written) needs { 
     }
     let places = standing_and_target(output)?
     if (places.any { path => known.guard.files.contains(path) || known.guard.holds(path) }) { fail Refusal { reason: "writing $output would touch the input frames" } }
-    for path in places {
-        if is_preview_of_a_frame(path)? { fail Refusal { reason: "$output is the preview of a FITS frame" } }
-    }
     ready_for(output)?
     if written == .Fits && is_foreign(output)? { fail Refusal { reason: "$output was not written by bfits" } }
 }
@@ -222,20 +215,6 @@ priv fn is_foreign(path: str) -> bool needs { std.sys.Fs } fails { Refusal } {
     }
     let program = try { bfits.fits.text(start.view_of(), "PROGRAM")? } catch { bfits.fits.Refusal.Invalid { .. } | bfits.fits.Refusal.Missing { .. } | bfits.fits.Refusal.NotFits | bfits.fits.Refusal.Truncated | bfits.fits.Refusal.Unsupported { .. } | bfits.fits.Refusal.NegativePixels | bfits.fits.Refusal.BlankPixels | bfits.fits.Refusal.NothingFinite | bfits.fits.Refusal.TooBright | bfits.fits.Refusal.Container { .. } => .None }
     !(program ?? "").starts_with("bfits ")
-}
-
-priv fn is_preview_of_a_frame(path: str) -> bool needs { std.sys.Fs } fails { Refusal } {
-    if !path.ends_with(".png") { return false }
-    let frame: view str = path[0..path.len() - 4]
-    if !is_frame(frame.to_owned()) { return false }
-    try { std.sys.Fs.exists(frame.to_owned())? } catch {
-        std.sys.IoError { kind, .. } => fail Refusal { reason: "cannot read $frame: $kind" }
-    }
-}
-
-priv fn Guard.protect_all_sidecars(mut guard: Guard, input: str) needs { std.sys.Fs } fails { Refusal } {
-    guard.protect(input)?
-    for path in standing_and_target(input)? { guard.files.insert("$path.json") }
 }
 
 priv fn ready_for(output: str) needs { std.sys.Fs } fails { Refusal } {

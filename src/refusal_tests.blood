@@ -19,7 +19,7 @@ priv fn code(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
     bfits.run(all)
 }
 
-test "no output may touch an input, its sidecars or another output" {
+test "no output may touch an input or another output" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
@@ -33,7 +33,7 @@ test "no output may touch an input, its sidecars or another output" {
         std.sys.Fs.symlink(light, "$root/link.fit")?
         let before = std.sys.Fs.read(light)?
         let common = [light.clone(), "--ref", other.clone(), "--darks", "$root/darks"]
-        let targets = [light.clone(), "$light.json", "$light.png", "$light.stats.json", other.clone(), "$other.json", "$other.stats.json", "$other.png", dark.clone(), "$root/darks/new.fit", "$root/alias/l.fits", "$root/link.fit", "$root/missing/x.fit", "$root/in"]
+        let targets = [light.clone(), other.clone(), dark.clone(), "$root/darks/new.fit", "$root/alias/l.fits", "$root/link.fit", "$root/missing/x.fit", "$root/in"]
         for target in targets {
             for option in ["--out", "--json", "--preview", "--save-transforms"] {
                 let words = [word.clone() for word in common]
@@ -91,6 +91,8 @@ test "mixed targets, mixed filters and frames in the wrong role are refused" {
             [light.clone(), "--sigma-low", "0"],
             [light.clone(), "--max-rms", "nan"],
             [light.clone(), "--threads", "0"],
+            [light.clone(), "--exclude-header", ""],
+            [light.clone(), "--exclude-header", "SITE LAT"],
             [light.clone(), "--max-mem", "0"],
             [],
         ]

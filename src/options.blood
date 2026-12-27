@@ -30,3 +30,5 @@ pub fn above_zero(name: str, value: f64) -> f64 fails { cli.Usage } {
     if !value.is_finite() || value <= 0.0 { fail cli.refuse("$name must be a finite number above 0") }
     value
 }
+
+pub fn excluded_cards(given: Vec<str>) -> Vec<str> fails { cli.Usage } { bfits_fits.excluded_cards(given) catch { bfits_fits.Fault { reason } => fail cli.refuse(reason) } }

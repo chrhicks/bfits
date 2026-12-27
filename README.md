@@ -15,7 +15,7 @@ fetch` downloads the `image` package pinned in `package.lock`.
 # Download the one package that isn't in this repository
 blood pkg fetch
 
-# Check, lint, and run all 521 release tests across the workspace
+# Check, lint, and run all 551 release tests across the workspace
 blood check
 blood lint src/*.blood packages/*/src/*.blood
 blood test --release
@@ -64,8 +64,35 @@ the folder it looked in. If `XDG_DATA_HOME` is set, the default is
 `$XDG_DATA_HOME/siril/siril-spcc-database`. For any other folder, pass
 `--spcc-db <DIR>` or set `BFITS_SPCC_DB`.
 
-The star spectra need no setup: `spcc` downloads them on the first run of a field
-and keeps them, see [`spcc`](#spcc).
+### Star spectra for `spcc`
+
+These need no setup: `spcc` downloads the spectra of a field on its first run and
+keeps them. A `bfits-xp` version 1 catalogue is better, on this computer or on a
+web server:
+
+```sh
+export BFITS_GAIA_CATALOG=/path/to/gaia-xp
+bfits spcc stack-solved.fit --sensor "Sony IMX571" --gaia-source local --out colour.fit
+```
+
+It holds the Gaia DR3 spectra down to G 15, every 4 nm from 336 to 1020 nm. GAVO
+has one point every 10 nm, which is too coarse for narrow filters: on a dual-band
+test stack that put red off by about 1%, and the catalogue takes this error away.
+There is no public mirror yet. [`tools/gaia-xp-build`](tools/gaia-xp-build/README.md)
+builds the catalogue, for the whole sky or for some tiles, from ESA's files.
+
+The star data is ESA's, under [CC BY-NC 3.0 IGO](https://creativecommons.org/licenses/by-nc/3.0/igo/):
+commercial use needs ESA's permission. This covers the data, not `bfits`. Pictures
+made with it should carry this credit and cite both papers:
+
+> This work has made use of data from the European Space Agency (ESA) mission
+> [Gaia](https://www.cosmos.esa.int/gaia), processed by the Gaia Data Processing and
+> Analysis Consortium ([DPAC](https://www.cosmos.esa.int/web/gaia/dpac/consortium)).
+> Funding for the DPAC has been provided by national institutions, in particular the
+> institutions participating in the Gaia Multilateral Agreement.
+
+- Gaia Collaboration, T. Prusti et al. (2016), [A&A 595, A1](https://doi.org/10.1051/0004-6361/201629272)
+- Gaia Collaboration, A. Vallenari et al. (2023), [A&A 674, A1](https://doi.org/10.1051/0004-6361/202243940)
 
 ## Commands
 
@@ -133,7 +160,7 @@ Useful flags:
 - `--ignore-filter` matches lights and flats without comparing `FILTER` header cards.
 - `--uncooled-temp-tolerance <C>` widens dark temperature matching for uncooled cameras without `SET-TEMP` above 0 °C (default `10`). When `--bias` or `--dark-flats` is supplied without `--darks`, the master bias/dark-flat is subtracted from both flats and lights. Hot pixels in darks are detected against a local 5×5 neighborhood so amp glow is not masked.
 - Darks with a `CCD-TEMP` near the light's are used before darks without one. Calibration frames with different `OFFSET` values are never averaged: the light's `OFFSET` decides, or the most common one when the light has none, and a note names the choice.
-- Non-private pointing and optics cards (`RA`, `DEC`, `OBJCTRA`, `OBJCTDEC`, `FOCALLEN`, `XPIXSZ`, `YPIXSZ`) are copied from the reference light into the stack header.
+- The header cards of the reference light are copied into the stack, see [Header cards](#header-cards).
 - `--max-mem <MiB>` caps stacking memory (default `2048`), including the buffers that unpack `.fits.fz` frames. With less memory `stack` uses fewer threads and files at once. A limit that is too small is refused before any pixel is unpacked, and the message names the least that works. Frames whose headers don't fit the stack are never unpacked.
 - `--list <FILE>` reads additional light paths from a newline-delimited file.
 
@@ -195,7 +222,7 @@ bfits background stack.fit --mode uneven --out flat.fit --overwrite \
 - `--mode gradient` fits a tilted plane per channel, with adaptive wide-band tilt refitting on emission-filled frames so dark-sky RGB balance holds without subtracting nebulosity.
 - `--mode uneven` fits a smooth background surface across masked sky sample boxes (`--boxes`, `--box-size`, `--smoothing`, `--tolerance`).
 - `--sky-level neutralize|preserve` either brings RGB channels to one sky level (default `neutralize`) or preserves each channel's own level.
-- `-o`, `--out`, and `--output` all name the destination FITS path. Existing outputs are refused unless `--overwrite` is passed; the input file and its `.json`, `.stats.json` and `.png` sidecars are never overwritten.
+- `-o`, `--out`, and `--output` all name the destination FITS path. Existing outputs are refused unless `--overwrite` is passed; the input file is never overwritten, not even with `--overwrite`.
 - A complete sky position is copied to the result, with its TAN-SIP or TPV (`PVi_j`) distortion terms. One that is incomplete is left out as a whole, with a note.
 
 ### `solve`
@@ -213,7 +240,7 @@ bfits solve stack.fit --ra 23.46 --dec 30.64 --radius 5 --fov 2.24
 - `--catalog <DIR>` (or `BFITS_CATALOG`) names a folder with the 1,476 `d05_*.1476`, `d50_*.1476`, or `d80_*.1476` star files (the deepest set present is used, and must be complete). They are read directly; there is no index to build.
 - `--ra`, `--dec` (decimal degrees) and `--fov` narrow the search, and are taken from the header when absent. In the header, `RA` and `DEC` may be decimal degrees or sexagesimal text (hours and degrees). Without `--radius`, a search that finds nothing within 15° goes on over the whole sky; without explicit `--fov*`, a failed header height falls back to blind FOV search. Explicit `--radius`, `--fov`, `--fov-min` and `--fov-max` are strict limits on the answer.
 - `--projection tan-sip` (default) writes third-order lens distortion terms; `tan` writes a plain gnomonic position for programs that can't read them.
-- `-o`, `--out`, and `--output` write a copy with the same pixels and the position cards, without site, observer, date or mount cards.
+- `-o`, `--out`, and `--output` write a copy with the same pixels and cards. The new position replaces an old one as a whole.
 - Fields from 0.1° to 60° high are supported (`d50`/`d80` recommended below 0.25°).
 - Exit codes: `0` solved, `3` no position found, `2` bad arguments, paths, picture or catalogue, `1` reading or writing failed.
 
@@ -238,7 +265,10 @@ bfits spcc --list-sensors
 - `--wb-ref <NAME>` picks what comes out white: `Average Spiral Galaxy` (default), `G2V`, or any name from `--list-wb-refs`.
 - `--bg-neutralize` (default) also gives the sky one level in all colours; `--no-bg-neutralize` leaves it alone. Green is never changed by default, nothing is cut at 0 or 1, and aperture photometry scales automatically for oversampled stars (`FWHM > 6 px`).
 - `--min-stars <N>` (8 to 1000, default `20`) sets how many usable stars are needed. A picture smaller than 0.25 square degrees may go down to 8. Below 20, their colours must agree closely, and a warning says so.
-- Star spectra come from the GAVO data centre in Heidelberg through `curl` on `PATH` (with `/usr/bin/curl` fallback). If GAVO fails or times out within `--network-timeout` (default `120` s total), `spcc` falls back automatically to Siril's published Gaia XP catalogue on Zenodo (record `17988559`, Knagg-Baugh, Richard, Melis, Cass; CC BY-NC 3.0 IGO) and names the source in the output. Narrow fields with few bright stars also get fainter spectra, G 15 up to and including 17.65, from GAVO only: the Zenodo record stops at G 15. Without them `spcc` goes on with the brighter stars and warns. Requests hold sky tile numbers and brightness limits only, under `bfits/1.0`, and tiles are cached in `--gaia-cache <DIR>` (or `BFITS_GAIA_CACHE`, default `bfits/gaia-xp` in your cache folder) so later runs need no network. `--offline` never asks.
+- `--gaia-catalog <DIR>` (or `BFITS_GAIA_CATALOG`) names a folder with a `bfits-xp` catalogue, see [Star spectra](#star-spectra-for-spcc). It is only read. `--gaia-mirror <URL>` (or `BFITS_GAIA_MIRROR`) names the same files on an `https` server that answers range requests.
+- `--gaia-source auto|local|mirror|gavo|zenodo` picks where spectra come from. `auto` (default) tries the local catalogue, the mirror, GAVO and Zenodo in this order. Any other choice uses only that source. The output names the source that was used.
+- Without a catalogue or a mirror, spectra come from the GAVO data centre in Heidelberg. If GAVO fails or times out, `spcc` falls back to Siril's published Gaia XP catalogue on Zenodo (record `17988559`, Knagg-Baugh, Richard, Melis, Cass; CC BY-NC 3.0 IGO). Narrow fields with few bright stars also get fainter spectra, G 15 up to and including 17.65, from GAVO only. Without them `spcc` goes on with the brighter stars and warns.
+- Downloads go through `curl` on `PATH` (with `/usr/bin/curl` fallback) and may take `--network-timeout` seconds in total (default `120`). Requests hold sky tile numbers, brightness limits and file names only, under `bfits/1.1`. What was downloaded stays in `--gaia-cache <DIR>` (or `BFITS_GAIA_CACHE`, default `bfits/gaia-xp` in your cache folder), so later runs need no network. `--offline` never asks.
 - Exit codes: `0` written, `3` too few stars or no position found, `2` bad arguments, names, paths or picture, `1` reading, writing or the network failed.
 
 ## Performance
@@ -271,15 +301,31 @@ Every command reads plain FITS files, multi-extension files (MEF), and packed
 - **`.fits.fz`:** tile-compressed pictures with `RICE_1`, `GZIP_1`, `GZIP_2`, or `NOCOMPRESS`, 16-bit or 32-bit float, including `SUBTRACTIVE_DITHER_1` and `_2`. `stack` reads packed frames in strips, so memory stays within `--max-mem`.
 - **Overscan:** only the part named by `TRIMSEC`, or else `DATASEC`, is read. `CRPIX` and the Bayer pattern move with it, and a note gives the columns and rows. `--no-trim` reads the whole picture. Lights, darks and flats must have the same size after trimming.
 
+### Header cards
+
+`stack`, `livestack`, `background`, `solve` and `spcc` copy the header cards of
+their input as they are, also date, observer, site, `HISTORY` and `COMMENT`. For
+`stack` and `livestack` that is the reference light. Leave out what you don't want
+to share:
+
+```sh
+bfits stack lights/ --out stack.fit \
+  --exclude-header SITELAT --exclude-header SITELONG --exclude-header OBSERVER
+```
+
+- `--exclude-header <CARD>` takes one exact card name in any case. Repeat it for more cards.
+- Cards that describe the file or its pixels (`BITPIX`, `NAXIS`, `BZERO`, `ROWORDER` and the like) are written new, not copied, and can't be excluded. Neither can a position found by `solve` or `spcc --solve`, nor the `HISTORY` lines that `bfits` adds itself.
+- `stack` and `livestack` don't copy a position, the Bayer pattern or overscan cards from the light. `EXPTIME`, binning and pixel sizes are those of the stack.
+
 ### Pictures
 
 - **Frame inputs:** 16-bit unsigned integer FITS (`BITPIX=16`, `BZERO=32768`) with `RGGB`, `BGGR`, `GRBG`, or `GBRG` Bayer pattern (or mono without `BAYERPAT`, plus `COLORTYP` and lowercase `BAYERPAT` aliases), up to 2³² − 1 pixels. 32-bit float lights (`BITPIX=-32`, one plane) are read from 0 to 1 or in camera counts: levels are reported in the frame's own unit, and `NaN` or infinite pixels are left out. The lights of one stack need one pixel format. Signed data (no `BZERO`) is read too when every pixel is 0 or above. Common header aliases (`EXPOSURE`, `PIXSIZE1`, `ISO`, `DARKFLAT`, `Flat Dark`, `MASTER DARK`/`FLAT`/`BIAS`) and pre-built 32-bit float master calibration frames are supported.
 - **Refused pixels:** `analyze`, `preview`, `batch`, `stack` and `livestack` work on levels from 0 to 65535. A frame with signed pixels below zero, a `BLANK` card or any other `BZERO` is refused with exit code `2`, never clipped. Among good lights, `stack` and `livestack` leave such a frame out and give the reason in the report (`negative-pixels`, `blank-pixels`); a refused dark or flat that the stack needs stops the run.
 - **Row order:** a file without `ROWORDER` is read as `BOTTOM-UP`, the FITS 4.0 convention, by every command. `ROWORDER='TOP-DOWN'` puts the first stored row at the top. The Bayer pattern always starts at the first stored row. Darks and flats need the same row order as the lights.
-- **Stack output & `background` I/O:** 32-bit float FITS (`BITPIX=-32`, `NAXIS=3` RGB or `NAXIS=2` mono for monochrome stacks and `background`), `ROWORDER='TOP-DOWN'`, finite values only (no `NaN` or `Inf`). Site/observer metadata cards are not copied into `background`, `solve` or `spcc` outputs.
+- **Stack output & `background` I/O:** 32-bit float FITS (`BITPIX=-32`, `NAXIS=3` RGB or `NAXIS=2` mono for monochrome stacks and `background`), `ROWORDER='TOP-DOWN'`, finite values only (no `NaN` or `Inf`).
 - **`solve` input:** `NAXIS=2` or `3`, 16-bit integer (signed or unsigned, any `BZERO`/`BSCALE`, `BLANK`) or 32-bit float FITS, 1 or 3 planes.
 - **`spcc` input:** 32-bit float FITS with 3 planes and a TAN, TAN-SIP, or TPV position.
-- **Path safety:** every command canonicalizes paths and refuses to overwrite input frames, sidecars beside inputs, or colliding outputs. Output files are written atomically via temporary sibling files and renamed on completion.
+- **Path safety:** every command canonicalizes paths and refuses to overwrite input frames, also through links, or to write two outputs to one file. Any other name beside an input is free. Output files are written atomically via temporary sibling files and renamed on completion.
 - **Determinism:** `analyze`, `stack`, `livestack`, `background`, `solve`, and `spcc` produce byte-identical outputs across `--threads` counts (`1`, `4`, `8`).
 
 ## Workspace

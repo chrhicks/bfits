@@ -257,7 +257,7 @@ test "a preview without a stated row order is drawn bottom-up" {
     }
 }
 
-test "private cards never reach the picture, the report or the messages" {
+test "cards reach the picture, but not the report or the messages" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
@@ -268,34 +268,32 @@ test "private cards never reach the picture, the report or the messages" {
         let after = std.sys.Fs.read("$base/out.fits")?
         let header = bfits_bg.read_header(after)?
         let text = std.sys.Fs.read_text("$base/out.json")?
-        for shown in [after[0..header.data_at].to_str()?, text.clone(), answer.out.clone(), answer.err.clone()] {
+        for shown in [text.clone(), answer.out.clone(), answer.err.clone()] {
             for secret in ["Planted", "33.45", "112.07", "2020-01", base.clone()] { assert !shown.contains(secret) }
         }
+        for name in ["OBSERVER", "DATE-OBS", "TELESCOP", "SITELAT", "SITELONG"] { assert bfits_bg.find_card(header.cards, name).is_some() }
         assert bfits_bg.card_text(header.cards, "INSTRUME") == Option.Some("Example Cam") && bfits_bg.card_number(header.cards, "EXPTIME") == Option.Some(300.0)
-        assert bfits_bg.card_text(header.cards, "PROGRAM") == Option.Some("bfits 1.0.1") && bfits_bg.card_text(header.cards, "CTYPE1") == Option.Some("RA---TAN-SIP")
+        assert bfits_bg.card_text(header.cards, "PROGRAM") == Option.Some("bfits 1.1.0") && bfits_bg.card_text(header.cards, "CTYPE1") == Option.Some("RA---TAN-SIP")
         assert after[0..header.data_at].to_str()?.contains("HISTORY spcc kr=1.")
         assert !text.contains("149.1") && !text.contains("20.7,")
         assert has_warning(report_in(text)?, "filterCardLooksNarrow")? && answer.err.contains("--narrowband hoo")
     }
 }
 
-test "outputs never replace the input, its side files or anything in a data folder" {
+test "outputs never replace the input or anything in a data folder" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
         let _ = write_scene(base, Shot {})?
         let input = std.sys.Fs.read("$base/in.fits")?
-        std.sys.Fs.write("$base/in.fits.json", std.bytes.of_str("mine"))?
         std.sys.Fs.write("$base/old.fits", std.bytes.of_str("old"))?
         std.sys.Fs.symlink("$base/in.fits", "$base/link.fits")?
-        std.sys.Fs.symlink("$base/in.fits.json", "$base/link.json")?
         std.sys.Fs.link_os(std.path.OsPath.from_str("$base/in.fits"), std.path.OsPath.from_str("$base/hard.fits"))?
         let before = files_in(base)
         for bad in [
             ("$base/in.fits", "", ""), ("$base/link.fits", "", ""), ("$base/hard.fits", "", ""),
-            ("$base/in.fits.json", "", ""), ("$base/in.fits.stats.json", "", ""), ("$base/in.fits.png", "", ""), ("$base/link.json", "", ""),
-            ("$base/out.fits", "--json", "$base/in.fits.stats.json"), ("$base/out.fits", "--preview", "$base/in.fits.png"), ("$base/out.fits", "--json", "$base/in.fits"),
+            ("$base/out.fits", "--json", "$base/in.fits"), ("$base/out.fits", "--preview", "$base/link.fits"),
             ("$base/out.fits", "--json", "$base/out.fits"), ("$base/out.fits", "--preview", "$base/curves/x.png"), ("$base/cache/out.fits", "", ""),
             ("-", "", ""), ("$base/none/out.fits", "", ""), ("$base/curves", "", ""),
         ] {
@@ -304,11 +302,34 @@ test "outputs never replace the input, its side files or anything in a data fold
             assert answer_to(base, words)?.code == 2
         }
         assert files_in(base) == before
-        assert std.sys.Fs.read("$base/in.fits")? == input && std.sys.Fs.read_text("$base/in.fits.json")? == "mine"
+        assert std.sys.Fs.read("$base/in.fits")? == input
         let kept = answer_to(base, ["-o", "$base/old.fits"])?
         assert kept.code == 2 && kept.err.contains("--overwrite") && std.sys.Fs.read_text("$base/old.fits")? == "old"
         assert answer_to(base, ["-o", "$base/old.fits", "--overwrite"])?.code == 0
         assert std.sys.Fs.read("$base/old.fits")?.len() > 1000
+        assert answer_to(base, ["-o", "$base/beside.fits", "--json", "$base/in.fits.stats.json", "--preview", "$base/in.fits.png"])?.code == 0
+        assert answer_to(base, ["-o", "$base/more.fits", "--json", "$base/in.fits.json"])?.code == 0
+        for name in ["in.fits.stats.json", "in.fits.png", "in.fits.json"] { assert std.sys.Fs.exists("$base/$name")? }
+        assert std.sys.Fs.read("$base/in.fits")? == input
+    }
+}
+
+test "cards are copied by default, and only the excluded ones are left out" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot {})?
+        std.sys.Fs.write("$base/in.fits", bfits_fits.with_cards(std.sys.Fs.read("$base/in.fits")?, bfits_fits.NIGHT_CARDS))?
+        assert answer_to(base, ["-o", "$base/out.fits"])?.code == 0
+        let whole = std.sys.Fs.read("$base/out.fits")?
+        assert bfits_fits.keeps_night(whole) && bfits_bg.card_text(bfits_bg.read_header(whole)?.cards, "CTYPE1") == Option.Some("RA---TAN-SIP")
+        let words: Vec<str> = ["-o", "$base/cut.fits"]
+        for word in bfits_fits.NIGHT_EXCLUSIONS { words.push(word.clone()) }
+        assert answer_to(base, words)?.code == 0
+        assert bfits_fits.lacks_only_excluded(whole, std.sys.Fs.read("$base/cut.fits")?)
+        for wrong in ["", " ", "SITE LAT", "SITELATITUDE"] { assert answer_to(base, ["-o", "$base/no.fits", "--exclude-header", wrong.clone()])?.code == 2 }
+        assert !std.sys.Fs.exists("$base/no.fits")?
     }
 }
 

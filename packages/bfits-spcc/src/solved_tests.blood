@@ -32,7 +32,7 @@ test "a picture without a position is placed by its stars first" {
         assert number_at(report.get("stars")?, "used")? > 100.0
         let after = std.sys.Fs.read("$base/out.fits")?
         let header = bfits_bg.read_header(after)?
-        assert bfits_bg.card_text(header.cards, "CTYPE1") == Option.Some("RA---TAN-SIP") && !after[0..header.data_at].to_str()?.contains("Planted")
+        assert bfits_bg.card_text(header.cards, "CTYPE1") == Option.Some("RA---TAN-SIP") && bfits_bg.card_text(header.cards, "OBSERVER") == Option.Some("Planted Person") && bfits_fits.has_each_value_once(after)
         assert (try read_position(header.cards, picture_frame(after)?, Config {})) is .Ok(_)
     }
 }

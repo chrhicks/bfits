@@ -1,7 +1,7 @@
 namespace bfits_solve
 
 pub const PROGRAM_NAME: str = "bfits"
-pub const PROGRAM_VERSION: str = "1.0.1"
+pub const PROGRAM_VERSION: str = "1.1.0"
 const EQUINOX_J2000: str = "2000.0"
 const HISTORY_DECIMALS: u8 = 3
 const FULL_TURN_DEGREES: f64 = 360.0
@@ -74,9 +74,12 @@ pub fn write_position(solution: Solution, mut out: HeaderWriter) {
         out.whole("BP_ORDER", INVERSE_ORDER)
         for term in sip.inverse { out.real("BP_${term.x_power}_${term.y_power}", term.on_y) }
     }
-    let rms = ""
-    std.text.push_f64_trimmed(mut rms, solution.rms_arcseconds(), HISTORY_DECIMALS)
     out.logical("PLTSOLVD", true)
     out.text("PROGRAM", "$PROGRAM_NAME $PROGRAM_VERSION")
-    out.history("solve $projection matched=${solution.matched} rms=$rms logodds=${solution.score.floor().to_u64()}")
+}
+
+pub fn write_history(solution: Solution, mut out: HeaderWriter) {
+    let rms = ""
+    std.text.push_f64_trimmed(mut rms, solution.rms_arcseconds(), HISTORY_DECIMALS)
+    out.history("solve ${solution.projection().name()} matched=${solution.matched} rms=$rms logodds=${solution.score.floor().to_u64()}")
 }

@@ -49,7 +49,7 @@ test "a solved stack gives a report, a position file and a copy that background 
         assert said.code == 0 && said.out.is_empty()
         let report = std.json.decode_value_bytes(std.bytes.of_str(std.sys.Fs.read_text("$root/out.json")?), 16)?
         assert report.get("solved")? is .Bool(true)
-        assert text_of(report, "program")? == "bfits" && text_of(report, "version")? == "1.0.1" && text_of(report, "projection")? == "TAN-SIP"
+        assert text_of(report, "program")? == "bfits" && text_of(report, "version")? == "1.1.0" && text_of(report, "projection")? == "TAN-SIP"
         assert bfits_solve.miss_arcseconds(report, SHOT)? < 3.0
         let before = std.sys.Fs.read("$root/in.fits")?
         let after = std.sys.Fs.read("$root/out.fits")?
@@ -58,7 +58,7 @@ test "a solved stack gives a report, a position file and a copy that background 
         assert before[old.data_at..old.data_at + old.data_bytes()] == after[new.data_at..new.data_at + new.data_bytes()]
         let header = std.text.from_utf8_slice(after[0..new.data_at])?
         assert header.contains("'RA---TAN-SIP'") && header.contains("'DEC--TAN-SIP'") && header.contains("'M 42")
-        for gone in ["Planted", "33.45", "112.07", "2020-01", "SITELAT", "OBSERVER", "DATE-OBS"] { assert !header.contains(gone) }
+        for kept in ["Planted Person", "33.45", "-112.07", "2020-01-01T03:00:00"] { assert header.contains(kept) }
         provide { std.sys.Stdio.Capture, std.sys.Env.Empty } { assert bfits.run(["background", "$root/out.fits", "--out", "$root/flat.fits"]) == 0 }
     }
 }
@@ -123,21 +123,23 @@ test "tan and tan-sip both solve, and threads change no byte" {
     }
 }
 
-test "the json, stats and preview files beside the input survive --overwrite" {
+test "the names beside the input are free, and the input itself never is" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.r#test.TempDir.with_prefix("bfits-solve")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let root = folder.path().clone()
         prepare(root)?
         for name in ["in.fits.json", "in.fits.stats.json", "in.fits.png"] {
-            std.sys.Fs.write("$root/$name", std.bytes.of_str("keep $name"))?
-            for option in ["--out", "--wcs", "--json"] {
-                let said = say(root, "@in.fits --catalog @sky $option @$name --overwrite")?
-                assert said.code == 2 && said.out.is_empty()
-                assert said.err.contains("beside the input")
-                assert std.sys.Fs.read_text("$root/$name")? == "keep $name"
-            }
+            assert say(root, "@in.fits --catalog @sky --json @$name")?.code == 0
+            assert std.sys.Fs.exists("$root/$name")?
+            assert say(root, "@in.fits --catalog @sky --json @$name")?.code == 2
         }
+        let before = std.sys.Fs.read("$root/in.fits")?
+        for option in ["--out", "--wcs", "--json"] {
+            let said = say(root, "@in.fits --catalog @sky $option @in.fits --overwrite")?
+            assert said.code == 2 && said.out.is_empty()
+        }
+        assert std.sys.Fs.read("$root/in.fits")? == before
     }
 }
 

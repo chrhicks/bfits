@@ -60,7 +60,7 @@ test "no result may land among the inputs" {
         assert planned(["$root/in"], "$root/in").contains("inside an input directory")
         assert planned(["$root/in"], "$root/in/new/deep").contains("inside an input directory")
         assert planned(["$root/in"], "$root/other/../in/new").contains("inside an input directory")
-        assert planned(["$root/in/night/a.fits"], "$root/in/night").contains("would touch the input")
+        assert planned(["$root/in/night/a.fits"], "$root/in/night") == " a.fits"
         assert planned(["$root/in"], "$root/inside") == " night/a.fits"
         assert planned(["$root/in/night/a.fits"], "$root/in") == " a.fits"
     }
@@ -75,7 +75,7 @@ test "links do not hide the inputs" {
         std.sys.Fs.symlink("$root/in", "$root/link")?
         assert planned(["$root/in"], "$root/link").contains("inside an input directory")
         assert planned(["$root/link"], "$root/in/new").contains("inside an input directory")
-        assert planned(["$root/link/a.fits"], "$root/in").contains("would touch the input")
+        assert protected("$root/link/a.fits", ["$root/in/a.fits"])
     }
 }
 
@@ -118,19 +118,15 @@ test "a single frame is never its own output" {
     }
 }
 
-test "a single frame keeps the sidecars beside it" {
+test "the names beside a frame are free" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
         write("$root/in/a.fits")?
-        write("$root/links/notes.txt")?
-        std.sys.Fs.symlink("$root/in/a.fits", "$root/links/b.fits")?
-        for sidecar in ["in/a.fits.stats.json", "in/a.fits.png", "links/b.fits.stats.json", "links/b.fits.png"] {
-            assert protected("$root/links/b.fits", ["$root/$sidecar"])
-        }
-        assert protected("$root/in/a.fits", ["$root/missing/../in/a.fits.png"])
-        assert !protected("$root/in/a.fits", ["$root/out/a.fits.png", "$root/out/a.fits.stats.json"])
+        assert !protected("$root/in/a.fits", ["$root/in/a.fits.json", "$root/in/a.fits.stats.json", "$root/in/a.fits.png"])
+        assert protected("$root/in/a.fits", ["$root/in/a.fits.png", "$root/missing/../in/a.fits.png"])
+        assert planned(["$root/in/a.fits"], "$root/in") == " a.fits"
     }
 }
 
@@ -141,10 +137,10 @@ test "an output link is checked where it stands and where it leads" {
         let root = dir.path()
         write("$root/in/a.fits")?
         write("$root/out/kept.txt")?
-        std.sys.Fs.symlink("$root/out/kept.txt", "$root/in/a.fits.png")?
-        std.sys.Fs.symlink("$root/in/a.fits.stats.json", "$root/out/dangling.json")?
-        assert protected("$root/in/a.fits", ["$root/in/a.fits.png"])
-        assert protected("$root/in/a.fits", ["$root/out/dangling.json"])
+        std.sys.Fs.symlink("$root/in/a.fits", "$root/out/to-input.png")?
+        std.sys.Fs.symlink("$root/out/kept.txt", "$root/out/to-kept.png")?
+        assert protected("$root/in/a.fits", ["$root/out/to-input.png"])
+        assert protected("$root/in/a.fits", ["$root/out/kept.txt", "$root/out/to-kept.png"])
         assert !protected("$root/in/a.fits", ["$root/out/kept.txt"])
     }
 }
@@ -161,7 +157,7 @@ test "a missing folder and .. do not hide a link" {
         for out in ["missing/../alias", "missing/deep/../../alias/new", "missing/../second", "alias/missing/../new", "missing/../missing/../alias"] {
             assert planned(["$root/in"], "$root/$out").contains("inside an input directory")
         }
-        assert planned(["$root/in/a.fits"], "$root/missing/../alias").contains("would touch the input")
+        assert protected("$root/in/a.fits", ["$root/missing/../alias/a.fits"])
         assert planned(["$root/in"], "$root/missing/../loop").contains("cannot resolve")
         assert planned(["$root/in"], "$root/missing/../alias/../out") == " a.fits"
     }
@@ -177,7 +173,7 @@ test "directory files sort by their whole relative path" {
     }
 }
 
-test "commands refuse to overwrite and leave every file alone" {
+test "commands never write over a frame, and may write beside it" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
@@ -185,19 +181,21 @@ test "commands refuse to overwrite and leave every file alone" {
         let frame = "$root/in/i.fits"
         std.sys.Fs.make_dir_all("$root/in")?
         std.sys.Fs.write_atomic(frame, bfits.scene.Scene.sky(64, 64, [800.0, 900.0, 900.0, 700.0], 10.0, 1).camera_file())?
-        std.sys.Fs.write_atomic("$frame.stats.json", "stats sentinel")?
-        std.sys.Fs.write_atomic("$frame.png", "preview sentinel")?
         std.sys.Fs.symlink("$root/in", "$root/alias")?
         let before = std.sys.Fs.read(frame)?
-        assert bfits.run(["analyze", frame.clone(), "--json", "$frame.stats.json"]) == 2
-        assert bfits.run(["analyze", frame.clone(), "--preview", "$frame.png"]) == 2
-        assert bfits.run(["preview", frame.clone(), "--out", "$frame.png"]) == 2
-        assert bfits.run(["batch", frame.clone(), "--out", "$root/missing/../alias"]) == 2
+        for path in [frame.clone(), "$root/alias/i.fits", "$root/missing/../alias/i.fits"] {
+            assert bfits.run(["analyze", frame.clone(), "--json", path.clone()]) == 2
+            assert bfits.run(["analyze", frame.clone(), "--preview", path.clone()]) == 2
+            assert bfits.run(["preview", frame.clone(), "--out", path.clone()]) == 2
+        }
+        assert bfits.run(["analyze", frame.clone(), "--preview", "$frame.png", "--json", "$frame.png"]) == 2
+        assert bfits.run(["batch", "$root/in", "--out", "$root/missing/../alias"]) == 2
+        assert std.sys.Fs.list("$root/in")?.len() == 1
+        assert bfits.run(["analyze", frame.clone(), "--preview", "$frame.png", "--json", "$frame.json"]) == 0
+        assert bfits.run(["analyze", frame.clone(), "--json", "$frame.stats.json"]) == 0
+        assert std.sys.Fs.list("$root/in")?.len() == 4
         assert !std.sys.Fs.exists("$root/missing")?
         assert std.sys.Fs.read(frame)? == before
-        assert std.sys.Fs.read_text("$frame.stats.json")? == "stats sentinel"
-        assert std.sys.Fs.read_text("$frame.png")? == "preview sentinel"
-        assert std.sys.Fs.list("$root/in")?.len() == 3
         assert bfits.run(["batch", frame.clone(), "--out", "$root/missing/../out"]) == 0
         assert std.sys.Fs.exists("$root/out/i.fits.png")?
         assert std.sys.Fs.exists("$root/out/i.fits.stats.json")?

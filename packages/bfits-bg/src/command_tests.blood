@@ -55,7 +55,7 @@ test "a run writes the result, the preview, the model and the report" {
         assert card_text(header.cards, "CTYPE1") == Option.Some("RA---TAN")
         assert card_number(header.cards, "EXPTIME") == Option.Some(300.0)
         assert card_number(header.cards, "CRVAL1") == Option.Some(120.5)
-        for gone in ["OBSERVER", "DATE-OBS", "SITELAT"] { assert find_card(header.cards, gone).is_none() }
+        for name in ["OBSERVER", "DATE-OBS", "SITELAT"] { assert find_card(header.cards, name).is_some() }
 
         let picture = image.png_decode(std.sys.Fs.read(at(base, "p.png"))?, image.Caps.default(), .Libpng)?
         assert picture.w == (SIDE).to_u32() && picture.h == (SIDE * 3 / 4).to_u32()
@@ -135,27 +135,42 @@ test "paths that would lose data are refused" {
     }
 }
 
-test "the files beside the input are never written, by any name" {
+test "the usual names beside the input are free, and the input itself never is" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-bg")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
-        std.sys.Fs.create_dir(at(base, "other"))?
-        std.sys.Fs.write_atomic(at(base, "in.fits"), small_stack(1))?
-        std.sys.Fs.symlink("../in.fits", at(base, "other/link.fits"))?
-        std.sys.Fs.write_atomic(at(base, "in.fits.json"), std.bytes.of_str("mine"))?
-        std.sys.Fs.symlink("in.fits.json", at(base, "to-json"))?
-        std.sys.Fs.link_os(std.path.OsPath.from_str(at(base, "in.fits.json")), std.path.OsPath.from_str(at(base, "twin.json")))?
-        for name in ["in.fits.json", "in.fits.stats.json", "in.fits.png", "other/../in.fits.png", "to-json", "twin.json"] {
-            for option in ["-o", "--preview", "--model", "--json"] {
-                let line = if option == "-o" { "in.fits -o $name --overwrite" } else { "in.fits -o fresh.fits $option $name --overwrite" }
-                assert run_background(parsed(in_folder(line, base))?) == 2
-            }
+        let input = small_stack(1)
+        std.sys.Fs.write_atomic(at(base, "in.fits"), input)?
+        assert run_background(parsed(in_folder("in.fits -o out.fits --preview in.fits.png --json in.fits.json --model in.fits.stats.json", base))?) == 0
+        for name in ["out.fits", "in.fits.png", "in.fits.json", "in.fits.stats.json"] { assert std.sys.Fs.exists(at(base, name))? }
+        for option in ["--preview", "--json", "--model"] {
+            assert run_background(parsed(in_folder("in.fits -o new.fits $option in.fits.png", base))?) == 2
+            assert run_background(parsed(in_folder("in.fits -o new.fits $option in.fits --overwrite", base))?) == 2
         }
-        for name in ["other/link.fits.json", "in.fits.json", "in.fits.png"] { assert run_background(parsed(in_folder("other/link.fits -o $name --overwrite", base))?) == 2 }
-        for name in ["fresh.fits", "in.fits.stats.json", "in.fits.png", "other/link.fits.json"] { assert !std.sys.Fs.exists(at(base, name))? }
-        assert std.sys.Fs.read(at(base, "in.fits.json"))? == std.bytes.of_str("mine")
-        assert run_background(parsed(in_folder("in.fits -o in.json --json in.stats.json --preview in.png", base))?) == 0
+        assert run_background(parsed(in_folder("in.fits -o in.fits --overwrite", base))?) == 2
+        assert !std.sys.Fs.exists(at(base, "new.fits"))? && std.sys.Fs.read(at(base, "in.fits"))? == input
+        assert run_background(parsed(in_folder("in.fits -o out.fits --preview in.fits.png --overwrite", base))?) == 0
+    }
+}
+
+test "cards are copied by default, and only the excluded ones are left out" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-bg")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        std.sys.Fs.write_atomic(at(base, "in.fits"), bfits_fits.with_cards(small_stack(3), bfits_fits.NIGHT_CARDS))?
+        assert run_background(parsed(in_folder("in.fits -o out.fits", base))?) == 0
+        let whole = std.sys.Fs.read(at(base, "out.fits"))?
+        assert bfits_fits.keeps_night(whole) && card_text(read_header(whole)?.cards, "CTYPE1") == Option.Some("RA---TAN")
+        let words: Vec<str> = [at(base, "in.fits"), "-o", at(base, "cut.fits")]
+        for word in bfits_fits.NIGHT_EXCLUSIONS { words.push(word.clone()) }
+        assert run_background(parsed(words)?) == 0
+        assert bfits_fits.lacks_only_excluded(whole, std.sys.Fs.read(at(base, "cut.fits"))?)
+        assert run_background(parsed([at(base, "in.fits"), "-o", at(base, "firm.fits"), "--exclude-header", "BITPIX", "--exclude-header", "program"])?) == 0
+        assert std.sys.Fs.read(at(base, "firm.fits"))? == whole
+        for wrong in ["", " ", "SITE LAT", "SITELATITUDE", "A,B"] { assert run_background(parsed([at(base, "in.fits"), "-o", at(base, "no.fits"), "--exclude-header", wrong.clone()])?) == 2 }
+        assert !std.sys.Fs.exists(at(base, "no.fits"))?
     }
 }
 

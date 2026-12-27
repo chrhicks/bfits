@@ -18,7 +18,7 @@ priv fn one(dir: std.r#test.TempDir, name: str, more: Vec<str>, levels: Vec<f64>
     bfits.night_sky.read(out)?
 }
 
-test "the header holds the listed cards and nothing from the site or the clock" {
+test "the header holds its own cards and the copied ones, and the reports hold neither site nor clock" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
@@ -29,13 +29,13 @@ test "the header holds the listed cards and nothing from the site or the clock" 
             let name: view str = card[0..8]
             if !name.trim().is_empty() { names.push(name.trim()) }
         }
-        assert names == ["SIMPLE", "BITPIX", "NAXIS", "NAXIS1", "NAXIS2", "NAXIS3", "EXTEND", "BZERO", "BSCALE", "ROWORDER", "PROGRAM", "STACKCNT", "EXPTIME", "LIVETIME", "XBINNING", "YBINNING", "INSTRUME", "OBJECT", "FILTER", "RA", "DEC", "OBJCTRA", "XPIXSZ", "ADUSCALE", "PEDESTAL", "END"]
+        assert std.text.join(names, " ") == "SIMPLE BITPIX NAXIS NAXIS1 NAXIS2 NAXIS3 EXTEND BZERO BSCALE ROWORDER PROGRAM STACKCNT LIVETIME ADUSCALE PEDESTAL EXPTIME IMAGETYP CCD-TEMP INSTRUME OBJECT FILTER XBINNING YBINNING SITELAT SITELONG OBSERVER DATE-OBS RA OBJCTRA DEC OBJCTDEC YPIXSZ XPIXSZ HISTORY END"
         assert picture.value("INSTRUME") == "'Camera''s'"
         assert picture.value("NAXIS1") == "128"
         assert picture.value("NAXIS") == "3"
         assert picture.value("OBJCTRA") == "'05 34 32'"
         assert bfits.night_sky.number(picture.value("RA")) == 83.633
-        assert bfits.night_sky.number(picture.value("DEC")) == 22.01
+        assert picture.value("DEC") == "'+22.01'"
         assert bfits.night_sky.number(picture.value("XPIXSZ")) == 3.76
         assert picture.value("BITPIX") == "-32"
         for name in ["a.json", "t.json"] {

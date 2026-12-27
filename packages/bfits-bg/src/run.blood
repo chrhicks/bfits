@@ -27,6 +27,7 @@ priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$PROGRA
 priv fn flatten(options: Background) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { Refusal, std.sys.IoError, std.os.Errno } {
     let started = std.sys.Clock.now()
     let config = config_from(options)?
+    let excluded = bfits_fits.excluded_cards(options.exclude_header) catch { bfits_fits.Fault { reason } => fail Refusal { reason } }
     let map = std.sys.Fs.mmap_ro_os(options.input)?
     defer std.ReadMap.close(move map)?
     let file = map.view_of()
@@ -38,7 +39,7 @@ priv fn flatten(options: Background) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
     let picture_end = if picture.is_in_place() { frame.data_at + frame.data_bytes() } else { picture.data_end }
     if picture.index == 0 && !picture.has_others && file.len() - picture_end >= BLOCK_BYTES { say("only the first image of the file is read") }
     for note in picture.notes { say(note) }
-    let metadata = kept_metadata(header.cards)
+    let metadata = kept_metadata(header.cards, excluded)
     for note in metadata.notes { say(note) }
     let workers = Workers { requested: options.threads, effective: std.num.min(options.threads, std.num.max(std.tasks.Tasks.width(), 1)) }
     let unpacked: Vec<u8> = if picture.is_in_place() { [] } else { picture.unpacked(file, workers.effective) catch { bfits_fits.Fault { reason } => fail Refusal { reason } } }
@@ -53,7 +54,7 @@ priv fn flatten(options: Background) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
         config: config.clone(),
         wants_preview: places.preview.is_some(),
     }
-    let head = result_header(header.cards, metadata, frame, analysis, config)
+    let head = result_header(Source { head: picture.head.clone(), cards: header.cards.clone(), metadata, excluded }, frame, analysis, config)
     let correcting = std.sys.Clock.now()
     let written = write_result(places.result.path, head.view_of(), pixels, correction, workers.effective)?
     let finished = std.sys.Clock.now()

@@ -38,6 +38,7 @@ pub struct Shot {
     pub labels: bfits.labels.Labels
     pub packing: Option<bfits.source.Packing> = .None
     pub notes: Vec<str> = []
+    pub cards: Vec<u8> = []
     pub is_seen: bool = true
 }
 
@@ -347,7 +348,7 @@ priv fn look_as(role: Role, path: str, file: [u8], reading: bfits.source.Reading
         let purpose = if role == .Lights || role == .Reference { bfits.source.Purpose.Light } else { bfits.source.Purpose.Calibration }
         let body = if keeps_pixels { bfits.source.body(file, picture, purpose, reading.threads)? } else { bfits.source.Body { header: bfits.source.seen(file, picture, purpose, reading)?, unpacked: [] } }
         let labels = bfits.labels.read(picture.head)?
-        let shot = Shot { path: path.clone(), name: bfits.paths.file_name(path), header: body.header, labels, packing: bfits.source.packing(file, picture, reading.ask), notes: picture.notes.clone(), is_seen: keeps_pixels || !reading.is_outline || !body.header.needs_look() }
+        let shot = Shot { path: path.clone(), name: bfits.paths.file_name(path), header: body.header, labels, packing: bfits.source.packing(file, picture, reading.ask), notes: picture.notes.clone(), cards: picture.head.clone(), is_seen: keeps_pixels || !reading.is_outline || !body.header.needs_look() }
         Look { shot: .Some(shot), kind, problem: "", unpacked: body.unpacked }
     } catch { refusal => Look { shot: .None, kind, problem: refusal.message(), fault: fault_of(refusal), is_refused: true } }
 }

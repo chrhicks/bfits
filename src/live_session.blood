@@ -15,6 +15,7 @@ pub struct Settings {
     pub threads: u64
     pub tone: bfits.live_render.Tone
     pub calibration: bfits.sets.Request
+    pub excluded: Vec<str>
 }
 
 pub fn star_limits(snr: f64, saturation: u64, hot_fraction: f64) -> bfits.stars.Limits fails { cli.Usage } {
@@ -427,20 +428,16 @@ pub fn Session.facts(session: Session) -> bfits.fits_out.Facts {
         live: .None,
         across_binning: .None,
         down_binning: .None,
-        instrument: .None,
-        object: .None,
-        filter: .None,
-        pointing: [],
+        pixel_sizes: [],
+        source: if session.lead is .Some(lead) { lead.shot.cards.clone() } else { [] },
+        excluded: session.settings.excluded.clone(),
         scale: bfits.picture.FULL_SCALE,
         pedestal: ground.pedestal,
     }
-    if session.lead is .Some(lead) {
+    if session.settings.bin > 1 && session.lead is .Some(lead) {
         facts.across_binning = effective(lead.shot.labels.across_binning, session.settings.bin)
         facts.down_binning = effective(lead.shot.labels.down_binning, session.settings.bin)
-        facts.instrument = lead.shot.labels.instrument.clone()
-        facts.object = lead.shot.labels.object.clone()
-        facts.filter = lead.shot.labels.filter.clone()
-        facts.pointing = [bfits.labels.Card { name: card.name.clone(), value: binned(card, session.settings.bin) } for card in lead.shot.labels.pointing]
+        facts.pixel_sizes = [bfits.labels.PixelSize { name: size.name.clone(), value: size.value * session.settings.bin.to_f64() } for size in lead.shot.labels.pixel_sizes]
     }
     let known: Vec<f64> = []
     let total: f64 = 0.0
@@ -457,14 +454,4 @@ pub fn Session.facts(session: Session) -> bfits.fits_out.Facts {
     facts
 }
 
-priv fn binned(card: bfits.labels.Card, bin: u64) -> bfits.labels.Value {
-    match card.value {
-        .Number(value) => .Number(if card.is_pixel_size() { value * bin.to_f64() } else { value }),
-        .Text(value) => .Text(value.clone()),
-    }
-}
-
-priv fn effective(native: Option<f64>, bin: u64) -> Option<f64> {
-    if native is .Some(own) { return .Some(own * bin.to_f64()) }
-    if bin == 1 { .None } else { .Some(bin.to_f64()) }
-}
+priv fn effective(native: Option<f64>, bin: u64) -> Option<f64> { .Some((native ?? 1.0) * bin.to_f64()) }

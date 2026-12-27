@@ -81,6 +81,7 @@ priv fn pedestal_level(cards: [bfits_bg.Card]) -> f64 {
 priv fn calibrate(options: Spcc, base: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Refusal, bfits_bg.Refusal, NoAnswer, NoPosition, NetworkFault, bfits_solve.CatalogueError, std.sys.IoError, std.os.Errno } {
     let started = std.sys.Clock.now()
     let job = job_from(options)?
+    let excluded = bfits_fits.excluded_cards(options.exclude_header) catch { bfits_fits.Fault { reason } => fail Refusal { reason } }
     let config = Config { network_seconds: network_seconds(options, base)?, curl_program: found_curl(base), gaia_mirror: mirror_address(options)?, ..base.clone() }
     let map = std.sys.Fs.mmap_ro_os(job.input)?
     defer std.ReadMap.close(move map)?
@@ -118,10 +119,11 @@ priv fn calibrate(options: Spcc, base: Config) -> u8 needs { std.sys.Fs, std.sys
     let unpacked: Vec<u8> = if picture.is_in_place() { [] } else { picture.unpacked(file, workers.effective) catch { bfits_fits.Fault { reason } => fail Refusal { reason } } }
     let pixels = if picture.is_in_place() { file } else { unpacked.view_of() }
     let opened = std.sys.Clock.now()
-    let cards = if catalogue is .Some(folder) { solved_cards(picture, pixels, folder, workers.effective)? } else { header.cards.clone() }
+    let cards = if catalogue is .Some(folder) { solved_cards(picture, header.cards, pixels, folder, workers.effective)? } else { header.cards.clone() }
     let sky_map = read_position(cards, frame, config)?
     let need = star_need(options, sky_map.square_degrees(), config)?
-    let metadata = bfits_bg.kept_metadata(cards)
+    let excluded_position: Vec<str> = if options.solve { [] } else { excluded.clone() }
+    let metadata = bfits_bg.kept_metadata(cards, excluded_position)
     for note in metadata.notes { say(note) }
     let placed = std.sys.Clock.now()
     let haul = gather_stars(sky_map, source, config)?
@@ -171,7 +173,7 @@ priv fn calibrate(options: Spcc, base: Config) -> u8 needs { std.sys.Fs, std.sys
         .None => Recipe { gains, levels: [pedestal, pedestal, pedestal], target: pedestal },
     }
     let levelled = std.sys.Clock.now()
-    let written = write_result(places.result.path, result_header(metadata, frame, gains, selection.used.len()).view_of(), pixels, frame, scene.coverage, recipe, places.preview.is_some(), config, workers.effective)?
+    let written = write_result(places.result.path, result_header(picture.head, metadata, excluded, options.solve, frame, gains, selection.used.len()).view_of(), pixels, frame, scene.coverage, recipe, places.preview.is_some(), config, workers.effective)?
     for warning in warnings { say("warning: ${warning.text}") }
     let is_complete = true
     if places.preview is .Some(place) { is_complete = extra_written(place.label, try write_preview(place.path, written.reduced, frame, config)) && is_complete }

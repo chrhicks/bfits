@@ -1,6 +1,6 @@
 Package {
     name: "bfits"
-    version: "1.0.1"
+    version: "1.1.0"
     entry: "bfits.main"
     src: "src"
     ffi: Ffi { symbols: ["mallopt"] }

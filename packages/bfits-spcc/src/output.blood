@@ -6,7 +6,7 @@ const GAIN_DECIMALS: u64 = 4
 
 pub fn gain_text(gain: f64) -> str { std.text.fmt_f64_fixed(gain, GAIN_DECIMALS) }
 
-pub fn result_header(metadata: bfits_bg.Metadata, frame: bfits_bg.Frame, gains: [f64; 3], stars: u64) -> std.bytes.Bytes {
+pub fn result_header(head: [u8], metadata: bfits_bg.Metadata, excluded: [str], is_solved: bool, frame: bfits_bg.Frame, gains: [f64; 3], stars: u64) -> std.bytes.Bytes {
     let out = bfits_bg.HeaderWriter.new()
     out.logical("SIMPLE", true)
     out.number("BITPIX", "-32")
@@ -18,14 +18,9 @@ pub fn result_header(metadata: bfits_bg.Metadata, frame: bfits_bg.Frame, gains: 
     out.number("BZERO", "0.0")
     out.number("BSCALE", "1.0")
     if frame.row_order is .Some(order) { out.text("ROWORDER", order.name()) }
-    for card in metadata.cards {
-        match card.value {
-            .Number(text) => out.number(card.name, text),
-            .Text(text) => out.text(card.name, text),
-            _ => {},
-        }
-    }
     out.text("PROGRAM", "$PROGRAM_NAME $PROGRAM_VERSION")
+    out.cards(metadata.position)
+    if is_solved { out.copied(head, excluded) { name => bfits_bg.is_stale_range(name) || bfits_fits.is_position_card(name) } } else { out.kept(head, metadata, excluded) }
     out.history("spcc kr=${gain_text(gains[0])} kb=${gain_text(gains[2])} stars=$stars")
     bfits_bg.HeaderWriter.finish(move out)
 }

@@ -1,0 +1,46 @@
+namespace bfits_fits
+
+priv fn kept(cards: [str], excluded: [str], written: [str]) -> Vec<str> {
+    let out = std.bytes.Bytes.new()
+    for card in written {
+        let start = out.len()
+        out.push_str(card)
+        out.resize(start + CARD_BYTES, ' ')
+    }
+    push_kept_cards(made_part(cards, []), excluded, mut out) { name => name == "LEFT" }
+    finish_cards(mut out)
+    card_lines(out.view_of())[written.len()..].to_vec()
+}
+
+test "cards are copied as they are, also repeated remarks and long texts" {
+    assert kept(NIGHT_CARDS, [], []) == [card.clone() for card in NIGHT_CARDS]
+}
+
+test "cards that describe the pixels are never copied" {
+    let cards = [
+        "SIMPLE  = T", "XTENSION= 'IMAGE'", "BITPIX  = 16", "NAXIS   = 2", "NAXIS1  = 12", "NAXIS2  = 5", "EXTEND  = T", "PCOUNT  = 0", "GCOUNT  = 1", "BZERO   = 32768", "BSCALE  = 1", "BLANK   = 0",
+        "ROWORDER= 'TOP-DOWN'", "PROGRAM = 'Other'", "CHECKSUM= 'x'", "DATASUM = '1'", "ZIMAGE  = T", "ZCMPTYPE= 'RICE_1'", "ZNAXIS1 = 4", "ZTILE1  = 4", "LEFT    = 1", "GAIN    = 7",
+    ]
+    assert kept(cards, [], []) == ["GAIN    = 7"]
+}
+
+test "a card is written once, and one that was written already wins" {
+    assert kept(["GAIN    = 1", "gain    = 2", "GAIN    = 3", "OFFSET  = 4", "HISTORY = a", "HISTORY = a"], [], ["OFFSET  = 9"]) == ["GAIN    = 1", "HISTORY = a", "HISTORY = a"]
+}
+
+test "an excluded card goes with its whole text, in any case, and similar names stay" {
+    let cards = ["LONGNOTE= 'one &'", "CONTINUE  'two &'", "CONTINUE  'three'", "sitelat = 1", "SITELAT2= 2", "SITELONG= 3", "HISTORY a", "COMMENT b"]
+    assert kept(cards, excluded_cards(["longnote", "SiteLat", "HISTORY"])?, []) == ["SITELAT2= 2", "SITELONG= 3", "COMMENT b"]
+}
+
+test "only the name of one card can be excluded" {
+    assert excluded_cards(["site-lat", "A_1"])? == ["SITE-LAT", "A_1"]
+    for wrong in ["", " ", "SITE LAT", " GAIN", "GAIN ", "SITELATIT", "A,B", "GAIN=", "GAIN\n", "\u{e9}"] {
+        assert (try excluded_cards(["GAIN", wrong.clone()])) is .Err(Fault { .. })
+    }
+}
+
+test "position cards are told from other cards" {
+    for name in ["WCSAXES", "CTYPE1", "CTYPE2A", "CRVAL1", "CRPIX2", "CDELT1", "CROTA2", "CD1_1", "CD2_1B", "PC001002", "PV1_39", "A_ORDER", "A_2_0", "BP_ORDER", "AP_1_1", "RADESYS", "EQUINOX", "LONPOLE", "PLTSOLVD", "WAT1_001"] { assert is_position_card(name) }
+    for name in ["", "A", "RA", "DEC", "OBJCTRA", "OBJECT", "CD", "CD1", "PC1", "PVTEMP", "PV_MODE", "A_MODE", "CCD-TEMP", "FOCALLEN", "XPIXSZ", "DATE-OBS", "HISTORY"] { assert !is_position_card(name) }
+}

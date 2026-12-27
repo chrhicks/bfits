@@ -6,6 +6,8 @@ const CARD: u64 = 80
 const VALUE_END: u64 = 30
 const LONGEST_TEXT: u64 = 68
 const SHORTEST_TEXT: u64 = 8
+const RAW_FRAME_CARDS: [str; 10] = ["BAYERPAT", "COLORTYP", "XBAYROFF", "YBAYROFF", "DATASEC", "TRIMSEC", "BIASSEC", "BUNIT", "DATAMIN", "DATAMAX"]
+const STACK_CARDS: [str; 4] = ["STACKCNT", "LIVETIME", "ADUSCALE", "PEDESTAL"]
 
 pub struct Facts {
     pub width: u64
@@ -16,10 +18,9 @@ pub struct Facts {
     pub live: Option<f64>
     pub across_binning: Option<f64>
     pub down_binning: Option<f64>
-    pub instrument: Option<str>
-    pub object: Option<str>
-    pub filter: Option<str>
-    pub pointing: Vec<bfits.labels.Card>
+    pub pixel_sizes: Vec<bfits.labels.PixelSize>
+    pub source: Vec<u8>
+    pub excluded: Vec<str>
     pub scale: f64
     pub pedestal: f64
 }
@@ -66,8 +67,16 @@ priv fn Cards.text(mut cards: Cards, name: str, value: str) {
     cards.pad(CARD)
 }
 
-priv fn Cards.text_if(mut cards: Cards, name: str, value: Option<str>) {
-    if value is .Some(text) { cards.text(name, text) }
+priv fn is_left_out(name: str) -> bool {
+    let is_old_position = bfits_fits.is_position_card(name) && !bfits_fits.is_sky_frame_card(name)
+    is_old_position || RAW_FRAME_CARDS.any({ one => one == name }) || STACK_CARDS.any({ one => one == name })
+}
+
+priv fn Cards.kept(mut cards: Cards, source: [u8], excluded: [str]) {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(cards.bytes)
+    bfits_fits.push_kept_cards(source, excluded, mut out) { name => is_left_out(name) }
+    cards.bytes = std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn header(facts: Facts) -> Vec<u8> { header_from(PROGRAM, facts) }
@@ -86,21 +95,16 @@ pub fn header_from(program: str, facts: Facts) -> Vec<u8> {
     cards.text("ROWORDER", "TOP-DOWN")
     cards.text("PROGRAM", program)
     cards.plain("STACKCNT", "${facts.stacked}")
-    cards.number_if("EXPTIME", facts.exposure)
     cards.number_if("LIVETIME", facts.live)
-    cards.whole_if("XBINNING", facts.across_binning)
-    cards.whole_if("YBINNING", facts.down_binning)
-    cards.text_if("INSTRUME", facts.instrument)
-    cards.text_if("OBJECT", facts.object)
-    cards.text_if("FILTER", facts.filter)
-    for card in facts.pointing {
-        match card.value {
-            .Number(value) => cards.number(card.name, value),
-            .Text(value) => cards.text(card.name, value),
-        }
-    }
     cards.number("ADUSCALE", facts.scale)
     cards.number("PEDESTAL", facts.pedestal)
+    if !facts.excluded.contains("EXPTIME") { cards.number_if("EXPTIME", facts.exposure) }
+    if !facts.excluded.contains("XBINNING") { cards.whole_if("XBINNING", facts.across_binning) }
+    if !facts.excluded.contains("YBINNING") { cards.whole_if("YBINNING", facts.down_binning) }
+    for size in facts.pixel_sizes {
+        if !facts.excluded.contains(size.name) { cards.number(size.name, size.value) }
+    }
+    cards.kept(facts.source, facts.excluded)
     cards.push("END")
     cards.pad(BLOCK)
     cards.bytes

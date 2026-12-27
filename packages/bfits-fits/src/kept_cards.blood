@@ -1,0 +1,80 @@
+namespace bfits_fits
+
+const STRUCTURE_CARDS: [str; 14] = ["SIMPLE", "XTENSION", "BITPIX", "NAXIS", "EXTEND", "PCOUNT", "GCOUNT", "GROUPS", "BZERO", "BSCALE", "BLANK", "ROWORDER", "PROGRAM", "END"]
+const SUM_CARDS: [str; 2] = ["CHECKSUM", "DATASUM"]
+const COMMENTARY_CARDS: [str; 3] = ["HISTORY", "COMMENT", ""]
+const CONTINUED_CARD: str = "CONTINUE"
+
+const POSITION_CARDS: [str; 15] = [
+    "WCSAXES", "WCSNAME", "WCSDIM", "RADESYS", "RADECSYS", "EQUINOX", "LONPOLE", "LATPOLE", "PLTSOLVD", "A_ORDER", "B_ORDER", "AP_ORDER", "BP_ORDER", "A_DMAX", "B_DMAX",
+]
+const SKY_FRAME_CARDS: [str; 3] = ["RADESYS", "RADECSYS", "EQUINOX"]
+const AXIS_CARDS: [str; 9] = ["CTYPE", "CUNIT", "CRVAL", "CRPIX", "CDELT", "CROTA", "CRDER", "CSYER", "CNAME"]
+const MATRIX_CARDS: [str; 2] = ["CD", "PC"]
+const MATRIX_INDEX_DIGITS: u64 = 6
+const TERM_CARDS: [str; 9] = ["CD", "PC", "PV", "PS", "WAT", "A_", "B_", "AP_", "BP_"]
+
+priv fn upper_case(text: str) -> str {
+    let raised = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(text) { raised.push_byte(if c >= 'a' && c <= 'z' { c ^ 0x20 } else { c }) }
+    raised.to_str() ?? ""
+}
+
+pub fn excluded_cards(given: [str]) -> Vec<str> fails { Fault } {
+    let names: Vec<str> = []
+    for text in given {
+        let name = upper_case(text)
+        if name.is_empty() || name.len() > KEYWORD_BYTES || !is_keyword(name) { fail Fault { reason: "--exclude-header must be the name of one FITS card: 1 to $KEYWORD_BYTES letters, digits, - or _. Repeat the option for each card" } }
+        names.push(name)
+    }
+    names
+}
+
+priv fn is_keyword(name: str) -> bool {
+    for c in std.bytes.of_str(name) {
+        if !(c >= 'A' && c <= 'Z' || is_digit(c) || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+priv fn is_index_pair(text: str) -> bool {
+    let parts = text.split("_")
+    parts.len() == 2 && is_numbered([""], parts[0]) && is_numbered([""], parts[1])
+}
+
+priv fn is_plain_position_card(name: str) -> bool {
+    if is_listed(POSITION_CARDS, name) || is_numbered(AXIS_CARDS, name) { return true }
+    if is_numbered(MATRIX_CARDS, name) { return name.len() == MATRIX_CARDS[0].len() + MATRIX_INDEX_DIGITS }
+    for prefix in TERM_CARDS {
+        if name.starts_with(prefix) && is_index_pair(name[prefix.len()..]) { return true }
+    }
+    false
+}
+
+pub fn is_position_card(name: str) -> bool {
+    if is_plain_position_card(name) { return true }
+    let bytes = std.bytes.of_str(name)
+    if bytes.is_empty() || bytes[bytes.len() - 1] < 'A' || bytes[bytes.len() - 1] > 'Z' { return false }
+    is_plain_position_card(name[0..name.len() - 1])
+}
+
+pub fn is_sky_frame_card(name: str) -> bool { is_listed(SKY_FRAME_CARDS, name) }
+
+priv fn is_structure(name: str) -> bool {
+    is_listed(STRUCTURE_CARDS, name) || is_numbered(["NAXIS"], name) || is_listed(SUM_CARDS, name) || is_listed(TILED_CARDS, name) || is_numbered(TILED_LISTS, name)
+}
+
+pub fn push_kept_cards(head: [u8], excluded: [str], mut out: std.bytes.Bytes, is_left_out: (str) -> bool) {
+    let is_copied = false
+    let at: u64 = 0
+    while at + CARD_BYTES <= head.len() {
+        let name = upper_case(card_name(head, at))
+        if name == "END" { return }
+        if name != CONTINUED_CARD {
+            let is_commentary = is_listed(COMMENTARY_CARDS, name) || head[at + KEYWORD_BYTES] != '=' || head[at + KEYWORD_BYTES + 1] != ' '
+            is_copied = !is_structure(name) && !is_listed(excluded, name) && !is_left_out(name) && (is_commentary || find_card(out.view_of(), name).is_none())
+        }
+        if is_copied { out.push_bytes(head[at..at + CARD_BYTES]) }
+        at += CARD_BYTES
+    }
+}

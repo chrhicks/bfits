@@ -25,6 +25,7 @@ struct Options {
     threads: u64
     hdu: Option<str>
     no_trim: bool
+    exclude_header: Vec<str>
 }
 
 struct Piece { area: bfits.live_render.Box, path: str }
@@ -37,12 +38,12 @@ struct Results {
 }
 
 pub fn serve(args: bfits.LiveServe) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { cli.Usage } {
-    let options = Options { accumulate_bin: args.accumulate_bin, warp: args.warp.clone(), darks: args.darks.clone(), flats: args.flats.clone(), dark_flats: args.dark_flats.clone(), bias: args.bias.clone(), ignore_filter: args.ignore_filter, dark_temp_tolerance: args.dark_temp_tolerance, uncooled_temp_tolerance: args.uncooled_temp_tolerance, hot_sigma: args.hot_sigma, cal_sigma_low: args.cal_sigma_low, cal_sigma_high: args.cal_sigma_high, lone_sigma: args.lone_sigma, lone_beside: args.lone_beside, lone_beside_sigma: args.lone_beside_sigma, max_rms: args.max_rms, snr: args.snr, saturation: args.saturation, hot_fraction: args.hot_fraction, black_sigmas: args.black_sigmas, target: args.target, threads: args.threads, hdu: args.hdu.clone(), no_trim: args.no_trim }
+    let options = Options { accumulate_bin: args.accumulate_bin, warp: args.warp.clone(), darks: args.darks.clone(), flats: args.flats.clone(), dark_flats: args.dark_flats.clone(), bias: args.bias.clone(), ignore_filter: args.ignore_filter, dark_temp_tolerance: args.dark_temp_tolerance, uncooled_temp_tolerance: args.uncooled_temp_tolerance, hot_sigma: args.hot_sigma, cal_sigma_low: args.cal_sigma_low, cal_sigma_high: args.cal_sigma_high, lone_sigma: args.lone_sigma, lone_beside: args.lone_beside, lone_beside_sigma: args.lone_beside_sigma, max_rms: args.max_rms, snr: args.snr, saturation: args.saturation, hot_fraction: args.hot_fraction, black_sigmas: args.black_sigmas, target: args.target, threads: args.threads, hdu: args.hdu.clone(), no_trim: args.no_trim, exclude_header: args.exclude_header.clone() }
     bfits.live_serve.run(session(options)?)
 }
 
 pub fn run(args: bfits.LiveRun) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { cli.Usage } {
-    let options = Options { accumulate_bin: args.accumulate_bin, warp: args.warp.clone(), darks: args.darks.clone(), flats: args.flats.clone(), dark_flats: args.dark_flats.clone(), bias: args.bias.clone(), ignore_filter: args.ignore_filter, dark_temp_tolerance: args.dark_temp_tolerance, uncooled_temp_tolerance: args.uncooled_temp_tolerance, hot_sigma: args.hot_sigma, cal_sigma_low: args.cal_sigma_low, cal_sigma_high: args.cal_sigma_high, lone_sigma: args.lone_sigma, lone_beside: args.lone_beside, lone_beside_sigma: args.lone_beside_sigma, max_rms: args.max_rms, snr: args.snr, saturation: args.saturation, hot_fraction: args.hot_fraction, black_sigmas: args.black_sigmas, target: args.target, threads: args.threads, hdu: args.hdu.clone(), no_trim: args.no_trim }
+    let options = Options { accumulate_bin: args.accumulate_bin, warp: args.warp.clone(), darks: args.darks.clone(), flats: args.flats.clone(), dark_flats: args.dark_flats.clone(), bias: args.bias.clone(), ignore_filter: args.ignore_filter, dark_temp_tolerance: args.dark_temp_tolerance, uncooled_temp_tolerance: args.uncooled_temp_tolerance, hot_sigma: args.hot_sigma, cal_sigma_low: args.cal_sigma_low, cal_sigma_high: args.cal_sigma_high, lone_sigma: args.lone_sigma, lone_beside: args.lone_beside, lone_beside_sigma: args.lone_beside_sigma, max_rms: args.max_rms, snr: args.snr, saturation: args.saturation, hot_fraction: args.hot_fraction, black_sigmas: args.black_sigmas, target: args.target, threads: args.threads, hdu: args.hdu.clone(), no_trim: args.no_trim, exclude_header: args.exclude_header.clone() }
     let start = std.perf.now_ns()
     if args.lights.is_empty() { fail cli.refuse("no lights given") }
     if args.bin < 1 || args.bin > 8 { fail cli.refuse("--bin must be 1 to 8") }
@@ -103,6 +104,7 @@ priv fn settings(options: Options) -> bfits.live_session.Settings needs { std.sy
         hot: bfits.live_hot.Rule { sigmas: bfits.options.above_zero("--lone-sigma", options.lone_sigma)?, beside: bfits.options.not_negative("--lone-beside", options.lone_beside)?, beside_sigmas: bfits.options.not_negative("--lone-beside-sigma", options.lone_beside_sigma)? },
         max_rms: bfits.options.above_zero("--max-rms", options.max_rms)?,
         threads,
+        excluded: bfits.options.excluded_cards(options.exclude_header)?,
         tone: bfits.live_render.Tone { black_sigmas: tone.black_sigmas, target: tone.target },
         calibration: try { calibration(options)? } catch {
             bfits.paths.Refusal { reason } => fail cli.refuse(reason)

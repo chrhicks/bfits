@@ -2,7 +2,7 @@ namespace bfits_spcc
 
 /// Give a colour stack true colours, from the Gaia spectra of its own stars.
 @derive(cli.Command)
-@cli.Command(name: "bfits-spcc", version: "1.0.1")
+@cli.Command(name: "bfits-spcc", version: "1.1.0")
 pub struct Spcc {
     @cli.Command(positional: true, help: "Colour stack: 32-bit float FITS or .fits.fz with 3 planes and a sky position")
     input: Option<std.path.OsPath>,
@@ -60,6 +60,8 @@ pub struct Spcc {
     hdu: Option<str>,
     @cli.Command(help: "Read the whole picture. If absent, only the part named by TRIMSEC or DATASEC in the header is read", section: "Picture options")
     no_trim: bool,
+    @cli.Command(help: "Leave this header card out of the result, in any case; repeat for more. All other cards are copied, and the cards that describe the pixels always stay", value_name: "CARD", section: "Picture options")
+    exclude_header: Vec<str>,
     @cli.Command(help: "Print the sensor names in the curve folder, each with [OSC] or [MONO]", section: "Lists")
     list_sensors: bool,
     @cli.Command(help: "Print the filter names in the curve folder", section: "Lists")
