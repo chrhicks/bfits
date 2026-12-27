@@ -56,12 +56,14 @@ pub fn run_with(options: Spcc, config: Config) -> u8 needs { std.sys.Fs, std.sys
 
 priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$PROGRAM_NAME: $text") }
 
-priv fn print_names(options: Spcc, kind: ListKind) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Refusal, std.sys.IoError } {
+priv fn print_names(options: Spcc, kind: ListKind) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { Refusal, std.sys.IoError } {
     let text = ""
-    for name in listed_names(read_curves(curve_folder(options)?)?, kind) { text.push("$name\n") }
+    for name in listed_names(read_curves(curve_folder(options)?, workers_for(options).effective)?, kind) { text.push("$name\n") }
     std.sys.Stdio.write_out(text)?
     EXIT_DONE
 }
+
+priv fn workers_for(options: Spcc) -> bfits_bg.Workers needs { std.tasks.Tasks } { bfits_bg.Workers { requested: options.threads, effective: std.num.min(options.threads, std.num.max(std.tasks.Tasks.width(), 1)) } }
 
 priv fn colour_frame(header: bfits_bg.Header, file_bytes: u64) -> bfits_bg.Frame fails { Refusal, bfits_bg.Refusal } {
     let frame = bfits_bg.read_frame(header, file_bytes)?
@@ -79,26 +81,39 @@ priv fn pedestal_level(cards: [bfits_bg.Card]) -> f64 {
 priv fn calibrate(options: Spcc, base: Config) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Refusal, bfits_bg.Refusal, NoAnswer, NoPosition, NetworkFault, bfits_solve.CatalogueError, std.sys.IoError, std.os.Errno } {
     let started = std.sys.Clock.now()
     let job = job_from(options)?
-    let config = Config { network_seconds: network_seconds(options, base)?, curl_program: found_curl(base), ..base.clone() }
+    let config = Config { network_seconds: network_seconds(options, base)?, curl_program: found_curl(base), gaia_mirror: mirror_address(options)?, ..base.clone() }
     let map = std.sys.Fs.mmap_ro_os(job.input)?
     defer std.ReadMap.close(move map)?
     let file = map.view_of()
     let picture = bfits_fits.open_picture(file, bfits_fits.Ask { hdu: options.hdu.clone(), is_whole: options.no_trim }) catch { bfits_fits.Fault { reason } => fail Refusal { reason } }
     let header = bfits_bg.Header { data_at: picture.pixels_at(), ..bfits_bg.read_header(picture.head)? }
     let frame = colour_frame(header, picture.pixels_len(file))?
+    let workers = workers_for(options)
     let curves = curve_folder(options)?
-    let optics = optics_from(options, job.sensor, read_curves(curves)?, config)?
+    let optics = optics_from(options, job.sensor, read_curves(curves, workers.effective)?, config)?
     let cache = cache_folder(options)?
+    let named_catalog = catalog_folder(options)?
+    let catalog = if named_catalog is .Some(folder) && (options.gaia_source is .Auto || options.gaia_source is .Local) { Option.Some(open_catalog(folder)?) } else { Option<Catalog>.None }
+    let source = StarSource { cache: cache.clone(), is_offline: options.offline, kept: [], catalog, choice: options.gaia_source }
+    source.unsuited = unsuited_providers(optics, source, config)?
     let catalogue = catalogue_folder(options)?
     let folders: Vec<ProtectedFolder> = [ProtectedFolder { label: "curve folder", path: curves }]
     for path in cache_folders(cache, config) { folders.push(ProtectedFolder { label: "star cache", path: path.clone() }) }
     if catalogue is .Some(folder) { folders.push(ProtectedFolder { label: "catalogue folder", path: folder.clone() }) }
-    let places = guard_paths(job, options, folders, tile_folders(cache, config))?
+    let filed: Vec<ProtectedFolder> = []
+    for path in tile_folders(cache, config) { filed.push(ProtectedFolder { label: "star cache", path: path.clone() }) }
+    if named_catalog is .Some(folder) {
+        for path in [folder.clone(), catalog_shards(folder)] {
+            folders.push(ProtectedFolder { label: "local star catalogue", path: path.clone() })
+            filed.push(ProtectedFolder { label: "local star catalogue", path: path.clone() })
+        }
+    }
+    let places = guard_paths(job, options, folders, filed)?
+    source.kept = places.kept.clone()
     let warnings: Vec<Warning> = optics.warnings.clone()
     if filter_card_warning(options, header.cards) is .Some(warning) { warnings.push(warning) }
     let picture_end = if picture.is_in_place() { frame.data_at + frame.data_bytes() } else { picture.data_end }
     if picture.index == 0 && !picture.has_others && file.len() - picture_end >= bfits_bg.BLOCK_BYTES { say("only the first image of the file is read") }
-    let workers = bfits_bg.Workers { requested: options.threads, effective: std.num.min(options.threads, std.num.max(std.tasks.Tasks.width(), 1)) }
     for note in picture.notes { say(note) }
     let unpacked: Vec<u8> = if picture.is_in_place() { [] } else { picture.unpacked(file, workers.effective) catch { bfits_fits.Fault { reason } => fail Refusal { reason } } }
     let pixels = if picture.is_in_place() { file } else { unpacked.view_of() }
@@ -109,13 +124,18 @@ priv fn calibrate(options: Spcc, base: Config) -> u8 needs { std.sys.Fs, std.sys
     let metadata = bfits_bg.kept_metadata(cards)
     for note in metadata.notes { say(note) }
     let placed = std.sys.Clock.now()
-    let source = StarSource { cache, is_offline: options.offline, kept: places.kept.clone() }
     let haul = gather_stars(sky_map, source, config)?
+    let lens = optics.lens_on(haul.grid, config)?
+    let lenses: Vec<Lens> = [lens.clone()]
+    if haul.grid != config.faint_provider.grid() && !source.unsuited.contains(config.faint_provider) { lenses.push(optics.lens_on(config.faint_provider.grid(), config)?) }
+    let own_warnings = lens.warnings.clone()
+    own_warnings.append_move(warnings)
+    warnings = own_warnings
     if haul.fallback_reason is .Some(reason) { warnings.push(Warning { code: .StarSourceFallback, text: "the star spectra came from ${haul.provider.host(config)}, because $reason" }) }
     let gathered = std.sys.Clock.now()
     let coverage = bfits_bg.find_coverage(pixels, frame, bfits_bg.Config {}, workers.effective)
     let scene = Scene { frame, coverage, full_scale: largest_value(pixels, frame, config, workers.effective) }
-    let selection = select_stars(pixels, scene, sky_map, haul.list.stars, optics.responses, config, workers.effective)
+    let selection = select_stars(pixels, scene, sky_map, haul.list.stars, lenses, config, workers.effective)
     let faint_fault: Option<str> = .None
     let faint_ns: u64 = 0
     let is_in_place = selection.shows_its_stars()
@@ -124,19 +144,19 @@ priv fn calibrate(options: Spcc, base: Config) -> u8 needs { std.sys.Fs, std.sys
         faint_fault = gather_fainter(sky_map, source, mut haul, selection.used.len() < need.least, config)?
         faint_ns += std.sys.Clock.now() - asked
         if faint_fault.is_some() { break }
-        let deeper = select_stars(pixels, scene, sky_map, haul.list.stars, optics.responses, config, workers.effective)
+        let deeper = select_stars(pixels, scene, sky_map, haul.list.stars, lenses, config, workers.effective)
         if deeper.used.len() > selection.used.len() { selection = deeper }
     }
     if is_in_place && selection.used.len() < need.least && need.least_snr < config.min_snr {
-        let dimmer = select_stars(pixels, scene, sky_map, haul.list.stars, optics.responses, Config { min_snr: need.least_snr, ..config.clone() }, workers.effective)
+        let dimmer = select_stars(pixels, scene, sky_map, haul.list.stars, lenses, Config { min_snr: need.least_snr, ..config.clone() }, workers.effective)
         if dimmer.used.len() > selection.used.len() { selection = dimmer }
     }
     if !haul.is_cache_writable { warnings.push(Warning { code: .CacheNotWritable, text: "the star cache can't be written, so the next run has to download the spectra again" }) }
     let faint_note = if faint_fault is .Some(reason) { "the spectra of stars fainter than magnitude ${bfits_bg.number_text(haul.magnitude_limit)} are missing, because $reason" } else { "" }
     if selection.used.len() < need.least { fail NoAnswer { reason: "only ${selection.used.len()} of ${selection.in_picture} Gaia stars in the picture can be used, and ${need.least} are needed. Dropped: ${selection.dropped.text()}${if faint_note.is_empty() { "" } else { ". Also, $faint_note" }}" } }
     if !faint_note.is_empty() { warnings.push(Warning { code: .FaintStarsMissing, text: faint_note }) }
-    let red = fit_gain(colour_points(selection.used, optics.white_signal, 0), config)
-    let blue = fit_gain(colour_points(selection.used, optics.white_signal, 2), config)
+    let red = fit_gain(colour_points(selection.used, 0), config)
+    let blue = fit_gain(colour_points(selection.used, 2), config)
     if selection.used.len() < config.min_stars && !is_in_place { fail NoAnswer { reason: "only ${selection.used.len()} of ${selection.in_picture} Gaia stars in the picture can be used, and most are not at their place (${selection.dropped.moved}). The sky position may be wrong" } }
     if selection.used.len() < config.min_stars && loose_fit(red, blue, config) is .Some(fault) { fail NoAnswer { reason: "only ${selection.used.len()} of ${selection.in_picture} Gaia stars in the picture can be used, and $fault" } }
     for warning in fit_warnings(selection, red, blue, config) { warnings.push(warning.clone()) }
@@ -159,12 +179,14 @@ priv fn calibrate(options: Spcc, base: Config) -> u8 needs { std.sys.Fs, std.sys
     let finding = Finding {
         frame,
         optics,
+        lens,
+        choice: options.gaia_source,
         is_neutralized,
         is_offline: options.offline,
         is_solved: options.solve,
         projection: sky_map.projection.clone(),
         arcseconds_per_pixel: sky_map.arcseconds_per_pixel(),
-        gaia: GaiaSummary { provider: haul.provider, fallback_reason: haul.fallback_reason.clone(), tiles: haul.tiles, bands: haul.bands, requests: haul.requests, from_cache: haul.from_cache, fetched: haul.fetched, bytes_fetched: haul.bytes_fetched, magnitude_limit: haul.magnitude_limit, faint_bands: haul.faint_bands, stars: haul.list.stars.len(), stars_dropped: haul.list.dropped },
+        gaia: GaiaSummary { provider: haul.provider, catalogue: haul.catalogue.clone(), grid: haul.grid, fallback_reason: haul.fallback_reason.clone(), tiles: haul.tiles, bands: haul.bands, requests: haul.requests, from_cache: haul.from_cache, fetched: haul.fetched, bytes_fetched: haul.bytes_fetched, magnitude_limit: haul.magnitude_limit, faint_bands: haul.faint_bands, stars: haul.list.stars.len(), stars_dropped: haul.list.dropped },
         selection,
         red,
         blue,
@@ -206,11 +228,16 @@ pub fn fit_warnings(selection: Selection, red: GainFit, blue: GainFit, config: C
 
 priv fn signed_level(value: f64) -> str { "${if value >= 0.0 { "+" } else { "" }}${std.text.fmt_f64_fixed(value, LEVEL_DECIMALS)}" }
 
+priv fn spectra_text(gaia: GaiaSummary, config: Config) -> str {
+    if gaia.provider is .Local { return "${gaia.catalogue ?? ""}, from the local catalogue" }
+    "${gaia.provider.host(config)}${if gaia.fetched == 0 { ", from the star cache" } else { "" }}"
+}
+
 priv fn print_summary(finding: Finding) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let sky = if finding.is_neutralized { "moved red ${signed_level(finding.recipe.offset(0))}, blue ${signed_level(finding.recipe.offset(2))}" } else { "left alone" }
     let text = "white      ${finding.optics.white}\n"
     text.push("stars      ${finding.selection.used.len()} used of ${finding.selection.in_picture} in the picture\n")
-    text.push("spectra    ${finding.gaia.provider.host(finding.config)}${if finding.gaia.requests == 0 { ", from the star cache" } else { "" }}\n")
+    text.push("spectra    ${spectra_text(finding.gaia, finding.config)}\n")
     text.push("gains      red ${gain_text(finding.recipe.gains[0])}   green 1   blue ${gain_text(finding.recipe.gains[2])}\n")
     text.push("sky        $sky\n")
     text.push("scatter    red/green ${std.text.fmt_f64_fixed(finding.red.scatter_magnitudes, SCATTER_DECIMALS)} mag, blue/green ${std.text.fmt_f64_fixed(finding.blue.scatter_magnitudes, SCATTER_DECIMALS)} mag\n")

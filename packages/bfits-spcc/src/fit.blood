@@ -29,10 +29,9 @@ struct Line {
     slope: f64
 }
 
-pub fn colour_points(used: [UsedStar], white: [f64; 3], colour: u64) -> Vec<Point> {
+pub fn colour_points(used: [UsedStar], colour: u64) -> Vec<Point> {
     let points: Vec<Point> = Vec.with_capacity(used.len())
-    let white_ratio = (white[colour] / white[1]).ln()
-    for star in used { points.push(Point { x: (star.expected[colour] / star.expected[1]).ln() - white_ratio, y: (star.flux[colour] / star.flux[1]).ln() }) }
+    for star in used { points.push(Point { x: (star.expected[colour] / star.expected[1]).ln() - (star.white[colour] / star.white[1]).ln(), y: (star.flux[colour] / star.flux[1]).ln() }) }
     points
 }
 

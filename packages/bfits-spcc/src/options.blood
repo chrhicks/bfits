@@ -42,9 +42,15 @@ pub struct Spcc {
     spcc_db: Option<std.path.OsPath>,
     @cli.Command(help: "Folder for the star spectra. BFITS_GAIA_CACHE is used if absent, then bfits/gaia-xp in the user's cache folder", value_name: "DIR", section: "Data options")
     gaia_cache: Option<std.path.OsPath>,
-    @cli.Command(help: "Never use the network. Star spectra that are not in the cache are an error", section: "Data options")
+    @cli.Command(help: "Folder with a local star catalogue: index.bin and shards/*.xp. It is only read. BFITS_GAIA_CATALOG is used if absent", value_name: "DIR", section: "Data options")
+    gaia_catalog: Option<std.path.OsPath>,
+    @cli.Command(help: "Address of a star mirror with the same files, such as https://example.org/gaia-xp. BFITS_GAIA_MIRROR is used if absent", value_name: "URL", section: "Data options")
+    gaia_mirror: Option<str>,
+    @cli.Command(help: "Where star spectra come from. auto tries the local catalogue, the mirror, gavo and zenodo in this order. Any other choice uses only that source", default: "auto", value_name: "SOURCE", section: "Data options")
+    gaia_source: SourceChoice,
+    @cli.Command(help: "Never use the network. Star spectra that are neither in the local catalogue nor in the cache are an error", section: "Data options")
     offline: bool,
-    @cli.Command(help: "Longest time for all downloads together. Star spectra come from dc.g-vo.org, and from zenodo.org when that fails or takes more than half of this, or 60 seconds [default: 120]", value_name: "SECONDS", section: "Data options")
+    @cli.Command(help: "Longest time for all downloads together. A star mirror may use 20 seconds of it. Without one, star spectra come from dc.g-vo.org, and from zenodo.org when that fails or takes more than half of this, or 60 seconds [default: 120]", value_name: "SECONDS", section: "Data options")
     network_timeout: Option<u64>,
     @cli.Command(help: "Find the sky position first, and ignore one in the file", section: "Position options")
     solve: bool,
@@ -64,6 +70,8 @@ pub struct Spcc {
 
 pub const CURVES_VARIABLE: str = "BFITS_SPCC_DB"
 pub const CACHE_VARIABLE: str = "BFITS_GAIA_CACHE"
+pub const GAIA_CATALOG_VARIABLE: str = "BFITS_GAIA_CATALOG"
+pub const GAIA_MIRROR_VARIABLE: str = "BFITS_GAIA_MIRROR"
 const CURVES_IN_DATA_FOLDER: str = "siril/siril-spcc-database"
 const CACHE_IN_CACHE_FOLDER: str = "bfits/gaia-xp"
 const NARROW_EXAMPLE: str = "656.3/3,500.7/3"
@@ -189,7 +197,6 @@ pub fn narrow_bells(text: str, config: Config) -> Vec<Bell> fails { Refusal } {
             numbers.push(number)
         }
         if numbers.len() != 2 { fail Refusal { reason: "--narrowband \"$text\" is not a list like $NARROW_EXAMPLE, or one of ${preset_names()}" } }
-        if !(numbers[0] >= SPECTRUM_FIRST_NM && numbers[0] <= SPECTRUM_LAST_NM) { fail Refusal { reason: "--narrowband needs bands between ${bfits_bg.number_text(SPECTRUM_FIRST_NM)} and ${bfits_bg.number_text(SPECTRUM_LAST_NM)} nm" } }
         if !(numbers[1] >= config.narrowband_width_least_nm && numbers[1] <= config.narrowband_width_most_nm) { fail Refusal { reason: "--narrowband needs widths between ${bfits_bg.number_text(config.narrowband_width_least_nm)} and ${bfits_bg.number_text(config.narrowband_width_most_nm)} nm" } }
         bells.push(Bell { centre_nm: numbers[0], width_nm: numbers[1] })
     }
@@ -245,9 +252,51 @@ pub struct Optics {
     bells: Vec<Bell>
     white: str
     curves: Vec<UsedCurve>
+    passbands: Vec<Passband>
+    white_curve: Curve
+    warnings: Vec<Warning>
+}
+
+pub struct Lens {
+    grid: Grid
     responses: Vec<Response>
     white_signal: [f64; 3]
     warnings: Vec<Warning>
+}
+
+pub fn Optics.lens_on(optics: Optics, grid: Grid, config: Config) -> Lens fails { Refusal } {
+    for bell in optics.bells {
+        if !(bell.centre_nm >= grid.first_nm && bell.centre_nm <= grid.last_nm()) { fail Refusal { reason: "--narrowband needs bands between ${bfits_bg.number_text(grid.first_nm)} and ${bfits_bg.number_text(grid.last_nm())} nm" } }
+    }
+    let spectrum = white_on(optics.white_curve, grid, config)
+    let lens = Lens { grid, responses: [], white_signal: [0.0, 0.0, 0.0], warnings: [] }
+    for i in 0..COLOURS {
+        let response = response_of(optics.passbands[i], grid, config)
+        lens.white_signal[i] = response.signal(spectrum)
+        if !(lens.white_signal[i] > 0.0) { fail Refusal { reason: "the ${COLOUR_NAMES[i]} plane gets no light from the white reference through this sensor and filter" } }
+        if response.outside_share > config.outside_light_share { lens.warnings.push(Warning { code: .LightOutsideSpectra, text: "${std.text.fmt_f64_fixed(response.outside_share * 100.0, 1)} % of the ${COLOUR_NAMES[i]} curve lies outside the ${grid.text()} of the star spectra" }) }
+        lens.responses.push(response)
+    }
+    lens
+}
+
+pub fn unsuited_providers(optics: Optics, source: StarSource, config: Config) -> Vec<Provider> fails { Refusal } {
+    let unsuited: Vec<Provider> = []
+    let suited: u64 = 0
+    let reason = "no source of star spectra is left"
+    for provider in source.providers(config) {
+        let made = try optics.lens_on(provider.grid(), config)
+        match made {
+            .Ok(_) => { suited += 1 },
+            .Err(fault) => {
+                reason = fault.reason
+                unsuited.push(provider)
+            },
+        }
+    }
+    if suited == 0 { fail Refusal { reason } }
+    if !unsuited.contains(config.faint_provider) && (try optics.lens_on(config.faint_provider.grid(), config)) is .Err(_) { unsuited.push(config.faint_provider) }
+    unsuited
 }
 
 priv fn usable_curve(entry: CurveEntry) -> Curve {
@@ -289,15 +338,7 @@ pub fn optics_from(options: Spcc, sensor_name: str, folder: CurveFolder, config:
     }
     let white = find_white(folder, options.wb_ref)?
     curves.push(UsedCurve { role: "whiteReference", name: white.name.clone(), quality: white.quality })
-    let spectrum = blurred_white(usable_curve(white), config)
-    let optics = Optics { sensor: sensor.label.clone(), filters, bells, white: white.name.clone(), curves, responses: [], white_signal: [0.0, 0.0, 0.0], warnings: [] }
-    for i in 0..COLOURS {
-        let response = response_of(passbands[i], config)
-        optics.white_signal[i] = response.signal(spectrum)
-        if !(optics.white_signal[i] > 0.0) { fail Refusal { reason: "the ${COLOUR_NAMES[i]} plane gets no light from the white reference through this sensor and filter" } }
-        if response.outside_share > config.outside_light_share { optics.warnings.push(Warning { code: .LightOutsideSpectra, text: "${std.text.fmt_f64_fixed(response.outside_share * 100.0, 1)} % of the ${COLOUR_NAMES[i]} curve lies outside the 400 to 800 nm of the star spectra" }) }
-        optics.responses.push(response)
-    }
+    let optics = Optics { sensor: sensor.label.clone(), filters, bells, white: white.name.clone(), curves, passbands, white_curve: usable_curve(white), warnings: [] }
     let needs_blocking = false
     for entry in sensor.channels {
         if entry.needs_blocking_filter { needs_blocking = true }
@@ -348,6 +389,21 @@ pub fn cache_folder(options: Spcc) -> str needs { std.sys.Env } fails { Refusal 
     if given_folder("--gaia-cache", options.gaia_cache, CACHE_VARIABLE)? is .Some(folder) { return folder }
     let .Some(folder) = user_folder("XDG_CACHE_HOME", ".cache", CACHE_IN_CACHE_FOLDER) else { fail Refusal { reason: "the star cache is not known: give --gaia-cache, or set $CACHE_VARIABLE" } }
     folder
+}
+
+pub fn catalog_folder(options: Spcc) -> Option<str> needs { std.sys.Env } fails { Refusal } {
+    let folder = given_folder("--gaia-catalog", options.gaia_catalog, GAIA_CATALOG_VARIABLE)?
+    if folder.is_none() && options.gaia_source is .Local { fail Refusal { reason: "--gaia-source local needs --gaia-catalog: give the folder of the local star catalogue, or set $GAIA_CATALOG_VARIABLE" } }
+    folder
+}
+
+pub fn mirror_address(options: Spcc) -> str needs { std.sys.Env } fails { Refusal } {
+    if !(options.gaia_source is .Auto || options.gaia_source is .Mirror) { return "" }
+    if options.gaia_mirror is .Some(address) { return checked_address(address)? }
+    let named = std.sys.Env.var(GAIA_MIRROR_VARIABLE) ?? ""
+    if !named.is_empty() { return checked_address(named)? }
+    if options.gaia_source is .Mirror { fail Refusal { reason: "--gaia-source mirror needs --gaia-mirror: give the address of the star mirror, or set $GAIA_MIRROR_VARIABLE" } }
+    ""
 }
 
 pub fn catalogue_folder(options: Spcc) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { Refusal, std.sys.IoError } {

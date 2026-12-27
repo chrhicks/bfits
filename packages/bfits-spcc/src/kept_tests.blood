@@ -7,7 +7,7 @@ struct Trap {
     config: Config
 }
 
-priv fn trap_in(base: str) -> Trap needs { std.sys.Fs } fails { Refusal, bfits_bg.Refusal, std.sys.IoError, cli.Usage } {
+priv fn trap_in(base: str) -> Trap needs { std.sys.Fs, std.tasks.Tasks } fails { Refusal, bfits_bg.Refusal, std.sys.IoError, cli.Usage } {
     let stars = write_scene(base, Shot {})?
     std.sys.Fs.write("$base/table.fits", table_reply(made_rows(stars)))?
     let config = Config { target_stars: 10, ..fake_service(base, "table \"$$base/table.fits\"")? }
@@ -152,7 +152,7 @@ test "outputs never land in a cache folder that is a link, at any depth, offline
 }
 
 test "a kept file that turns up after the first check is still not replaced" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
@@ -160,8 +160,9 @@ test "a kept file that turns up after the first check is still not replaced" {
         let band = band_at(0, trap.config)
         let place = "${trap.folder}/${tile_name(trap.tile, band)}"
         std.sys.Fs.write(place, std.bytes.of_str("mine"))?
+        let swept: Vec<str> = []
         for file in [KeptFile { label: "the input file", path: std.path.resolve(place)?, file: .None }, KeptFile { label: "the input file", path: "elsewhere", file: std.sys.Fs.lstat(place)?.file_id() }] {
-            assert (try store_tile("$base/cache", .Gavo, trap.tile, band, [], [file.clone()], trap.config)) is .Err(Refusal { .. })
+            assert (try store_tile("$base/cache", .Gavo, trap.tile, band, [], [file.clone()], mut swept, trap.config)) is .Err(Refusal { .. })
             assert std.sys.Fs.read_text(place)? == "mine"
         }
     }
@@ -184,7 +185,7 @@ test "clearing old leftovers passes over the input and its side files" {
 
         let by_path = KeptFile { label: "the input file", path: std.path.resolve("${start}1-3")?, file: .None }
         let by_file = [std.sys.Fs.lstat("$base/in.fits")?.file_id(), std.sys.Fs.lstat("$base/in.fits.json")?.file_id()]
-        remove_leftovers(trap.folder, name, [by_path, KeptFile { label: "the input file", path: "elsewhere", file: by_file[0] }, KeptFile { label: "the .json file", path: "elsewhere", file: by_file[1] }], trap.config)
+        remove_leftovers(trap.folder, [by_path, KeptFile { label: "the input file", path: "elsewhere", file: by_file[0] }, KeptFile { label: "the .json file", path: "elsewhere", file: by_file[1] }], trap.config)
         for ending in ["1-1", "1-2", "1-3"] { assert files_in(trap.folder).contains(".$name.blood-tmp-$ending") }
         assert !files_in(trap.folder).contains(".$name.blood-tmp-1-4")
 

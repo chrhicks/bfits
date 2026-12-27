@@ -15,10 +15,10 @@ pub fn Dropped.text(dropped: Dropped) -> str {
     "${dropped.off_edge} at an edge, ${dropped.moved} not at their place, ${dropped.too_bright} too bright, ${dropped.too_faint} too faint, ${dropped.crowded} too close to another star, ${dropped.odd_profile} of an odd shape, ${dropped.no_expected_light} without expected light"
 }
 
-@derive(Copy)
 pub struct UsedStar {
     expected: [f64; 3]
     flux: [f64; 3]
+    white: [f64; 3]
 }
 
 pub struct Selection {
@@ -205,7 +205,7 @@ priv fn is_clear_in_wide(measured: Measured, least: f64) -> bool {
     true
 }
 
-pub fn select_stars(file: [u8], scene: Scene, map: SkyMap, stars: [SpectrumStar], responses: [Response], base: Config, workers: u64) -> Selection needs { std.tasks.Tasks } {
+pub fn select_stars(file: [u8], scene: Scene, map: SkyMap, stars: [SpectrumStar], lenses: [Lens], base: Config, workers: u64) -> Selection needs { std.tasks.Tasks } {
     let candidates = candidates_in(map, stars, base)
     let limit = base.saturation_share * (base.saturation ?? scene.full_scale)
     let star_width = usual_width(file, scene, candidates, stars, limit, base, workers)
@@ -245,13 +245,19 @@ pub fn select_stars(file: [u8], scene: Scene, map: SkyMap, stars: [SpectrumStar]
     let factors: [f64; 3] = size_correction ?? [1.0, 1.0, 1.0]
     let used: Vec<UsedStar> = []
     for star in shaped {
-        let spectrum = stars[star.candidate.star].flux.view_of()
+        let source = stars[star.candidate.star]
+        let spectrum = source.flux.view_of()
+        let .Some(at) = lenses.find_index({ one => one.grid == source.grid }) else {
+            dropped.no_expected_light += 1
+            continue
+        }
+        let responses = lenses[at].responses.view_of()
         let expected: [f64; 3] = [responses[0].signal(spectrum), responses[1].signal(spectrum), responses[2].signal(spectrum)]
         if !(expected[0] > 0.0 && expected[1] > 0.0 && expected[2] > 0.0) {
             dropped.no_expected_light += 1
             continue
         }
-        used.push(UsedStar { expected, flux: [star.measured.colours[0].flux * factors[0], star.measured.colours[1].flux * factors[1], star.measured.colours[2].flux * factors[2]] })
+        used.push(UsedStar { expected, flux: [star.measured.colours[0].flux * factors[0], star.measured.colours[1].flux * factors[1], star.measured.colours[2].flux * factors[2]], white: lenses[at].white_signal })
     }
     Selection { in_picture: candidates.len(), min_snr: config.min_snr, visible, dropped, used, star_width, half_light_radius: radii, sizes, size_correction, correction_stars: correction_list[0].len() }
 }

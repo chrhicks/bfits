@@ -1,0 +1,319 @@
+namespace bfits_spcc
+
+const HEAD_MAGIC: str = "BFITSXP1"
+const INDEX_MAGIC: str = "BFITSXI1"
+const XP_VERSION: u64 = 1
+const XP_SHARD_LEVEL: u64 = 2
+const XP_TILE_LEVEL: u64 = 5
+const XP_TILES: u64 = 12_288
+const XP_BANDS: u64 = 3
+pub const XP_SHARDS: u64 = 192
+const XP_SHARD_BLOCKS: u64 = 192
+const XP_BLOCKS: u64 = XP_TILES * XP_BANDS
+const XP_TILES_IN_SHARD: u64 = XP_TILES / XP_SHARDS
+pub const XP_HEAD_BYTES: u64 = 1024
+pub const XP_STAR_BYTES: u64 = 196
+pub const XP_INDEX_BYTES: u64 = 442_464
+const XP_FLUX_AT: u64 = 24
+const XP_POINTS: u64 = 172
+const XP_ENCODING_SQUARE_ROOT: u64 = 1
+const INDEX_ENTRIES_AT: u64 = 64
+const INDEX_ENTRY_BYTES: u64 = 12
+const HEAD_COUNTS_AT: u64 = 96
+const NAME_BYTES: u64 = 16
+const SUM_BYTES: u64 = 32
+const ABSENT: u32 = 4_294_967_295
+const XP_TURN: f64 = 4_294_967_296.0
+const XP_QUARTER_TURN: f64 = 1_073_741_824.0
+const XP_FULL_STEP: f64 = 255.0
+pub const XP_INDEX_NAME: str = "index.bin"
+
+pub struct CatalogIndex {
+    name: str
+    counts: Vec<u32>
+    sums: Vec<u64>
+    firsts: Vec<u64>
+    shard_stars: Vec<u64>
+}
+
+pub struct ShardHead {
+    shard: u64
+    name: str
+    grid: Grid
+    stars: u64
+    counts: Vec<u32>
+}
+
+@derive(Copy)
+pub struct BlockSpan {
+    shard: u64
+    first_byte: u64
+    bytes: u64
+}
+
+priv fn stars_in(count: u32) -> u64 { if count == ABSENT { 0 } else { count.to_u64() } }
+
+priv fn short_at(bytes: [u8], at: u64) -> u64 { std.bytes.load_u16_le(bytes, at).to_u64() }
+
+priv fn whole_at(bytes: [u8], at: u64) -> u64 { std.bytes.load_u32_le(bytes, at).to_u64() }
+
+priv fn signed_short_at(bytes: [u8], at: u64) -> i64 {
+    let value = short_at(bytes, at).to_i64()
+    if value >= 32_768 { value - 65_536 } else { value }
+}
+
+priv fn signed_whole_at(bytes: [u8], at: u64) -> f64 {
+    let value = whole_at(bytes, at).to_f64()
+    if value >= XP_TURN / 2.0 { value - XP_TURN } else { value }
+}
+
+priv fn catalogue_name(bytes: [u8]) -> str fails { TableFault } {
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] == 0 { end -= 1 }
+    if end == 0 { fail TableFault { reason: "it has no catalogue name" } }
+    for byte in bytes[0..end] {
+        if byte < ' ' || byte > '~' { fail TableFault { reason: "its catalogue name is not text" } }
+    }
+    bytes[0..end].to_str() catch { std.Malformed { .. } => fail TableFault { reason: "its catalogue name is not text" } }
+}
+
+priv fn check_sum(bytes: [u8]) fails { TableFault } {
+    let end = bytes.len() - SUM_BYTES
+    let sum = std.crypto.sha256(bytes[0..end])
+    if bytes[end..] != sum { fail TableFault { reason: "its checksum is wrong" } }
+}
+
+priv fn check_layout(bytes: [u8], magic: str, wanted: [(u64, u64, u64)]) fails { TableFault } {
+    if bytes[0..magic.len()] != std.bytes.of_str(magic) { fail TableFault { reason: "it is not a star catalogue file" } }
+    for one in wanted {
+        let found = if one.1 == 2 { short_at(bytes, one.0) } else { whole_at(bytes, one.0) }
+        if found != one.2 { fail TableFault { reason: "it has a layout this version can't read" } }
+    }
+}
+
+pub fn read_index(bytes: [u8]) -> CatalogIndex fails { TableFault } {
+    if bytes.len() != XP_INDEX_BYTES { fail TableFault { reason: "its size is wrong" } }
+    check_layout(bytes, INDEX_MAGIC, [(8, 4, XP_VERSION), (12, 2, XP_SHARD_LEVEL), (14, 2, XP_TILE_LEVEL), (16, 4, XP_TILES), (20, 4, XP_BANDS)])?
+    check_sum(bytes)?
+    let index = CatalogIndex { name: catalogue_name(bytes[24..24 + NAME_BYTES])?, counts: Vec.with_capacity(XP_BLOCKS), sums: Vec.with_capacity(XP_BLOCKS), firsts: Vec.with_capacity(XP_BLOCKS), shard_stars: Vec.with_capacity(XP_SHARDS) }
+    let before: u64 = 0
+    for block in 0..XP_BLOCKS {
+        let at = INDEX_ENTRIES_AT + block * INDEX_ENTRY_BYTES
+        let count = std.bytes.load_u32_le(bytes, at)
+        index.counts.push(count)
+        index.sums.push(std.bytes.load_u64_le(bytes, at + 4))
+        index.firsts.push(before)
+        before += stars_in(count)
+        if (block + 1) % XP_SHARD_BLOCKS == 0 {
+            index.shard_stars.push(before)
+            before = 0
+        }
+    }
+    index
+}
+
+pub fn read_head(bytes: [u8], config: Config) -> ShardHead fails { TableFault } {
+    if bytes.len() != XP_HEAD_BYTES { fail TableFault { reason: "its head is cut off" } }
+    check_layout(bytes, HEAD_MAGIC, [(8, 4, XP_VERSION), (12, 4, XP_HEAD_BYTES), (16, 4, XP_STAR_BYTES), (20, 2, XP_SHARD_LEVEL), (22, 2, XP_TILE_LEVEL), (30, 2, XP_BANDS), (40, 4, XP_POINTS), (44, 4, XP_ENCODING_SQUARE_ROOT)])?
+    check_sum(bytes)?
+    let grid = Grid { first_nm: std.f32.from_bits(std.bytes.load_u32_le(bytes, 32)).to_f64(), step_nm: std.f32.from_bits(std.bytes.load_u32_le(bytes, 36)).to_f64(), points: XP_POINTS, is_fitted: true }
+    if !(grid.first_nm > 0.0 && grid.step_nm > 0.0 && grid.last_nm().is_finite()) { fail TableFault { reason: "its wavelengths are not usable" } }
+    for edge in 0..XP_BANDS + 1 {
+        let wanted = if edge == 0 { config.band_floor_magnitude } else { config.band_edges_magnitude[edge - 1] }
+        if signed_short_at(bytes, 72 + 2 * edge) != milli(wanted) { fail TableFault { reason: "its brightness bands are others than expected" } }
+    }
+    let counts: Vec<u32> = Vec.with_capacity(XP_SHARD_BLOCKS)
+    let sum: u64 = 0
+    for block in 0..XP_SHARD_BLOCKS {
+        let count = std.bytes.load_u32_le(bytes, HEAD_COUNTS_AT + 4 * block)
+        counts.push(count)
+        sum += stars_in(count)
+    }
+    let head = ShardHead { shard: whole_at(bytes, 24), name: catalogue_name(bytes[56..56 + NAME_BYTES])?, grid, stars: std.bytes.load_u64_le(bytes, 48), counts }
+    if head.shard >= XP_SHARDS { fail TableFault { reason: "its number is out of range" } }
+    if head.stars != sum { fail TableFault { reason: "its star counts don't add up" } }
+    head
+}
+
+priv fn milli(magnitude: f64) -> i64 { (magnitude * 1000.0).round().to_i64() }
+
+pub fn ShardHead.check_against(head: ShardHead, index: CatalogIndex) fails { TableFault } {
+    let first = head.shard * XP_SHARD_BLOCKS
+    if head.name != index.name || head.counts.view_of() != index.counts[first..first + XP_SHARD_BLOCKS] { fail TableFault { reason: "it does not belong to $XP_INDEX_NAME" } }
+}
+
+pub fn shard_of(tile: u64) -> u64 { tile / XP_TILES_IN_SHARD }
+
+pub fn shard_name(shard: u64) -> str {
+    let digits = "$shard"
+    let padded = ""
+    for _ in digits.len()..3 { padded.push("0") }
+    "$padded$digits.xp"
+}
+
+pub fn CatalogIndex.holds(index: CatalogIndex, tile: u64) -> bool {
+    for band in 0..XP_BANDS {
+        if index.counts[tile * XP_BANDS + band] == ABSENT { return false }
+    }
+    true
+}
+
+pub fn CatalogIndex.absent_of(index: CatalogIndex, tiles: [u64]) -> u64 {
+    let absent: u64 = 0
+    for tile in tiles {
+        if !index.holds(tile) { absent += 1 }
+    }
+    absent
+}
+
+pub fn CatalogIndex.stars_of(index: CatalogIndex, tile: u64, band: u64) -> u64 { stars_in(index.counts[tile * XP_BANDS + band]) }
+
+pub fn CatalogIndex.span_of(index: CatalogIndex, tile: u64, band: u64) -> BlockSpan { BlockSpan { shard: shard_of(tile), first_byte: XP_HEAD_BYTES + index.firsts[tile * XP_BANDS + band] * XP_STAR_BYTES, bytes: index.stars_of(tile, band) * XP_STAR_BYTES } }
+
+pub fn CatalogIndex.shard_bytes(index: CatalogIndex, shard: u64) -> u64 { XP_HEAD_BYTES + index.shard_stars[shard] * XP_STAR_BYTES }
+
+pub struct Piece {
+    shard: u64
+    first_byte: u64
+    bytes: u64
+    tiles: Vec<u64>
+}
+
+pub fn pieces_for(index: CatalogIndex, tiles: [u64], band: u64, config: Config) -> Vec<Piece> {
+    let pieces: Vec<Piece> = []
+    for tile in tiles {
+        let span = index.span_of(tile, band)
+        if span.bytes == 0 { continue }
+        let count = pieces.len()
+        if count > 0 {
+            let last = pieces[count - 1]
+            let end = last.first_byte + last.bytes
+            if last.shard == span.shard && span.first_byte - end < config.join_gap_bytes && span.first_byte + span.bytes - last.first_byte <= config.max_reply_bytes {
+                pieces[count - 1].bytes = span.first_byte + span.bytes - last.first_byte
+                pieces[count - 1].tiles.push(tile)
+                continue
+            }
+        }
+        pieces.push(Piece { shard: span.shard, first_byte: span.first_byte, bytes: span.bytes, tiles: [tile] })
+    }
+    pieces
+}
+
+pub fn Piece.block_in(piece: Piece, index: CatalogIndex, tile: u64, band: u64) -> (u64, u64) {
+    let span = index.span_of(tile, band)
+    let first = span.first_byte - piece.first_byte
+    (first, first + span.bytes)
+}
+
+pub fn check_block(block: [u8], index: CatalogIndex, tile: u64, band: Band) fails { TableFault } {
+    let stars = index.stars_of(tile, band.index)
+    if block.len() != stars * XP_STAR_BYTES { fail TableFault { reason: "a sky tile has the wrong size" } }
+    if stars == 0 { return }
+    let sum = std.crypto.sha256(block)
+    if std.bytes.load_u64_le(sum, 0) != index.sums[tile * XP_BANDS + band.index] { fail TableFault { reason: "a sky tile has the wrong checksum" } }
+    let last: u64 = 0
+    for star in 0..stars {
+        let at = star * XP_STAR_BYTES
+        let id = std.bytes.load_u64_le(block, at)
+        if star > 0 && id <= last { fail TableFault { reason: "the stars of a sky tile are out of order" } }
+        last = id
+        if tile_of_id(id, XP_TILE_LEVEL) != tile { fail TableFault { reason: "a sky tile holds a star of another tile" } }
+        if signed_whole_at(block, at + 12).abs() > XP_QUARTER_TURN { fail TableFault { reason: "a sky tile holds a star outside the sky" } }
+        let magnitude = signed_short_at(block, at + 16)
+        if magnitude < milli(band.low) || magnitude > milli(band.high) || magnitude == milli(band.high) && band.index + 1 < XP_BANDS { fail TableFault { reason: "a sky tile holds a star outside its brightness band" } }
+        let peak = std.f32.from_bits(std.bytes.load_u32_le(block, at + 20))
+        if !(peak > 0.0 && peak.is_finite()) { fail TableFault { reason: "a sky tile holds a star without light" } }
+    }
+}
+
+pub fn read_block(block: [u8], grid: Grid, mut list: StarList) {
+    let shares: Vec<f64> = Vec.from_fn(256) { i => (i.to_f64() / XP_FULL_STEP) * (i.to_f64() / XP_FULL_STEP) }
+    for star in 0..block.len() / XP_STAR_BYTES {
+        let at = star * XP_STAR_BYTES
+        let peak = std.f32.from_bits(std.bytes.load_u32_le(block, at + 20)).to_f64()
+        let flux: Vec<f64> = Vec.with_capacity(grid.points)
+        let light = 0.0
+        for i in 0..grid.points {
+            let value = peak * shares[block[at + XP_FLUX_AT + i].to_u64()]
+            flux.push(value)
+            light += value
+        }
+        if !(light > 0.0) {
+            list.dropped += 1
+            continue
+        }
+        let ra = whole_at(block, at + 8).to_f64() * 360.0 / XP_TURN
+        let dec = signed_whole_at(block, at + 12) * 90.0 / XP_QUARTER_TURN
+        list.stars.push(SpectrumStar { id: std.bytes.load_u64_le(block, at), place: bfits_solve.SkyPoint { ra: ra * bfits_solve.DEGREE, dec: dec * bfits_solve.DEGREE }, magnitude: signed_short_at(block, at + 16).to_f64() / 1000.0, flux, grid })
+    }
+}
+
+pub struct Catalog {
+    folder: str
+    index: CatalogIndex
+}
+
+pub fn catalog_shards(folder: str) -> str { "$folder/shards" }
+
+priv fn damaged(folder: str, name: str, reason: str) -> Refusal { Refusal { reason: "the file $name of the star catalogue folder $folder can't be used: $reason. Give another folder with --gaia-catalog or $GAIA_CATALOG_VARIABLE, or leave it out" } }
+
+pub fn open_catalog(folder: str) -> Catalog needs { std.sys.Fs } fails { Refusal } {
+    let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(folder))
+    if !(found is .Ok(info) && info.kind is .Dir) { fail Refusal { reason: "the star catalogue folder $folder does not exist. Give another with --gaia-catalog or $GAIA_CATALOG_VARIABLE, or leave it out" } }
+    let bytes = std.sys.Fs.read_regular_bounded("$folder/$XP_INDEX_NAME", XP_INDEX_BYTES) catch { std.sys.IoError { kind, .. } => fail damaged(folder, XP_INDEX_NAME, bfits_bg.io_reason(kind)) }
+    let index = read_index(bytes.view_of()) catch { TableFault { reason } => fail damaged(folder, XP_INDEX_NAME, reason) }
+    Catalog { folder: folder.clone(), index }
+}
+
+pub struct LocalRead {
+    grid: Option<Grid>
+    tiles: Vec<TileRows>
+}
+
+pub fn Catalog.read_tiles(catalog: Catalog, tiles: [u64], band: Band, config: Config) -> LocalRead needs { std.sys.Fs } fails { Refusal } {
+    let read = LocalRead { grid: .None, tiles: [] }
+    let pieces = pieces_for(catalog.index, tiles, band.index, config)
+    let start: u64 = 0
+    while start < tiles.len() {
+        let shard = shard_of(tiles[start])
+        let end = start
+        while end < tiles.len() && shard_of(tiles[end]) == shard { end += 1 }
+        let name = "shards/${shard_name(shard)}"
+        catalog.read_shard(shard, tiles[start..end], pieces, band, mut read, config) catch {
+            TableFault { reason } => fail damaged(catalog.folder, name, reason),
+            std.sys.IoError { kind, .. } => fail damaged(catalog.folder, name, bfits_bg.io_reason(kind)),
+        }
+        start = end
+    }
+    read
+}
+
+priv fn Catalog.read_shard(catalog: Catalog, shard: u64, tiles: [u64], pieces: [Piece], band: Band, mut read: LocalRead, config: Config) needs { std.sys.Fs } fails { TableFault, std.sys.IoError } {
+    let file = std.sys.Fs.open("${catalog_shards(catalog.folder)}/${shard_name(shard)}", .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move file)
+    let info = std.sys.Fs.stat_fd(file)?
+    if !(info.kind is .File) { fail TableFault { reason: "it is not a plain file" } }
+    if info.len != catalog.index.shard_bytes(shard) { fail TableFault { reason: "its size is wrong" } }
+    let start = std.bytes.Bytes.new()
+    std.sys.Fs.read_at(file, 0, XP_HEAD_BYTES, mut start)?
+    let head = read_head(start.view_of(), config)?
+    if head.shard != shard { fail TableFault { reason: "it covers another part of the sky" } }
+    head.check_against(catalog.index)?
+    if (read.grid ?? head.grid) != head.grid { fail TableFault { reason: "it has other wavelengths than the files beside it" } }
+    read.grid = .Some(head.grid)
+    for tile in tiles {
+        if catalog.index.stars_of(tile, band.index) == 0 { read.tiles.push(TileRows { tile, rows: [] }) }
+    }
+    for piece in pieces {
+        if piece.shard != shard { continue }
+        let bytes = std.bytes.Bytes.with_capacity(piece.bytes)
+        std.sys.Fs.read_at(file, piece.first_byte, piece.bytes, mut bytes)?
+        if bytes.len() != piece.bytes { fail TableFault { reason: "it ends before its last star" } }
+        for tile in piece.tiles {
+            let (first, last) = piece.block_in(catalog.index, tile, band.index)
+            let block = bytes.view_of()[first..last]
+            check_block(block, catalog.index, tile, band)?
+            read.tiles.push(TileRows { tile, rows: block.to_vec() })
+        }
+    }
+}

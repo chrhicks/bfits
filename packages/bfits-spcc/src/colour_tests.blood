@@ -33,12 +33,12 @@ test "a broken curve is refused by name and leaves the others usable" {
     for broken in ["\"wavelength\":{\"value\":[1,2],\"units\":\"nm\"},\"values\":{\"value\":[1],\"range\":1}", "\"wavelength\":{\"value\":[1,2],\"units\":\"mile\"},\"values\":{\"value\":[1,2],\"range\":1}", "\"wavelength\":{\"value\":[1,2],\"units\":\"nm\"},\"values\":{\"value\":[1,2]}", "\"wavelength\":{\"value\":[1,1],\"units\":\"nm\"},\"values\":{\"value\":[1,2],\"range\":1}", "\"wavelength\":{\"value\":[1,\"x\"],\"units\":\"nm\"},\"values\":{\"value\":[1,2],\"range\":1}"] {
         assert only_curve("{\"type\":\"OSC_FILTER\",\"name\":\"a\",$broken}")?.shape is .Broken(_)
     }
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
         defer std.test.TempDir.close_quiet(move folder)
         let base = std.test.TempDir.path(folder).clone()
         write_curves(base)?
-        let curves = read_curves(base)?
+        let curves = read_curves(base, 4)?
         assert curves.unreadable_files == 1
         assert find_entry(curves, [.ColourFilter], "--filter", " made clear ")?.name == "Made Clear"
         assert (try find_entry(curves, [.ColourFilter], "--filter", "Made Broken")) is .Err(Refusal { reason }) && reason.contains("filters.json")
@@ -61,14 +61,14 @@ test "a sensor family name stands for each of its members" {
 test "the 41 weights count photons exactly for straight spectra" {
     let config = Config {}
     let box = Passband { curves: [curve_from([(499.75, 0.0), (500.0, 1.0), (600.0, 1.0), (600.25, 0.0)])], bells: [] }
-    let response = response_of(box, config)
+    let response = response_of(box, TABLE_GRID, config)
     let flat = response.signal(Vec.filled<f64>(SPECTRUM_POINTS, 1.0))
     let rising = response.signal(Vec.from_fn(SPECTRUM_POINTS) { i => 400.0 + 10.0 * i.to_f64() })
     assert (flat / (0.5 * (600.0 * 600.0 - 500.0 * 500.0)) - 1.0).abs() < 0.006
     assert (rising / ((600.0 * 600.0 * 600.0 - 500.0 * 500.0 * 500.0) / 3.0) - 1.0).abs() < 0.006
     assert response.outside_share == 0.0
     let wide = Passband { curves: [curve_from([(300.0, 1.0), (900.0, 1.0)])], bells: [] }
-    assert (response_of(wide, config).outside_share - (1.0 - (800.0 * 800.0 - 400.0 * 400.0) / (900.0 * 900.0 - 300.0 * 300.0))).abs() < 0.001
+    assert (response_of(wide, TABLE_GRID, config).outside_share - (1.0 - (800.0 * 800.0 - 400.0 * 400.0) / (900.0 * 900.0 - 300.0 * 300.0))).abs() < 0.001
 }
 
 test "a narrow bell has its width at half height and bands add up to at most 1" {
@@ -77,7 +77,7 @@ test "a narrow bell has its width at half height and bands add up to at most 1" 
     let flat = curve_from([(300.0, 1.0), (900.0, 1.0)])
     assert Passband { curves: [flat.clone()], bells: [bell, bell] }.at(500.7) == 1.0
     assert Passband { curves: [flat.clone(), curve_from([(300.0, 0.5), (900.0, 0.5)])], bells: [bell] }.at(500.7) == 0.5
-    let signal = response_of(Passband { curves: [flat], bells: [bell] }, Config {}).signal(Vec.filled<f64>(SPECTRUM_POINTS, 1.0))
+    let signal = response_of(Passband { curves: [flat], bells: [bell] }, TABLE_GRID, Config {}).signal(Vec.filled<f64>(SPECTRUM_POINTS, 1.0))
     assert (signal / (500.7 * 3.0 * 1.064_467) - 1.0).abs() < 0.001
 }
 
@@ -88,7 +88,7 @@ test "narrowband words are read as written, and hoo is short for the two lines" 
     assert narrow_bells("672.4/6, 656.3/7, 500.7/6.5", config)?.len() == 3
     for preset in [("L-eXtreme", 7.0f64), ("l-ultimate", 3.0), ("Alp-T", 5.0), ("SV220", 7.0), ("nbz", 12.0), ("L eXtreme", 7.0)] { assert narrow_bells(preset.0, config)? == [Bell { centre_nm: 656.3, width_nm: preset.1 }, Bell { centre_nm: 500.7, width_nm: preset.1 }] }
     assert preset_in("Red").is_none() && preset_in("").is_none() && preset_in("H-Alpha").is_none()
-    for bad in ["", "l-", "l-extremes", "656.3", "656.3/3/3,500.7/3", "x/3,500.7/3", "656.3/3,", "656.3/101,500.7/3", "801/3,500.7/3", "1/1,2/2,3/3,4/4"] { assert (try narrow_bells(bad, config)) is .Err(_) }
+    for bad in ["", "l-", "l-extremes", "656.3", "656.3/3/3,500.7/3", "x/3,500.7/3", "656.3/3,", "656.3/101,500.7/3", "1/1,2/2,3/3,4/4"] { assert (try narrow_bells(bad, config)) is .Err(_) }
 }
 
 test "the fit finds a line, and 30 % spoiled stars don't move it" {

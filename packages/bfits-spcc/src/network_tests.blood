@@ -224,7 +224,8 @@ test "damaged tiles count as missing and are replaced" {
         let band = band_at(0, config)
         let tile = tiles_of(made.map, config)[0]
         let path = "${tile_folder("$base/cache", .Gavo, 5)}/${tile_name(tile, band)}"
-        assert store_tile("$base/cache", .Gavo, tile, band, made.rows, [], config)?
+        let swept: Vec<str> = []
+        assert store_tile("$base/cache", .Gavo, tile, band, made.rows, [], mut swept, config)?
         let good = std.sys.Fs.read(path)?
         let flipped = good.clone()
         flipped[good.len() / 2] = flipped[good.len() / 2] ^ 1
@@ -269,9 +270,14 @@ test "old leftovers are removed and young ones stay" {
         std.sys.Fs.make_dir_all(place)?
         let name = tile_name(42, band)
         for one in [".$name.blood-tmp-1-2", "notes.txt"] { std.sys.Fs.write("$place/$one", std.bytes.of_str("x"))? }
-        assert store_tile("$base/cache", .Gavo, 42, band, [], [], config)?
+        let swept: Vec<str> = []
+        assert store_tile("$base/cache", .Gavo, 42, band, [], [], mut swept, config)? && swept == [place.clone()]
         assert files_in(place) == [".$name.blood-tmp-1-2", name.clone(), "notes.txt"]
-        assert store_tile("$base/cache", .Gavo, 42, band, [], [], Config { stale_temporary_hours: -1 })?
+        let old = Config { stale_temporary_hours: -1 }
+        assert store_tile("$base/cache", .Gavo, 42, band, [], [], mut swept, old)?
+        assert files_in(place).len() == 3
+        assert store_tile("$base/cache", .Gavo, 43, band, [], [], mut Vec.new<str>(), old)?
+        std.sys.Fs.remove("$place/${tile_name(43, band)}")?
         assert files_in(place) == [name.clone(), "notes.txt"]
         assert read_tile("$base/cache", .Gavo, 42, band, config) == Option.Some(Vec.new<u8>())
     }

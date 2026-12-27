@@ -1,0 +1,404 @@
+namespace bfits_spcc
+
+priv fn band_of(index: u64) -> Band { band_at(index, Config {}) }
+
+priv fn level_star(id: u64, thousandths: i64, dec: f64) -> Vec<u8> { xp_star(id, 10.0, dec, thousandths, Vec.filled<f64>(172, 1.0)) }
+
+priv fn index_over(tile: u64, band: u64, block: [u8]) -> CatalogIndex {
+    let index = CatalogIndex { name: "made", counts: Vec.filled<u32>(36_864, 0), sums: Vec.filled<u64>(36_864, 0), firsts: Vec.filled<u64>(36_864, 0), shard_stars: Vec.filled<u64>(192, 0) }
+    index.counts[tile * 3 + band] = (block.len() / 196).to_u32()
+    index.sums[tile * 3 + band] = std.bytes.load_u64_le(std.crypto.sha256(block), 0)
+    index
+}
+
+priv fn block_fault(block: [u8], tile: u64, band: u64) -> str {
+    let checked = try check_block(block, index_over(tile, band, block), tile, band_of(band))
+    match checked {
+        .Ok(_) => "",
+        .Err(fault) => fault.reason.clone(),
+    }
+}
+
+priv fn index_fault(bytes: [u8]) -> str {
+    let read = try read_index(bytes)
+    match read {
+        .Ok(_) => "",
+        .Err(fault) => fault.reason.clone(),
+    }
+}
+
+priv fn head_fault(bytes: [u8]) -> str {
+    let read = try read_head(bytes, Config {})
+    match read {
+        .Ok(_) => "",
+        .Err(fault) => fault.reason.clone(),
+    }
+}
+
+priv fn with_byte(bytes: [u8], at: u64, value: u8) -> Vec<u8> {
+    let changed = bytes.to_vec()
+    changed[at] = value
+    changed
+}
+
+priv fn bytes_of_count(count: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(count)
+    out.view_of().to_vec()
+}
+
+priv fn scene_catalog(base: str, shot: Shot) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Refusal, bfits_bg.Refusal, std.sys.IoError, cli.Usage } {
+    let stars = write_scene(base, shot)?
+    let tiles = tiles_of(shot_map(shot)?, Config {})
+    write_catalog("$base/stars", MadeCatalog { tiles: tiles.clone(), stars })?
+    tiles
+}
+
+test "index.bin has the agreed layout, and absent tiles take no room in a file" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let stars: Vec<MadeStar> = []
+        for one in [(65u64, 1u64, 12.0f64), (65, 2, 12.5), (65, 3, 13.0), (65, 4, 15.0), (67, 5, 14.0), (130, 6, 11.0)] { stars.push(MadeStar { x: 0.0, y: 0.0, id: first_id_of(one.0, 5) + one.1, ra: 10.0, dec: 20.0, magnitude: one.2, flux: made_flux(0.1, 1.0), light: 1.0 }) }
+        write_catalog("$base/stars", MadeCatalog { tiles: [65, 67, 130], stars })?
+        let bytes = std.sys.Fs.read("$base/stars/index.bin")?
+        assert bytes.len() == 442_464 && bytes[0..8] == std.bytes.of_str("BFITSXI1")
+        let index = read_index(bytes)?
+        assert index.name == MADE_CATALOGUE && index.counts.len() == 36_864
+        assert index.stars_of(65, 0) == 2 && index.stars_of(65, 1) == 1 && index.stars_of(65, 2) == 1 && index.stars_of(66, 0) == 0
+        assert index.holds(65) && !index.holds(66) && !index.holds(0) && index.absent_of([65, 66, 67, 0]) == 2
+        let last = index.span_of(67, 2)
+        assert last.shard == 1 && last.first_byte == 1024 + 196 * 4 && last.bytes == 196
+        assert index.span_of(65, 0).first_byte == 1024 && index.span_of(65, 1).first_byte == 1024 + 196 * 2
+        assert index.span_of(130, 0).shard == 2 && index.span_of(130, 0).first_byte == 1024
+        assert index.shard_bytes(1) == 1024 + 196 * 5 && index.shard_bytes(0) == 1024
+        let file = std.sys.Fs.read("$base/stars/shards/001.xp")?
+        assert file.len() == index.shard_bytes(1)
+        let head = read_head(file[0..1024], Config {})?
+        assert head.shard == 1 && head.stars == 5 && head.grid == XP_GRID && head.counts[0] == 4_294_967_295
+        head.check_against(index)?
+        assert shard_name(0) == "000.xp" && shard_name(47) == "047.xp" && shard_name(191) == "191.xp"
+        let read = open_catalog("$base/stars")?.read_tiles([65, 67, 130], band_of(0), Config {})?
+        assert read.grid == Option.Some(XP_GRID) && read.tiles.len() == 3
+        let sizes: u64 = 0
+        for one in read.tiles { sizes += one.rows.len() }
+        assert sizes == 3 * 196
+    }
+}
+
+test "a damaged index.bin or file head is refused, each for its own reason" {
+    provide { std.sys.Host } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_catalog("$base/stars", MadeCatalog { tiles: [65], stars: [] })?
+        let good = std.sys.Fs.read("$base/stars/index.bin")?
+        assert index_fault(good) == ""
+        assert index_fault(good[0..good.len() - 1]).contains("size")
+        assert index_fault(with_byte(good, 7, '2')).contains("not a star catalogue")
+        for at in [40u64, 64, 442_431, 442_432, 442_463] { assert index_fault(with_byte(good, at, good[at] ^ 1)).contains("checksum") }
+        for at in [8u64, 12, 14, 16, 20] { assert index_fault(sealed(with_byte(good, at, 9))).contains("layout") }
+        assert index_fault(sealed(with_byte(good, 24, 27))).contains("not text")
+
+        let index = read_index(good)?
+        let head = std.sys.Fs.read("$base/stars/shards/001.xp")?[0..1024].to_vec()
+        assert head_fault(head) == "" && head_fault(head[0..1000]).contains("cut off")
+        assert head_fault(with_byte(head, 0, 'X')).contains("not a star catalogue")
+        for at in [90u64, 500, 900, 1000] { assert head_fault(with_byte(head, at, head[at] ^ 1)).contains("checksum") }
+        for at in [8u64, 12, 16, 20, 22, 30, 40, 44] { assert head_fault(sealed(with_byte(head, at, 99))).contains("layout") }
+        assert head_fault(sealed(with_byte(head, 48, 1))).contains("add up")
+        assert head_fault(sealed(with_byte(head, 74, 1))).contains("brightness bands")
+        assert head_fault(sealed(with_byte(head, 35, 255))).contains("wavelengths")
+        assert head_fault(sealed(with_byte(head, 24, 200))).contains("out of range")
+        let other = read_head(sealed(with_byte(head, 56, 'M')), Config {})?
+        assert (try other.check_against(index)) is .Err(TableFault { reason }) && reason.contains("does not belong")
+        let elsewhere = read_head(sealed(with_byte(head, 24, 2)), Config {})?
+        assert (try elsewhere.check_against(index)) is .Err(_)
+    }
+}
+
+test "a damaged block is refused, each for its own reason" {
+    let first = first_id_of(65, 5)
+    let good = level_star(first, 12_000, 20.0)
+    good.append_move(level_star(first + 9, 12_999, -20.0))
+    assert block_fault(good, 65, 0) == ""
+    let index = index_over(65, 0, good)
+    for bad in [with_byte(good, 30, 1), with_byte(good, 18, 1), with_byte(good, 391, 7)] { assert (try check_block(bad, index, 65, band_of(0))) is .Err(TableFault { reason }) && reason.contains("wrong checksum") }
+    for length in [391u64, 196, 0] { assert (try check_block(good[0..length], index, 65, band_of(0))) is .Err(TableFault { reason }) && reason.contains("wrong size") }
+    let turned = level_star(first + 9, 12_000, 20.0)
+    turned.append_move(level_star(first, 12_000, 20.0))
+    assert block_fault(turned, 65, 0).contains("out of order")
+    let twice = level_star(first, 12_000, 20.0)
+    twice.append_move(level_star(first, 12_000, 20.0))
+    assert block_fault(twice, 65, 0).contains("out of order")
+    for id in [first - 1, first_id_of(66, 5)] { assert block_fault(level_star(id, 12_000, 20.0), 65, 0).contains("another tile") }
+    for one in [(0u64, 13_000i64), (0, -5_001), (1, 12_999), (1, 14_000), (2, 13_999), (2, 15_001)] { assert block_fault(level_star(first, one.1, 20.0), 65, one.0).contains("brightness band") }
+    for one in [(0u64, -5_000i64), (0, 12_999), (1, 13_000), (1, 13_999), (2, 14_000), (2, 15_000)] { assert block_fault(level_star(first, one.1, 20.0), 65, one.0) == "" }
+    assert block_fault(level_star(first, 12_000, 90.0), 65, 0) == "" && block_fault(level_star(first, 12_000, -90.0), 65, 0) == ""
+    for dec in [90.001f64, -90.001, 179.0] { assert block_fault(level_star(first, 12_000, dec), 65, 0).contains("outside the sky") }
+    for peak in [0.0f32, -1.0, std.f32.NAN, std.f32.INFINITY] {
+        let dark = good[0..196].to_vec()
+        let raw = bytes_of_count(peak.to_bits())
+        for i in 0u64..4 { dark[20 + i] = raw[i] }
+        assert block_fault(dark, 65, 0).contains("without light")
+    }
+}
+
+test "stars come out of a block with their place, brightness and squared bytes" {
+    let id = first_id_of(65, 5) + 3
+    let flux: Vec<f64> = Vec.from_fn(172) { i => 0.000_000_000_000_001 * (i + 1).to_f64() / 172.0 }
+    let block = xp_star(id, 359.5, -45.25, -1_234, flux)
+    let empty = block.clone()
+    for i in 24u64..196 { empty[i] = 0 }
+    block.append_move(empty)
+    let list = StarList { stars: [], dropped: 0 }
+    read_block(block, XP_GRID, mut list)
+    assert list.stars.len() == 1 && list.dropped == 1
+    let star = list.stars[0].clone()
+    assert star.id == id && star.magnitude == -1.234 && star.grid == XP_GRID && star.flux.len() == 172
+    assert (star.place.ra / bfits_solve.DEGREE - 359.5).abs() < 0.000_000_1 && (star.place.dec / bfits_solve.DEGREE + 45.25).abs() < 0.000_000_1
+    let peak = 0.000_000_000_000_001f64.to_f32().to_f64()
+    assert star.flux[171] == peak
+    for i in 0u64..172 {
+        let byte = block[24 + i].to_f64()
+        assert star.flux[i] == peak * ((byte / 255.0) * (byte / 255.0)) && (star.flux[i] - flux[i]).abs() < 0.0041 * peak
+    }
+}
+
+test "blocks closer than the gap are read as one piece, and no others" {
+    let config = Config { join_gap_bytes: 1960, max_reply_bytes: 19_600 }
+    let index = index_over(0, 0, [])
+    let before: u64 = 0
+    for one in [(0u64, 2u32), (1, 9), (2, 3), (3, 10), (4, 1), (5, 0), (6, 50), (7, 50), (8, 1)] {
+        index.counts[one.0 * 3] = one.1
+        index.firsts[one.0 * 3] = before
+        before += one.1.to_u64()
+    }
+    index.counts[64 * 3] = 4
+    let near = pieces_for(index, [0, 2, 4, 5], 0, config)
+    assert near.len() == 2
+    assert near[0].tiles == [0, 2] && near[0].first_byte == 1024 && near[0].bytes == 14 * 196
+    assert near[1].tiles == [4] && near[1].first_byte == 1024 + 24 * 196
+    assert near[0].block_in(index, 2, 0) == (11 * 196, 14 * 196)
+    let wider = pieces_for(index, [0, 2, 4], 0, Config { join_gap_bytes: 1961, ..config.clone() })
+    assert wider.len() == 1 && wider[0].bytes == 25 * 196
+    let large = pieces_for(index, [6, 7, 8], 0, config)
+    assert large.len() == 2 && large[0].tiles == [6, 7] && large[0].bytes == 19_600 && large[1].tiles == [8]
+    let shards = pieces_for(index, [8, 64], 0, config)
+    assert shards.len() == 2 && shards[1].shard == 1
+    assert pieces_for(index, [5], 0, config).is_empty() && Config {}.join_gap_bytes == 262_144
+}
+
+test "weights and white references work on 41, 172 and any other number of wavelengths" {
+    let config = Config {}
+    let box = Passband { curves: [Curve { wavelengths: [499.75, 500.0, 600.0, 600.25], values: [0.0, 1.0, 1.0, 0.0] }], bells: [] }
+    for grid in [TABLE_GRID, XP_GRID, Grid { first_nm: 340.0, step_nm: 3.0, points: 200, is_fitted: true }] {
+        let response = response_of(box, grid, config)
+        assert response.weights.len() == grid.points && response.outside_share == 0.0
+        let rising = response.signal(Vec.from_fn(grid.points) { i => grid.at(i) })
+        assert (rising / ((600.0 * 600.0 * 600.0 - 500.0 * 500.0 * 500.0) / 3.0) - 1.0).abs() < 0.006
+        let bent = Curve { wavelengths: [300.0, 550.0, 1100.0], values: [0.2, 1.0, 0.1] }
+        let white = white_on(bent, grid, config)
+        assert white.len() == grid.points
+        for i in 2..grid.points - 2 { assert (white[i] - bent.at(grid.at(i))).abs() < 0.01 }
+    }
+    assert TABLE_GRID.last_nm() == 800.0 && XP_GRID.last_nm() == 1020.0 && XP_GRID.text() == "336 to 1020 nm"
+    let line = Curve { wavelengths: [499.0, 500.0, 501.0], values: [0.0, 1.0, 0.0] }
+    for value in white_on(line, XP_GRID, config) { assert value >= 0.0 }
+    let wide = Passband { curves: [Curve { wavelengths: [300.0, 1100.0], values: [1.0, 1.0] }], bells: [] }
+    assert response_of(wide, XP_GRID, config).outside_share < 0.35 && response_of(wide, TABLE_GRID, config).outside_share > 0.55
+}
+
+test "a white reference goes through the same least squares fit as the stars of a catalogue" {
+    let curve = Curve { wavelengths: [300.0, 420.0, 500.0, 530.0, 700.0, 1100.0], values: [0.4, 1.0, 0.7, 1.1, 0.9, 0.5] }
+    let white = white_on(curve, XP_GRID, Config {})
+    for j in 0u64..172 {
+        let middle = XP_GRID.at(j)
+        let left = if j == 0 { 0.0 } else { 0.25 * white[j - 1] - 0.5 * curve.at(middle - 2.0) }
+        let right = if j == 171 { 0.0 } else { 0.25 * white[j + 1] - 0.5 * curve.at(middle + 2.0) }
+        let own = if j == 0 || j == 171 { 1.25 } else { 1.5 }
+        assert (own * white[j] - curve.at(middle) + left + right).abs() < 0.000_000_000_001
+    }
+}
+
+test "bands beyond 800 nm need spectra that reach that far" {
+    let flat = Curve { wavelengths: [300.0, 1100.0], values: [1.0, 1.0] }
+    let bells = narrow_bells("906.9/5,656.3/5", Config {})?
+    let optics = Optics { sensor: "made", filters: [], bells, white: "made", curves: [], passbands: [Passband { curves: [flat.clone()], bells: [bells[0]] }, Passband { curves: [flat.clone()], bells: [bells[1]] }, Passband { curves: [flat.clone()], bells: [bells[1]] }], white_curve: flat.clone(), warnings: [] }
+    assert optics.lens_on(XP_GRID, Config {})?.warnings.is_empty()
+    assert (try optics.lens_on(TABLE_GRID, Config {})) is .Err(Refusal { reason }) && reason == "--narrowband needs bands between 400 and 800 nm"
+    let source = StarSource { cache: "", is_offline: true, kept: [] }
+    assert (try unsuited_providers(optics, source, Config {})) is .Err(_)
+    assert unsuited_providers(optics, source, Config { gaia_mirror: MADE_MIRROR })? == [Provider.Gavo, Provider.Zenodo]
+    let clear = Optics { bells: [], passbands: [Passband { curves: [flat.clone()], bells: [] }, Passband { curves: [flat.clone()], bells: [] }, Passband { curves: [flat.clone()], bells: [] }], ..optics }
+    let lens = clear.lens_on(XP_GRID, Config {})?
+    assert lens.warnings.len() == 3 && lens.warnings[0].text.contains("outside the 336 to 1020 nm of the star spectra")
+}
+
+test "a local catalogue gives the made gains without any request, and is left as it was" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = scene_catalog(base, Shot {})?
+        std.sys.Fs.remove_tree("$base/cache")?
+        let config = mirror_service(base, "")?
+        let before = (std.sys.Fs.read("$base/stars/index.bin")?, files_in("$base/stars"), files_in("$base/stars/shards"))
+        for more in [["--gaia-source", "auto"], ["--gaia-source", "local"], ["--offline", "--no-trim"]] {
+            let words: Vec<str> = ["-o", "$base/out.fits", "--overwrite", "--json", "$base/out.json", "--gaia-catalog", "$base/stars"]
+            for word in more { words.push(word.clone()) }
+            let answer = answer_with(made_words(base, words), config)?
+            assert answer.code == 0 && calls_to(base) == 0 && answer.out.contains("spectra    $MADE_CATALOGUE, from the local catalogue\n")
+            let report = report_in(std.sys.Fs.read_text("$base/out.json")?)?
+            let gains = numbers_at(report, "gains")?
+            for plane in 0..COLOURS { assert (gains[plane] / MADE_GAINS[plane] - 1.0).abs() < 0.005 }
+            let gaia = report.get("gaia")?
+            assert gaia.get("source")?.as_str() == Option.Some("gaia-xp-local") && gaia.get("catalogue")?.as_str() == Option.Some(MADE_CATALOGUE)
+            let grid = gaia.get("grid")?
+            assert number_at(grid, "firstNm")? == 336.0 && number_at(grid, "lastNm")? == 1020.0 && number_at(grid, "stepNm")? == 4.0 && number_at(grid, "points")? == 172.0
+            assert number_at(gaia, "requests")? == 0.0 && number_at(gaia, "stars")? == 150.0 && !has_warning(report, "starSourceFallback")?
+        }
+        assert !files_in(base).contains("cache") && files_in("$base/stars") == before.1 && files_in("$base/stars/shards") == before.2 && std.sys.Fs.read("$base/stars/index.bin")? == before.0
+    }
+}
+
+test "the wavelengths come from the head of the catalogue files" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let stars = write_scene(base, Shot {})?
+        write_catalog("$base/stars", MadeCatalog { tiles: tiles_of(shot_map(Shot {})?, Config {}), stars, first_nm: 380.0, step_nm: 2.5 })?
+        let answer = answer_to(base, ["-o", "$base/out.fits", "--json", "-", "--gaia-catalog", "$base/stars"])?
+        let report = report_in(answer.out)?
+        let gains = numbers_at(report, "gains")?
+        for plane in 0..COLOURS { assert (gains[plane] / MADE_GAINS[plane] - 1.0).abs() < 0.005 }
+        assert number_at(report.get("gaia")?.get("grid")?, "lastNm")? == 807.5
+    }
+}
+
+test "a named catalogue that is missing or damaged ends the run, and nothing is downloaded instead" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let tiles = scene_catalog(base, Shot {})?
+        let config = mirror_service(base, "")?
+        let shard = "shards/${shard_name(shard_of(tiles[0]))}"
+        let index = std.sys.Fs.read("$base/stars/index.bin")?
+        let file = std.sys.Fs.read("$base/stars/$shard")?
+        let words = made_words(base, ["-o", "$base/out.fits", "--gaia-catalog", "$base/stars", "--gaia-mirror", MADE_MIRROR])
+        for bad in [("index.bin", with_byte(index, 99, 1), "checksum"), ("index.bin", index[0..1000].to_vec(), "size"), (shard.clone(), with_byte(file, 200, 1), "checksum"), (shard.clone(), with_byte(file, 1024 + 30, file[1054] ^ 1), "checksum"), (shard.clone(), file[0..file.len() - 1].to_vec(), "size")] {
+            std.sys.Fs.write("$base/stars/${bad.0}", bad.1)?
+            let answer = answer_with(words, config)?
+            assert answer.code == 2 && answer.err.contains(bad.0) && answer.err.contains(bad.2) && answer.err.contains("--gaia-catalog") && calls_to(base) == 0
+            assert !files_in(base).contains("out.fits")
+            std.sys.Fs.write("$base/stars/index.bin", index)?
+            std.sys.Fs.write("$base/stars/$shard", file)?
+        }
+        std.sys.Fs.remove("$base/stars/$shard")?
+        assert answer_with(words, config)?.code == 2
+        std.sys.Fs.remove("$base/stars/index.bin")?
+        assert answer_with(words, config)?.code == 2
+        std.sys.Fs.remove_tree("$base/stars")?
+        let gone = answer_with(words, config)?
+        assert gone.code == 2 && gone.err.contains("does not exist") && calls_to(base) == 0
+        let unused = words.clone()
+        for word in ["--gaia-source", "gavo", "--offline"] { unused.push(word.clone()) }
+        assert answer_with(unused, config)?.code == 0 && calls_to(base) == 0
+    }
+}
+
+test "sky that a local catalogue lacks comes from the next source, but not with --gaia-source local" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = write_scene(base, Shot {})?
+        write_catalog("$base/stars", MadeCatalog { tiles: [3], stars: [] })?
+        let answer = answer_to(base, ["-o", "$base/out.fits", "--json", "-", "--gaia-catalog", "$base/stars"])?
+        assert answer.code == 0
+        let report = report_in(answer.out)?
+        assert report.get("gaia")?.get("source")?.as_str() == Option.Some("gavo-gdr3spec") && has_warning(report, "starSourceFallback")?
+        assert answer.err.contains("because 1 of 1 sky tiles are not in the local star catalogue")
+        let only = answer_to(base, ["-o", "$base/other.fits", "--gaia-catalog", "$base/stars", "--gaia-source", "local"])?
+        assert only.code == 1 && only.err.contains("1 of 1 sky tiles are not in the local star catalogue, and --gaia-source local allows no other source") && !files_in(base).contains("other.fits")
+        std.sys.Fs.remove_tree("$base/cache")?
+        let none = answer_to(base, ["-o", "$base/other.fits", "--gaia-catalog", "$base/stars"])?
+        assert none.code == 1 && none.err.contains("local star catalogue") && none.err.contains("1 of 1 sky tiles are not in the star cache, and --offline forbids fetching them")
+    }
+}
+
+test "stars fainter than a local catalogue come from GAVO tiles, each star once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = scene_catalog(base, Shot { bright_stars: 12, faint_step: 0.01, cached_bands: 6 })?
+        let words: Vec<str> = ["-o", "$base/out.fits", "--json", "-", "--gaia-catalog", "$base/stars"]
+        let answer = answer_to(base, words)?
+        assert answer.code == 0
+        let report = report_in(answer.out)?
+        let gaia = report.get("gaia")?
+        assert gaia.get("source")?.as_str() == Option.Some("gaia-xp-local") && gaia.get("faintSource")?.as_str() == Option.Some("gavo-gdr3spec") && number_at(gaia, "faintBands")? == 2.0
+        let gains = numbers_at(report, "gains")?
+        for plane in 0..COLOURS { assert (gains[plane] / MADE_GAINS[plane] - 1.0).abs() < 0.005 }
+        assert number_at(report.get("stars")?, "used")? > 100.0
+        words[1] = "$base/only.fits"
+        for word in ["--gaia-source", "local"] { words.push(word.clone()) }
+        let only = answer_to(base, words)?
+        assert (only.code == 0 && has_warning(report_in(only.out)?, "faintStarsMissing")? || only.code == 3) && only.err.contains("--gaia-source local allows no other source")
+
+        let edge = MadeStar { x: 0.0, y: 0.0, id: first_id_of(65, 5) + 1, ra: 10.0, dec: 20.0, magnitude: 15.0, flux: made_flux(0.1, 1.0), light: 1.0 }
+        let list = StarList { stars: [], dropped: 0 }
+        read_stars(made_rows([edge.clone()]), mut list)
+        read_block(made_block(MadeCatalog { tiles: [65], stars: [edge] }, 65, 2), XP_GRID, mut list)
+        let single = each_star_once(list.stars)
+        assert single.len() == 1 && single[0].grid == XP_GRID
+    }
+}
+
+test "a choice of source without its folder or address is a mistake in the words" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let _ = scene_catalog(base, Shot {})?
+        for bad in [["--gaia-source", "local", "needs --gaia-catalog"], ["--gaia-source", "mirror", "needs --gaia-mirror"], ["--gaia-catalog", "", "needs a folder"], ["--gaia-mirror", "http://stars.example/xp", "must start with https://"]] {
+            let answer = answer_to(base, ["-o", "$base/out.fits", bad[0].clone(), bad[1].clone()])?
+            assert answer.code == 2 && answer.err.contains(bad[2]) && !files_in(base).contains("out.fits")
+        }
+        let secret = answer_to(base, ["-o", "$base/out.fits", "--gaia-mirror", "https://person:hidden@stars.example/xp"])?
+        assert secret.code == 2 && !secret.err.contains("hidden") && !secret.err.contains("person")
+        assert (try cli.parse<Spcc>(["in.fits", "--gaia-source", "moon"])) is .Err(_)
+        for case in [(GAIA_CATALOG_VARIABLE, "$base/stars", Vec.new<str>(), 0u8, "from the local catalogue"), (GAIA_CATALOG_VARIABLE, "$base/none", Vec.new<str>(), 2, ""), (GAIA_CATALOG_VARIABLE, "$base/none", ["--gaia-catalog", "$base/stars"], 0, "from the local catalogue"), (GAIA_MIRROR_VARIABLE, "https://a@b", Vec.new<str>(), 2, ""), (GAIA_MIRROR_VARIABLE, "https://a@b", ["--gaia-mirror", MADE_MIRROR], 0, "from the star cache"), (GAIA_MIRROR_VARIABLE, "https://a@b", ["--gaia-source", "gavo"], 0, "from the star cache")] {
+            let words = made_words(base, ["-o", "$base/out.fits", "--overwrite", "--offline"])
+            for word in case.2 { words.push(word.clone()) }
+            let options = cli.parse<Spcc>(words)?
+            provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+                std.sys.Env.Test.set(case.0, case.1)
+                assert run_with(options, Config {}) == case.3 && std.sys.Stdio.Capture.stdout_text()?.contains(case.4)
+            }
+        }
+    }
+}
+
+test "results are never written into a local catalogue" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-spcc")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let tiles = scene_catalog(base, Shot {})?
+        let shard = "$base/stars/shards/${shard_name(shard_of(tiles[0]))}"
+        std.sys.Fs.link_os(std.path.OsPath.from_str(shard), std.path.OsPath.from_str("$base/twin.fits"))?
+        let before = std.sys.Fs.read(shard)?
+        for path in ["$base/stars/out.fits", "$base/stars/index.bin", shard.clone(), "$base/stars/shards/new.fits", "$base/twin.fits"] {
+            for source in ["auto", "gavo"] {
+                let answer = answer_to(base, ["-o", path.clone(), "--overwrite", "--gaia-catalog", "$base/stars", "--gaia-source", source.clone()])?
+                assert answer.code == 2 && answer.err.contains("local star catalogue")
+            }
+        }
+        assert std.sys.Fs.read(shard)? == before && files_in("$base/stars") == ["index.bin", "shards"]
+    }
+}

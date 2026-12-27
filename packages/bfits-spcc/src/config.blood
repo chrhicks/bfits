@@ -17,7 +17,11 @@ pub struct Config {
     mirror_host: str = "zenodo.org"
     mirror_path: str = "/records/17988559/files/siril_cat1_healpix8_xpsamp_"
     mirror_requests_at_once: u64 = 4
-    providers: Vec<Provider> = [.Gavo, .Zenodo]
+    providers: Vec<Provider> = [.Local, .Mirror, .Gavo, .Zenodo]
+    gaia_mirror: str = ""
+    gaia_mirror_seconds: u64 = 20
+    gaia_mirror_pieces: u64 = 32
+    join_gap_bytes: u64 = 262_144
     network_seconds: u64 = 120
     network_most_seconds: u64 = 86_400
     first_provider_seconds: u64 = 60
@@ -41,6 +45,7 @@ pub struct Config {
     integration_step_nm: f64 = 0.5
     curve_lowest_nm: f64 = 200.0
     curve_highest_nm: f64 = 1200.0
+    fitted_white_step_nm: f64 = 2.0
     white_blur_half_width_nm: f64 = 5.0
     outside_light_share: f64 = 0.05
     narrowband_width_least_nm: f64 = 1.0
