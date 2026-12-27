@@ -127,6 +127,7 @@ priv fn objection(saved: bfits.transforms.Saved, night: bfits.sets.Night, ids: b
         if place != .Some(index) { return .Some("--ref is another frame than its reference ${saved.reference.name}") }
     }
     if place is .Some(index) {
+        if night.lights[index].excluded is .Some(why) { return .Some("its reference ${saved.reference.name} is left out now: ${why.text()}") }
         if saved.record(saved.reference.id) is .Some(record) {
             if record.darks != ids.dark_of(night.lights[index]) { return .Some("the darks of its reference changed") }
         }

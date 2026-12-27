@@ -11,7 +11,7 @@ No daemon, no temporary FITS files, and no external imaging dependencies.
 Requires `blood` `0.0.20` (and its bundled `image` package).
 
 ```sh
-# Check, lint, and run all 511 release tests across the workspace
+# Check, lint, and run all 516 release tests across the workspace
 blood check
 blood lint src/*.blood packages/*/src/*.blood
 blood test --release
@@ -87,7 +87,7 @@ Useful flags:
 - `--uncooled-temp-tolerance <C>` widens dark temperature matching for uncooled cameras without `SET-TEMP` above 0 °C (default `10`). When `--bias` or `--dark-flats` is supplied without `--darks`, the master bias/dark-flat is subtracted from both flats and lights. Hot pixels in darks are detected against a local 5×5 neighborhood so amp glow is not masked.
 - Darks with a `CCD-TEMP` near the light's are used before darks without one. Calibration frames with different `OFFSET` values are never averaged: the light's `OFFSET` decides, or the most common one when the light has none, and a note names the choice.
 - Non-private pointing and optics cards (`RA`, `DEC`, `OBJCTRA`, `OBJCTDEC`, `FOCALLEN`, `XPIXSZ`, `YPIXSZ`) are copied from the reference light into the stack header.
-- `--max-mem <MiB>` caps stacking memory (default `2048`), including the buffers that unpack `.fits.fz` frames. With less memory `stack` uses fewer threads and files at once. A limit that is too small is refused before any pixel is unpacked, and the message names the least that works.
+- `--max-mem <MiB>` caps stacking memory (default `2048`), including the buffers that unpack `.fits.fz` frames. With less memory `stack` uses fewer threads and files at once. A limit that is too small is refused before any pixel is unpacked, and the message names the least that works. Frames whose headers don't fit the stack are never unpacked.
 - `--list <FILE>` reads additional light paths from a newline-delimited file.
 
 ### `livestack`
@@ -227,7 +227,7 @@ Every command reads plain FITS files, multi-extension files (MEF), and packed
 ### Pictures
 
 - **Frame inputs:** 16-bit unsigned integer FITS (`BITPIX=16`, `BZERO=32768`) with `RGGB`, `BGGR`, `GRBG`, or `GBRG` Bayer pattern (or mono without `BAYERPAT`, plus `COLORTYP` and lowercase `BAYERPAT` aliases), up to 2³² − 1 pixels. 32-bit float lights (`BITPIX=-32`, one plane) are read from 0 to 1 or in camera counts: levels are reported in the frame's own unit, and `NaN` or infinite pixels are left out. The lights of one stack need one pixel format. Signed data (no `BZERO`) is read too when every pixel is 0 or above. Common header aliases (`EXPOSURE`, `PIXSIZE1`, `ISO`, `DARKFLAT`, `Flat Dark`, `MASTER DARK`/`FLAT`/`BIAS`) and pre-built 32-bit float master calibration frames are supported.
-- **Refused pixels:** `analyze`, `preview`, `batch`, `stack` and `livestack` work on levels from 0 to 65535. A frame with signed pixels below zero, a `BLANK` card or any other `BZERO` is refused with exit code `2`, never clipped. Among good lights, `stack` and `livestack` leave such a frame out and give the reason in the report (`negative-pixels`, `blank-pixels`); a refused dark or flat stops the run.
+- **Refused pixels:** `analyze`, `preview`, `batch`, `stack` and `livestack` work on levels from 0 to 65535. A frame with signed pixels below zero, a `BLANK` card or any other `BZERO` is refused with exit code `2`, never clipped. Among good lights, `stack` and `livestack` leave such a frame out and give the reason in the report (`negative-pixels`, `blank-pixels`); a refused dark or flat that the stack needs stops the run.
 - **Row order:** a file without `ROWORDER` is read as `BOTTOM-UP`, the FITS 4.0 convention, by every command. `ROWORDER='TOP-DOWN'` puts the first stored row at the top. The Bayer pattern always starts at the first stored row. Darks and flats need the same row order as the lights.
 - **Stack output & `background` I/O:** 32-bit float FITS (`BITPIX=-32`, `NAXIS=3` RGB or `NAXIS=2` mono for monochrome stacks and `background`), `ROWORDER='TOP-DOWN'`, finite values only (no `NaN` or `Inf`). Site/observer metadata cards are not copied into `background`, `solve` or `spcc` outputs.
 - **`solve` input:** `NAXIS=2` or `3`, 16-bit integer (signed or unsigned, any `BZERO`/`BSCALE`, `BLANK`) or 32-bit float FITS, 1 or 3 planes.

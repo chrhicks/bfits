@@ -447,3 +447,52 @@ test "flats, dark-flats and bias keep to one offset, the flats' own when there i
         assert night(asked)?.offsets.len() == 3
     }
 }
+
+priv fn floats(dir: std.r#test.TempDir, name: str, kind: str, more: Vec<str>, level: f32) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cards: Vec<str> = [if card.starts_with("BITPIX") { "BITPIX  = -32" } else { card.clone() } for card in bfits.scene.standard(4, 4, ["IMAGETYP= '$kind'"]) if !card.starts_with("BZERO")]
+    for card in more { cards.push(card.clone()) }
+    let data = std.bytes.Bytes.new()
+    for _ in 0u64..16 { data.push_u32_be(level.to_bits()) }
+    let path = std.path.join(dir.path(), name)
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.Fs.write_atomic(path, bfits_fits.plain_of(cards, data.view_of()).file())?
+    path
+}
+
+priv fn reasons(night: bfits.sets.Night) -> Vec<str> { [if light.excluded is .Some(why) { why.text() } else { "used" } for light in night.lights] }
+
+test "only the lights that fit by their headers are looked at, and the setup with most usable lights wins" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let loud: Vec<str> = ["EXPTIME = 60", "GAIN    = 300"]
+        let plain: Vec<str> = ["EXPTIME = 60", "GAIN    = 100"]
+        let bright: f32 = 90000.0
+        let a = floats(dir, "a.fits", "Light", loud, bright)?
+        let b = floats(dir, "b.fits", "Light", plain, 900.0)?
+        let c = floats(dir, "c.fits", "Light", plain, 800.0)?
+        assert reasons(night(only([a.clone(), b.clone(), c.clone()]))?) == ["different-setup", "used", "used"]
+        let d = floats(dir, "d.fits", "Light", loud, bright)?
+        let e = floats(dir, "e.fits", "Light", loud, 700.0)?
+        assert reasons(night(only([a.clone(), d.clone(), e.clone(), b.clone(), c.clone()]))?) == ["unreadable", "unreadable", "different-setup", "used", "used"]
+        let asked = only([b.clone(), c.clone()])
+        asked.reference = .Some(a.clone())
+        assert refusal(asked).contains("--ref") && refusal(asked).contains("camera counts up to 72000")
+        assert refusal(only([a.clone(), d.clone()])).starts_with("none of the lights can be read: a.fits: ")
+    }
+}
+
+test "a light without a dark is not looked at and does not decide the pixel format" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let long = [floats(dir, "long$i.fits", "Light", ["EXPTIME = 120"], 90000.0)? for i in 0u64..3]
+        let asked = only([long[0].clone(), long[1].clone(), long[2].clone(), floats(dir, "a.fits", "Light", ["EXPTIME = 60"], 0.5)?, floats(dir, "b.fits", "Light", ["EXPTIME = 60"], 0.25)?, floats(dir, "c.fits", "Light", ["EXPTIME = 60"], 900.0)?])
+        asked.darks = [floats(dir, "darks/a.fits", "Dark", ["EXPTIME = 60"], 0.125)?, floats(dir, "darks/unused.fits", "Dark", ["EXPTIME = 5"], std.f32.NAN)?]
+        let found = night(asked)?
+        assert reasons(found) == ["no-matching-dark", "no-matching-dark", "no-matching-dark", "used", "used", "different-pixel-format"]
+        assert found.header.stored == .NormalisedFloats && found.darks[0].shots[0].header.stored == .NormalisedFloats
+        asked.darks = [floats(dir, "darks/a.fits", "Dark", ["EXPTIME = 60"], std.f32.NAN)?]
+        assert refusal(asked).starts_with("broken: --darks") && refusal(asked).contains("BLANK")
+    }
+}

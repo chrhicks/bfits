@@ -9,6 +9,8 @@ pub struct Reading {
     pub most_bytes: u64 = std.u64.MAX
 }
 
+pub fn Reading.outlined(reading: Reading) -> Reading { Reading { is_outline: true, ..reading.clone() } }
+
 pub struct Packing {
     pub ask: bfits_fits.Ask
     pub room: bfits_fits.Room

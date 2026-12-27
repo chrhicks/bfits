@@ -45,6 +45,60 @@ pub struct Plan {
     pub bytes: u64
 }
 
+@derive(Copy)
+pub struct Limit {
+    pub threads: u64
+    pub files: u64
+    pub mebibytes: u64
+}
+
+pub fn Need.of(night: bfits.sets.Night) -> Need {
+    let largest = std.num.max(night.flats.len(), night.offsets.len())
+    for group in night.darks { largest = std.num.max(largest, group.shots.len()) }
+    let lights: u64 = 0
+    let keeps_offset = night.darks.is_empty() && !night.offsets.is_empty()
+    for light in night.lights { if light.excluded.is_none() { lights += 1 } }
+    Need {
+        header: night.header,
+        lights,
+        dark_groups: if keeps_offset { 1 } else { night.darks.len() },
+        largest_set: std.num.max(largest, 1u64),
+        flat: !night.flats.is_empty(),
+        flat_offset: !night.darks.is_empty(),
+        packed: packed(night),
+    }
+}
+
+priv fn packed(night: bfits.sets.Night) -> Packed {
+    let sums = Packed {}
+    for light in night.lights {
+        if light.excluded.is_some() { continue }
+        if light.shot is .Some(shot) && shot.packing is .Some(packing) {
+            sums.light = std.num.max(sums.light, shot.header.data_len)
+            sums.coded = std.num.max(sums.coded, packing.room.coded)
+            sums.unpacking = std.num.max(sums.unpacking, packing.room.unpacking)
+            sums.light_lanes += packing.lane_bytes
+            sums.light_scratch = std.num.max(sums.light_scratch, packing.room.scratch)
+            sums.restarts += packing.room.restarts
+        }
+    }
+    sums.add_set(night.flats)
+    sums.add_set(night.offsets)
+    for group in night.darks { sums.add_set(group.shots) }
+    sums
+}
+
+priv fn Packed.add_set(mut sums: Packed, shots: Vec<bfits.sets.Shot>) {
+    let lanes: u64 = 0
+    for shot in shots {
+        if shot.packing is .Some(packing) {
+            lanes += packing.lane_bytes
+            sums.set_scratch = std.num.max(sums.set_scratch, packing.room.scratch)
+        }
+    }
+    sums.set_lanes = std.num.max(sums.set_lanes, lanes)
+}
+
 pub fn choose(need: Need, threads: u64, files: u64, mebibytes: u64) -> Plan fails { bfits.paths.Refusal } {
     let limit = mebibytes * MIB
     let plan = Plan { tile_rows: TILE_ROWS[0], workers: threads, files: std.num.min(files, need.lights), decoders: 1, bytes: 0 }

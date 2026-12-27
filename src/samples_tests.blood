@@ -12,9 +12,17 @@ priv fn say(words: Vec<str>) -> Said needs { std.sys.Fs, std.sys.Env, std.sys.Cl
     }
 }
 
-pub fn write(path: str, kind: str, card: str, level: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let cards: Vec<str> = [one.clone() for one in bfits.scene.standard(WIDTH, HEIGHT, ["BAYERPAT= 'RGGB'", "IMAGETYP= '$kind'", "EXPTIME = 60", card.clone()]) if one != "BZERO   =                32768"]
-    let raw: Vec<u16> = [((level + (i % 7).to_i64()) & 0xffff).to_u16() for i in 0..WIDTH * HEIGHT]
+pub fn write(path: str, kind: str, card: str, level: i64) needs { std.sys.Fs } fails { std.sys.IoError } { write_sized(path, kind, [card.clone()], level, WIDTH, HEIGHT)? }
+
+priv fn write_like_night(path: str, kind: str, card: str, level: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_sized(path, kind, ["ROWORDER= 'TOP-DOWN'", "CCD-TEMP= -10", card.clone()], level, bfits.night_sky.WIDTH, bfits.night_sky.HEIGHT)?
+}
+
+priv fn write_sized(path: str, kind: str, more: Vec<str>, level: i64, width: u64, height: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wanted: Vec<str> = ["BAYERPAT= 'RGGB'", "IMAGETYP= '$kind'", "EXPTIME = 60"]
+    for card in more { wanted.push(card.clone()) }
+    let cards: Vec<str> = [one.clone() for one in bfits.scene.standard(width, height, wanted) if one != "BZERO   =                32768"]
+    let raw: Vec<u16> = [((level + (i % 7).to_i64()) & 0xffff).to_u16() for i in 0..width * height]
     std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
     std.sys.Fs.write_atomic(path, bfits.scene.file(cards, raw, false))?
 }
@@ -46,8 +54,8 @@ test "a refused frame among good ones is left out by name, and a refused dark st
         defer std.r#test.TempDir.close(move dir)?
         let night = bfits.stack_tests.night(dir, 2)?
         let root = night.root.clone()
-        write("$root/lights/low.fits", "Light Frame", "COMMENT", -800)?
-        write("$root/lights/marked.fits", "Light Frame", "BLANK   = -32768", 800)?
+        write_like_night("$root/lights/low.fits", "Light Frame", "COMMENT", -800)?
+        write_like_night("$root/lights/marked.fits", "Light Frame", "BLANK   = -32768", 800)?
         assert bfits.run(["stack", "$root/lights", "--out", "$root/a.fit", "--json", "$root/a.json"]) == 0
         assert bfits.run(["livestack", "run", "$root/lights", "--json", "$root/b.json"]) == 0
         for name in ["a.json", "b.json"] {
@@ -55,16 +63,19 @@ test "a refused frame among good ones is left out by name, and a refused dark st
             assert report.contains("\"negative-pixels\"") && report.contains("\"blank-pixels\"")
             assert report.contains("\"program\":\"bfits 1.0.0\"")
         }
-        write("$root/bad/low.fits", "Light Frame", "COMMENT", -800)?
+        write_like_night("$root/bad/low.fits", "Light Frame", "COMMENT", -800)?
         let odd = say(["stack", "$root/bad", "--ref", night.lights[0].clone(), "--out", "$root/c.fit"])?
         assert odd.code == 2 && odd.err.contains("negative-pixels")
-        write("$root/low/d.fits", "Dark Frame", "COMMENT", -5)?
+        write_like_night("$root/low/d.fits", "Dark Frame", "COMMENT", -5)?
         let ways: Vec<Vec<str>> = [["stack", night.lights[0].clone(), "--darks", "$root/low", "--out", "$root/c.fit"], ["livestack", "run", night.lights[0].clone(), "--darks", "$root/low", "--out-fits", "$root/c.fit"]]
         for way in ways {
             let said = say(way)?
             assert said.code == 2 && said.err.contains("signed pixels")
         }
         assert !std.sys.Fs.exists("$root/c.fit")?
+        write("$root/small/low.fits", "Light Frame", "COMMENT", -800)?
+        assert bfits.run(["stack", "$root/lights", "$root/small", "--out", "$root/d.fit", "--json", "$root/d.json"]) == 0
+        assert std.sys.Fs.read_text("$root/d.json")?.contains("\"different-setup\"")
         std.sys.Fs.make_dir_all("$root/mixed")?
         std.sys.Fs.write_atomic("$root/mixed/cut.fits", "SIMPLE")?
         std.sys.Fs.write_atomic("$root/mixed/good.fits", std.sys.Fs.read(night.lights[0])?)?

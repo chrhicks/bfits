@@ -292,14 +292,98 @@ test "too little memory for packed float lights is refused before a pixel is unp
         assert whole.code == 2 && least > 17
         assert bfits.run(["stack", "$root/packed", "--out", "$root/b.fit", "--max-mem", "$least"]) == 0
         for entry in std.sys.Fs.list("$root/packed")? {
-            let file = std.sys.Fs.read("$root/packed/${entry.name}")?
-            let middle = file.len() / 2
-            for i in 0u64..4000 { file[middle + i] = 0 }
-            std.sys.Fs.write("$root/packed/${entry.name}", file)?
+            std.sys.Fs.write("$root/packed/${entry.name}", spoiled(std.sys.Fs.read("$root/packed/${entry.name}")?))?
         }
         let early = say(["stack", "$root/packed", "--out", "$root/a.fit", "--max-mem", "17"])?
         assert early.code == 2 && early.err == whole.err
         let late = say(["stack", "$root/packed", "--out", "$root/a.fit"])?
         assert late.code != 0 && late.err.contains("damaged") && !std.sys.Fs.exists("$root/a.fit")?
+    }
+}
+
+priv fn spoiled(file: [u8]) -> Vec<u8> {
+    let bytes = file.to_vec()
+    let middle = bytes.len() / 2
+    for i in 0u64..4000 { bytes[middle + i] = 0 }
+    bytes
+}
+
+const LARGE_SIDE: u64 = 1600
+
+priv fn one_large_tile(kind: str, cards: Vec<str>) -> Vec<u8> {
+    let dice = std.rand.seeded(13)
+    let data = std.bytes.Bytes.new()
+    for _ in 0..LARGE_SIDE * LARGE_SIDE { data.push_u16_be((1000.0 + 20.0 * dice.normal()).to_u16() ^ 0x8000) }
+    let all: Vec<str> = ["IMAGETYP= '$kind'", "EXPTIME = 60", "CCD-TEMP= -10", "BAYERPAT= 'RGGB'", "ROWORDER= 'TOP-DOWN'"]
+    for card in cards { all.push(card.clone()) }
+    as_floats(bfits_fits.plain_of(bfits.scene.standard(LARGE_SIDE, LARGE_SIDE, all), data.view_of())).packed_in("SCI", .ShuffledGzip, LARGE_SIDE)
+}
+
+test "a packed float frame that its header rules out is never unpacked, whatever the memory" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = bfits.stack_tests.night(dir, 3)?.root.clone()
+        pack_folder("$root/lights", "$root/packed/lights", .ShuffledGzip, true)?
+        for folder in ["darks", "flats", "dark-flats"] { pack_folder("$root/$folder", "$root/packed/$folder", .Rice, false)? }
+        let words = command(["stack"], "$root/packed", ["--json", "$root/a.json", "--out", "$root/a.fit", "--max-mem"])
+        let limited = words.clone()
+        limited.push("17")
+        let least = bfits.output_tests.named_mebibytes(say(limited)?.err)
+        assert least > 17 && least * 1048576 < 16777216 + LARGE_SIDE * LARGE_SIDE * 8
+        words.push("$least")
+        assert bfits.run(words) == 0
+        let wanted = std.sys.Fs.read("$root/a.fit")?
+        let large = spoiled(one_large_tile("Light Frame", []))
+        std.sys.Fs.write("$root/packed/lights/a-large.fits.fz", large)?
+        std.sys.Fs.write("$root/packed/darks/a-large.fits.fz", spoiled(one_large_tile("Dark Frame", [])))?
+        std.sys.Fs.write("$root/packed/flats/a-large.fits.fz", spoiled(one_large_tile("Flat Field", [])))?
+        assert bfits.run(words) == 0
+        assert std.sys.Fs.read("$root/a.fit")? == wanted
+        let report = std.sys.Fs.read_text("$root/a.json")?
+        assert report.contains("\"stacked\":3,\"excluded\":1") && report.contains("\"different-setup\"") && !report.contains("\"unreadable\"")
+        std.sys.Fs.make_dir_all("$root/alone")?
+        std.sys.Fs.write("$root/alone/a-large.fits.fz", large)?
+        let alone = say(["stack", "$root/alone", "--out", "$root/b.fit"])?
+        assert alone.code == 2 && alone.err.contains("damaged") && !std.sys.Fs.exists("$root/b.fit")?
+    }
+}
+
+test "packed float lights whose headers can't be stacked are refused before a pixel is unpacked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = bfits.stack_tests.night(dir, 1)?.root.clone()
+        std.sys.Fs.make_dir_all("$root/large")?
+        std.sys.Fs.write("$root/large/a.fits.fz", spoiled(one_large_tile("Light Frame", ["OBJECT  = 'One'"])))?
+        let undarkened = say(["stack", "$root/large", "--darks", "$root/darks", "--out", "$root/a.fit", "--max-mem", "32"])?
+        assert undarkened.code == 2 && undarkened.err.contains("--darks: no frame there has the exposure, temperature, size and gain of any light")
+        let unflattened = say(["stack", "$root/large", "--flats", "$root/flats", "--out", "$root/a.fit", "--max-mem", "32"])?
+        assert unflattened.code == 2 && unflattened.err.contains("--flats: no frame there")
+        std.sys.Fs.write("$root/large/b.fits.fz", spoiled(one_large_tile("Light Frame", ["OBJECT  = 'Two'"])))?
+        let mixed = say(["stack", "$root/large", "--out", "$root/a.fit", "--max-mem", "32"])?
+        assert mixed.code == 2 && mixed.err.contains("more than one OBJECT: One (1), Two (1)")
+        assert !std.sys.Fs.exists("$root/a.fit")?
+    }
+}
+
+test "saved transforms whose reference is left out now are measured again without it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let night = bfits.stack_tests.night(dir, 4)?
+        let root = night.root.clone()
+        std.sys.Fs.make_dir_all("$root/loud")?
+        for i in 0u64..2 {
+            let plain = bfits_fits.plain_from(std.sys.Fs.read(night.lights[i])?)?
+            let cards = plain.cards.clone()
+            cards.push("GAIN    = 300")
+            std.sys.Fs.write("$root/loud/$i.fits", bfits_fits.plain_of(cards, plain.data).file())?
+        }
+        assert bfits.run(["stack", "$root/loud", "--out", "$root/a.fit", "--save-transforms", "$root/t.json"]) == 0
+        assert bfits.run(["stack", "$root/lights", "--out", "$root/b.fit"]) == 0
+        assert bfits.run(["stack", "$root/loud", "$root/lights", "--out", "$root/c.fit", "--json", "$root/c.json", "--load-transforms", "$root/t.json"]) == 0
+        assert std.sys.Fs.read("$root/c.fit")? == std.sys.Fs.read("$root/b.fit")?
+        assert std.sys.Fs.read_text("$root/c.json")?.contains("is left out now: different-setup")
     }
 }
