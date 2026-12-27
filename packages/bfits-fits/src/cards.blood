@@ -12,6 +12,8 @@ pub fn padding_after(bytes: u64) -> u64 { (BLOCK_BYTES - bytes % BLOCK_BYTES) % 
 
 pub fn is_printable(c: u8) -> bool { c >= ' ' && c <= '~' }
 
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
 priv fn trimmed(bytes: [u8]) -> [u8] {
     let from: u64 = 0
     let to = bytes.len()
@@ -89,6 +91,19 @@ pub fn card_number(cards: [u8], name: str) -> Option<f64> {
 pub fn card_whole(cards: [u8], name: str) -> Option<u64> {
     let .Some(value) = card_integer(cards, name) else { return .None }
     if value >= 0 { .Some(value.to_u64()) } else { .None }
+}
+
+pub fn number_value(text: str) -> Option<f64> {
+    let has_digit = false
+    for c in std.bytes.of_str(text) {
+        if is_digit(c) { has_digit = true } else if !(c == '+' || c == '-' || c == '.' || c == 'E' || c == 'D' || c == 'e' || c == 'd') { return .None }
+    }
+    if !has_digit { return .None }
+    let plain = text.replace("D", "E").replace("d", "e")
+    let unsigned = if plain.starts_with("+") { plain.replace("+", "") } else { plain }
+    let parsed = try std.num.parse_f64(unsigned)
+    let .Ok(value) = parsed else { return .None }
+    if value.is_finite() { .Some(value) } else { .None }
 }
 
 pub fn number_text(value: f64) -> str {

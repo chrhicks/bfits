@@ -27,11 +27,10 @@ pub struct View {
     priv largest: f64
 }
 
-pub fn View.of(pixels: [u8], header: bfits.fits.Header, threads: u64) -> View needs { std.tasks.Tasks } {
+pub fn View.of(pixels: [u8], header: bfits.fits.Header, move missing: bfits.plane.Mask, threads: u64) -> View needs { std.tasks.Tasks } {
     let sites: [Option<Site>; 4] = [.None; 4]
     for site in 0u64..4 { sites[site] = sampled(pixels, header, site) }
     let reading = Reading.of(sites, (header.largest * header.unit()).to_f64())
-    let missing = if !header.has_missing { bfits.plane.nothing_hidden() } else { gaps(pixels, header, threads) }
     View {
         pixels: levels(pixels, header, sites, reading, threads),
         header: bfits.fits.Header { data_at: 0, data_len: header.data_len / 2, samples: .Unsigned, stored: .Integers, has_missing: false, ..header },
@@ -179,7 +178,8 @@ priv fn fill_tile(pixels: [u8], header: bfits.fits.Header, sites: [Option<Site>;
     }
 }
 
-priv fn gaps(pixels: [u8], header: bfits.fits.Header, threads: u64) -> bfits.plane.Mask needs { std.tasks.Tasks } {
+pub fn missing(pixels: [u8], header: bfits.fits.Header, threads: u64) -> bfits.plane.Mask needs { std.tasks.Tasks } {
+    if !header.has_missing { return bfits.plane.nothing_hidden() }
     let mask = bfits.plane.Mask.new(header.width, header.height)
     let words = mask.words
     let rows = bfits.sweep.share(header.height, threads)
@@ -242,7 +242,7 @@ priv fn View.has_gap_near(view: View, x: f64, y: f64) -> bool {
 
 pub fn find(pixels: [u8], header: bfits.fits.Header, limits: bfits.stars.Limits, threads: u64) -> bfits.stars.Catalogue needs { std.tasks.Tasks } {
     if header.stored == .Integers { return bfits.stars.find(pixels, header, limits, threads) }
-    View.of(pixels, header, threads).find(limits, threads)
+    View.of(pixels, header, missing(pixels, header, threads), threads).find(limits, threads)
 }
 
 pub fn bytes(header: bfits.fits.Header) -> u64 {
@@ -253,14 +253,16 @@ pub fn bytes(header: bfits.fits.Header) -> u64 {
 @derive(Copy)
 pub struct Ground { pub sky: f64, pub noise: f64 }
 
-pub fn ground(pixels: [u8], header: bfits.fits.Header, threads: u64) -> Ground needs { std.tasks.Tasks } {
+pub fn ground(pixels: [u8], header: bfits.fits.Header, hidden: bfits.plane.Mask, threads: u64) -> Ground needs { std.tasks.Tasks } {
     let plane = bfits.plane.Plane { width: header.width, height: header.height, parts: std.tasks.for_n_bounded(bfits.plane.part_count(header.height), threads) { part =>
         let from = part * bfits.plane.PART_ROWS * header.width
         [present(value(pixels, from + i)) for i in 0..bfits.plane.part_rows(header.height, part) * header.width]
     } }
-    let hidden = if !header.has_missing { bfits.plane.nothing_hidden() } else { gaps(pixels, header, threads) }
+    if header.sensor == .Mono {
+        let level = plane.level(hidden, bfits.plane.EVERY_SITE, threads)
+        return Ground { sky: level.median, noise: level.sigma }
+    }
     let sky = plane.median(hidden, bfits.plane.Pick { sites: bfits.plane.EVERY_SITE, about: .None }, threads) ?? 0.0
-    if header.sensor == .Mono { return Ground { sky, noise: plane.level(hidden, bfits.plane.EVERY_SITE, threads).sigma } }
     let spreads = [plane.level(if !header.has_missing { bfits.plane.nothing_hidden() } else { all_but(hidden, site) }, 1 << site, threads).sigma for site in 0u64..4]
     std.slice.sort_f64(mut spreads)
     Ground { sky, noise: (spreads[1] + spreads[2]) / 2.0 }

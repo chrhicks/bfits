@@ -101,29 +101,34 @@ priv fn draw(bands: [bfits.sweep.Band], plan: bfits.sweep.Plan, tone: bfits.prev
 
 priv fn process_floats(pixels: [u8], header: bfits.fits.Header, job: Job, move watch: bfits.timing.Watch) -> Product needs { std.tasks.Tasks } fails { Failure } {
     let _ = plan_of(header, job, false)?
-    let view = bfits.floats.View.of(pixels, header, job.threads)
-    watch.lap("floats")
-    let stats: Option<bfits.report.Stats> = .None
+    let limits: Option<bfits.stars.Limits> = if job.stats && header.light { job.stars } else { .None }
+    let missing = bfits.floats.missing(pixels, header, job.threads)
+    let ground: Option<bfits.floats.Ground> = .None
     if job.stats {
-        let ground = bfits.floats.ground(pixels, header, job.threads)
+        ground = .Some(bfits.floats.ground(pixels, header, missing, job.threads))
         watch.lap("levels")
-        let catalogue: Option<bfits.stars.Catalogue> = .None
-        if job.stars is .Some(limits) {
-            if header.light {
-                catalogue = .Some(view.find(limits, job.threads))
-                watch.lap("stars")
-            }
-        }
-        let fine = bfits.report.Fine { sky: ground.sky, noise: ground.noise, unit: header.unit().to_f64(), decimals: bfits.floats.decimals(ground.noise) }
-        stats = .Some(bfits.report.Stats { catalogue, arcsec_per_pixel: header.arcsec_per_pixel, sky: ground.sky.to_u64(), noise: ground.noise, fine: .Some(fine) })
     }
+    let catalogue: Option<bfits.stars.Catalogue> = .None
     let png: Option<Vec<u8>> = .None
-    if job.preview is .Some(tone) {
-        let plan = plan_of(view.header, job, false)?
-        let bands = bfits.sweep.bands(plan, job.threads)
-        bfits.sweep.run(view.pixels, plan, job.threads, mut bands)
-        watch.lap("sweep")
-        png = .Some(draw(bands, plan, tone, header.bottom_up, job.threads, mut watch)?)
+    if limits.is_some() || job.preview.is_some() {
+        let view = bfits.floats.View.of(pixels, header, move missing, job.threads)
+        watch.lap("floats")
+        if limits is .Some(asked) {
+            catalogue = .Some(view.find(asked, job.threads))
+            watch.lap("stars")
+        }
+        if job.preview is .Some(tone) {
+            let plan = plan_of(view.header, job, false)?
+            let bands = bfits.sweep.bands(plan, job.threads)
+            bfits.sweep.run(view.pixels, plan, job.threads, mut bands)
+            watch.lap("sweep")
+            png = .Some(draw(bands, plan, tone, header.bottom_up, job.threads, mut watch)?)
+        }
+    }
+    let stats: Option<bfits.report.Stats> = .None
+    if ground is .Some(level) {
+        let fine = bfits.report.Fine { sky: level.sky, noise: level.noise, unit: header.unit().to_f64(), decimals: bfits.floats.decimals(level.noise) }
+        stats = .Some(bfits.report.Stats { catalogue, arcsec_per_pixel: header.arcsec_per_pixel, sky: level.sky.to_u64(), noise: level.noise, fine: .Some(fine) })
     }
     Product { stats, png, watch }
 }

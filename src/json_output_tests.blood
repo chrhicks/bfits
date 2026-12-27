@@ -21,11 +21,11 @@ priv fn is_object(text: str) -> bool {
 
 priv fn check_report(root: str, words: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.Malformed, std.sys.IoError } {
     let before = std.sys.Fs.list(root)?.len()
-    assert !std.sys.Fs.exists("-")?
+    let around = std.sys.Fs.list(".")?.len()
     let printed = say(with(words, ["--json", "-"]))?
     assert printed.code == 0
     assert is_object(printed.out) && printed.out.ends_with("}\n")
-    assert !std.sys.Fs.exists("-")?
+    assert !std.sys.Fs.exists("-")? && std.sys.Fs.list(".")?.len() == around
     assert std.sys.Fs.list(root)?.len() == before
     for name in ["report.json", "-"] {
         let saved = say(with(words, ["--json", "$root/$name"]))?
@@ -35,7 +35,8 @@ priv fn check_report(root: str, words: [str]) needs { std.sys.Fs, std.sys.Env, s
 }
 
 test "analyze --json - prints the report and makes no file" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/tmp")?
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = dir.path()
@@ -49,7 +50,8 @@ test "analyze --json - prints the report and makes no file" {
 }
 
 test "stack --json - prints the report, makes no file and leaves the picture as it was" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/tmp")?
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = bfits.stack_tests.night(dir, 3)?.root.clone()
@@ -63,7 +65,8 @@ test "stack --json - prints the report, makes no file and leaves the picture as 
 }
 
 test "livestack run --json - prints the report, makes no file and leaves the pictures as they were" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/tmp")?
         let dir = std.r#test.TempDir.with_prefix("bfits")?
         defer std.r#test.TempDir.close(move dir)?
         let root = bfits.stack_tests.night(dir, 3)?.root.clone()

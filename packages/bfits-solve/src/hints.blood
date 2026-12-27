@@ -33,9 +33,9 @@ pub fn sexagesimal(text: str) -> Option<f64> {
     for part in digits.split(" ") {
         if part.is_empty() { continue }
         for c in std.bytes.of_str(part) {
-            if !is_digit(c) && c != '.' { return .None }
+            if !bfits_fits.is_digit(c) && c != '.' { return .None }
         }
-        let .Some(value) = number_value(part) else { return .None }
+        let .Some(value) = bfits_fits.number_value(part) else { return .None }
         if !values.is_empty() && value >= 60.0 { return .None }
         values.push(value)
     }

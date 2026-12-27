@@ -116,6 +116,26 @@ test "faint, negative and strongly raised floats keep their stars" {
     }
 }
 
+test "sky, noise and preview are the same whether stars are asked for or not" {
+    provide { std.tasks.PoolTasks } {
+        let levels = light(0)
+        let tone = bfits.preview.Tone { bin: 1, black_sigmas: 2.8, target: 0.25 }
+        for cards in [Vec.new<str>(), bayer()] {
+            for values in [levels.clone(), holed(levels, 0)] {
+                let file = encoded(WIDTH, values, cards)
+                let whole = bfits.frame.process(file, bfits.frame.Job { stats: true, stars: .Some(limits()), preview: .Some(tone), threads: 4 }, bfits.timing.Watch.start())?
+                let bare = bfits.frame.process(file, bfits.frame.Job { stats: true, stars: .None, preview: .None, threads: 4 }, bfits.timing.Watch.start())?
+                let picture = bfits.frame.process(file, bfits.frame.Job { stats: false, stars: .None, preview: .Some(tone), threads: 4 }, bfits.timing.Watch.start())?
+                let .Some(all) = whole.stats else { assert false; return }
+                let .Some(few) = bare.stats else { assert false; return }
+                assert all.catalogue.is_some() && few.catalogue.is_none() && bare.png.is_none() && picture.stats.is_none()
+                assert few.sky == all.sky && few.noise == all.noise && native(few).sky == native(all).sky && native(few).noise == native(all).noise
+                assert picture.png.is_some() && picture.png == whole.png
+            }
+        }
+    }
+}
+
 test "missing pixels change neither sky, noise nor the stars away from them" {
     provide { std.tasks.PoolTasks } {
         let levels = scaled(light(0), 1.0 / FULL)

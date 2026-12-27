@@ -16,6 +16,14 @@ test "values are read as FITS writes them" {
     assert card_number(cards, "EXTNAME").is_none()
 }
 
+test "a number is digits with a sign, a point and a power, and finite" {
+    assert number_value("1.5D2") == Option.Some(150.0)
+    assert number_value("+2") == Option.Some(2.0)
+    assert number_value("nan").is_none()
+    assert number_value("").is_none()
+    for text in ["1e999", "2x", "+-", "inf"] { assert number_value(text).is_none() }
+}
+
 test "a section is read only if it lies inside the picture" {
     let expected = Section { x0: 2, y0: 0, width: 8, height: 5 }
     for text in ["[3:10,1:5]", " [ 3:10 , 1:5 ] "] { assert section_from(text, 12, 5) == Option.Some(expected) }
