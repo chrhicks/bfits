@@ -54,7 +54,7 @@ pub struct Spcc {
     network_timeout: Option<u64>,
     @cli.Command(help: "Find the sky position first, and ignore one in the file", section: "Position options")
     solve: bool,
-    @cli.Command(help: "With --solve: folder with the 1476 star catalogue files d05_*.1476. BFITS_CATALOG is used if absent", value_name: "DIR", section: "Position options")
+    @cli.Command(help: "With --solve: folder with the 1476 star catalogue files d05_*.1476, d50_*.1476 or d80_*.1476. BFITS_CATALOG is used if absent", value_name: "DIR", section: "Position options")
     catalog: Option<std.path.OsPath>,
     @cli.Command(help: "Read this picture of a file with several: its number, 0 for the first part, or its EXTNAME. If absent, the first part if it holds a picture, else SCI, else the first picture", value_name: "SPEC", section: "Picture options")
     hdu: Option<str>,

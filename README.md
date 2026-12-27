@@ -15,7 +15,7 @@ fetch` downloads the `image` package pinned in `package.lock`.
 # Download the one package that isn't in this repository
 blood pkg fetch
 
-# Check, lint, and run all 551 release tests across the workspace
+# Check, lint, and run the release test suite across the workspace
 blood check
 blood lint src/*.blood packages/*/src/*.blood
 blood test --release
