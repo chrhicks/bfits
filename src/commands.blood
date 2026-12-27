@@ -13,11 +13,12 @@ pub fn analyze(args: bfits.Analyze) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         threads: bfits.options.at_least_one("--threads", args.threads)?,
         ask: bfits_fits.Ask { hdu: args.hdu.clone(), is_whole: args.no_trim },
     }
+    let report = bfits.paths.report_file(args.json)
     let outputs: Vec<str> = []
     if args.preview is .Some(path) { outputs.push(path.clone()) }
-    if args.json is .Some(path) { outputs.push(path.clone()) }
+    if report is .Some(path) { outputs.push(path.clone()) }
     protect(args.file, outputs)?
-    let targets = Targets { stats: args.json.clone(), preview: args.preview.clone(), print: args.json.is_none(), list_stars: args.list_stars }
+    let targets = Targets { stats: report.clone(), preview: args.preview.clone(), print: report.is_none(), list_stars: args.list_stars }
     single(args.file, job, targets, args.benchmark)
 }
 

@@ -8,23 +8,70 @@ No daemon, no temporary FITS files, and no external imaging dependencies.
 
 ## Build
 
-Requires `blood` `0.0.20` (and its bundled `image` package).
+Requires `blood` `0.0.20`, and a network connection the first time: `blood pkg
+fetch` downloads the `image` package pinned in `package.lock`.
 
 ```sh
-# Check, lint, and run all 516 release tests across the workspace
+# Download the one package that isn't in this repository
+blood pkg fetch
+
+# Check, lint, and run all 521 release tests across the workspace
 blood check
 blood lint src/*.blood packages/*/src/*.blood
 blood test --release
 
 # Build the release binary
-blood build bfits.main -o bfits --opt 3 --lto thin
+blood build --release bfits.main -o bfits --lto thin
 ./bfits --version
 ```
 
 Link `./bfits` into `~/.local/bin/bfits` (or anywhere on `PATH`) to run it from
-other tools.
+other tools. `solve` and `spcc` also need the files under [Data](#data).
+
+## Data
+
+Two folders of data are optional: one for `solve`, one for `spcc`. Every other
+command works without them, and `bfits` never writes to them.
+
+### Star catalogue for `solve`
+
+`solve` and `spcc --solve` read the star catalogue of ASTAP straight from its
+files. ASTAP itself isn't needed.
+
+1. Download `D05`, `D50` or `D80` from [hnsky.org/astap.htm](https://www.hnsky.org/astap.htm). `D05` is the smallest. `D50` and `D80` hold more stars, for fields below 0.25° high.
+2. Unpack it into any folder. A complete set is 1,476 files, such as `d50_0101.1476`.
+3. Name that folder with `--catalog <DIR>`, or once for all runs:
+
+```sh
+export BFITS_CATALOG=/path/to/catalogue
+bfits solve light_001.fits
+```
+
+### Sensor and filter curves for `spcc`
+
+`spcc` reads the JSON curves of Siril's public
+[siril-spcc-database](https://gitlab.com/free-astro/siril-spcc-database). Siril
+itself isn't needed. This puts them in the default folder:
+
+```sh
+git clone https://gitlab.com/free-astro/siril-spcc-database.git \
+  ~/.local/share/siril/siril-spcc-database
+bfits spcc --list-sensors
+```
+
+The last command prints the sensor names if the curves are found, and otherwise
+the folder it looked in. If `XDG_DATA_HOME` is set, the default is
+`$XDG_DATA_HOME/siril/siril-spcc-database`. For any other folder, pass
+`--spcc-db <DIR>` or set `BFITS_SPCC_DB`.
+
+The star spectra need no setup: `spcc` downloads them on the first run of a field
+and keeps them, see [`spcc`](#spcc).
 
 ## Commands
+
+`--json <PATH>` writes a report to a file in every command that has it, and
+`--json -` prints it to standard output. Use `./-` for a file that is really
+named `-`.
 
 ### `analyze`, `preview`, and `batch`
 

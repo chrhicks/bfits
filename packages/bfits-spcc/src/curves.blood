@@ -169,7 +169,7 @@ priv fn curve_entry(item: std.json.Value, file: str) -> Option<CurveEntry> {
 
 pub fn read_curves(folder: str) -> CurveFolder needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
     let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(folder))
-    if !(found is .Ok(info) && info.kind is .Dir) { fail Refusal { reason: "the curve folder does not exist. Give it with --spcc-db, or set $CURVES_VARIABLE" } }
+    if !(found is .Ok(info) && info.kind is .Dir) { fail Refusal { reason: "the curve folder $folder does not exist. Give it with --spcc-db, or set $CURVES_VARIABLE" } }
     let paths: Vec<str> = []
     for entry in std.fs_ops.walk_dir(folder)? {
         if !entry.is_dir && std.text.ascii_lower_str(entry.path).ends_with(".json") && !is_hidden(entry.path, folder) { paths.push(entry.path.clone()) }
@@ -184,7 +184,7 @@ pub fn read_curves(folder: str) -> CurveFolder needs { std.sys.Fs } fails { Refu
             .Err(_) => { curves.unreadable_files += 1 },
         }
     }
-    if curves.entries.is_empty() { fail Refusal { reason: "the curve folder holds no curves" } }
+    if curves.entries.is_empty() { fail Refusal { reason: "the curve folder $folder holds no curves. Give another with --spcc-db, or set $CURVES_VARIABLE" } }
     curves
 }
 

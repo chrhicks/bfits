@@ -49,7 +49,7 @@ test "a solved stack gives a report, a position file and a copy that background 
         assert said.code == 0 && said.out.is_empty()
         let report = std.json.decode_value_bytes(std.bytes.of_str(std.sys.Fs.read_text("$root/out.json")?), 16)?
         assert report.get("solved")? is .Bool(true)
-        assert text_of(report, "program")? == "bfits" && text_of(report, "version")? == "1.0.0" && text_of(report, "projection")? == "TAN-SIP"
+        assert text_of(report, "program")? == "bfits" && text_of(report, "version")? == "1.0.1" && text_of(report, "projection")? == "TAN-SIP"
         assert bfits_solve.miss_arcseconds(report, SHOT)? < 3.0
         let before = std.sys.Fs.read("$root/in.fits")?
         let after = std.sys.Fs.read("$root/out.fits")?

@@ -1,7 +1,7 @@
 namespace bfits_solve
 
 pub const PROGRAM_NAME: str = "bfits"
-pub const PROGRAM_VERSION: str = "1.0.0"
+pub const PROGRAM_VERSION: str = "1.0.1"
 const EQUINOX_J2000: str = "2000.0"
 const HISTORY_DECIMALS: u8 = 3
 const FULL_TURN_DEGREES: f64 = 360.0

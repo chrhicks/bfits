@@ -1,0 +1,88 @@
+namespace bfits.json_output_tests
+
+struct Said { code: u8, out: str, err: str }
+
+priv fn say(words: Vec<str>) -> Said needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code = bfits.run(words)
+        Said { code, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+priv fn with(words: [str], more: [str]) -> Vec<str> {
+    let all: Vec<str> = [word.clone() for word in words]
+    for word in more { all.push(word.clone()) }
+    all
+}
+
+priv fn is_object(text: str) -> bool {
+    try { std.json.decode_value_bytes(std.bytes.of_str(text), 16)?.is_object() } catch { std.json.Bad { .. } => false }
+}
+
+priv fn check_report(root: str, words: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { std.Malformed, std.sys.IoError } {
+    let before = std.sys.Fs.list(root)?.len()
+    assert !std.sys.Fs.exists("-")?
+    let printed = say(with(words, ["--json", "-"]))?
+    assert printed.code == 0
+    assert is_object(printed.out) && printed.out.ends_with("}\n")
+    assert !std.sys.Fs.exists("-")?
+    assert std.sys.Fs.list(root)?.len() == before
+    for name in ["report.json", "-"] {
+        let saved = say(with(words, ["--json", "$root/$name"]))?
+        assert saved.code == 0 && saved.out.is_empty() && saved.err == printed.err
+        assert std.sys.Fs.read_text("$root/$name")? == printed.out
+    }
+}
+
+test "analyze --json - prints the report and makes no file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = dir.path()
+        let frame = "$root/in/a.fits"
+        bfits.samples_tests.write(frame, "Light Frame", "COMMENT", 800)?
+        check_report(root, ["analyze", frame.clone(), "--list-stars"])?
+        assert say(["analyze", frame.clone()])?.out == say(["analyze", frame.clone(), "--json", "-"])?.out
+        let refused = say(["analyze", "$root/in/none.fits", "--json", "-"])?
+        assert refused.code != 0 && refused.out.is_empty()
+    }
+}
+
+test "stack --json - prints the report, makes no file and leaves the picture as it was" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = bfits.stack_tests.night(dir, 3)?.root.clone()
+        assert say(["stack", "$root/lights", "--out", "$root/plain.fit"])?.out.is_empty()
+        let plain = std.sys.Fs.read("$root/plain.fit")?
+        check_report(root, ["stack", "$root/lights", "--out", "$root/plain.fit"])?
+        assert std.sys.Fs.read("$root/plain.fit")? == plain
+        let refused = say(["stack", "$root/lights", "--out", "$root/lights/l10.fits", "--json", "-"])?
+        assert refused.code == 2 && refused.out.is_empty()
+    }
+}
+
+test "livestack run --json - prints the report, makes no file and leaves the pictures as they were" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bfits")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = bfits.stack_tests.night(dir, 3)?.root.clone()
+        let words = ["livestack", "run", "$root/lights", "--out-fits", "$root/live.fit", "--out-png", "$root/live.png"]
+        assert say(with(words, []))?.out.is_empty()
+        let stack = std.sys.Fs.read("$root/live.fit")?
+        let picture = std.sys.Fs.read("$root/live.png")?
+        check_report(root, words)?
+        assert std.sys.Fs.read("$root/live.fit")? == stack && std.sys.Fs.read("$root/live.png")? == picture
+        let refused = say(["livestack", "run", "$root/lights", "--out-fits", "$root/lights/l10.fits", "--json", "-"])?
+        assert refused.code == 2 && refused.out.is_empty()
+    }
+}
+
+test "help says that --json takes -" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for command in ["analyze", "stack", "livestack run", "background", "solve", "spcc"] {
+            let help = say(with(command.split(" "), ["--help"]))?
+            assert help.code == 0 && std.text.join(help.out.split_whitespace(), " ").contains("or - for standard output")
+        }
+    }
+}

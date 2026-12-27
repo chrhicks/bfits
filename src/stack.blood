@@ -125,14 +125,14 @@ priv fn request(args: bfits.Stack) -> bfits.sets.Request needs { std.sys.Fs } fa
         for source in sources { frames.push(source.clone()) }
     }
     let outputs: Vec<str> = [args.out.clone()]
-    for path in [args.json.clone(), args.preview.clone(), args.save_transforms.clone()] {
+    for path in [bfits.paths.report_file(args.json), args.preview.clone(), args.save_transforms.clone()] {
         if path is .Some(one) { outputs.push(one.clone()) }
     }
     bfits.paths.protect_inputs(given, frames, outputs)?
     request
 }
 
-priv fn produce(args: bfits.Stack, choices: Choices, mut watch: bfits.timing.Watch) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken, bfits.register.NoReference, std.sys.IoError } {
+priv fn produce(args: bfits.Stack, choices: Choices, mut watch: bfits.timing.Watch) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken, bfits.register.NoReference, std.sys.IoError } {
     let request = request(args)?
     let night = bfits.sets.arrange(request)?
     let plan = bfits.budget.choose(bfits.budget.Need.of(night), args.threads, args.files, args.max_mem)?
@@ -151,7 +151,7 @@ priv fn produce(args: bfits.Stack, choices: Choices, mut watch: bfits.timing.Wat
     }
     let costs = bfits.stack_report.Costs { plan, work: done.stack.work, reused: done.reused }
     let report = report(args, facts, finish, move done)
-    if args.json is .Some(path) { std.sys.Fs.write_atomic(path, "${std.json.encode(report)}\n")? }
+    bfits.paths.write_report(args.json, "${std.json.encode(report)}\n")?
     Outcome { report, costs }
 }
 

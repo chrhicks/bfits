@@ -52,7 +52,7 @@ pub fn run(args: bfits.LiveRun) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tas
     let lights = try { claim(mut session, args, pieces)? } catch { bfits.paths.Refusal { reason } => fail cli.refuse(reason) }
     try {
         let results = produce(mut session, lights, args, pieces)?
-        if args.json is .Some(path) { std.sys.Fs.write_atomic(path, report(session, args, pieces, results))? }
+        if args.json.is_some() { bfits.paths.write_report(args.json, report(session, args, pieces, results))? }
         std.sys.Stdio.eprintln("added ${session.frames} of ${results.added.len()} frames, left out ${session.left_out}")
         if args.benchmark { std.sys.Stdio.eprintln(benchmark(results, std.perf.now_ns() - start)) }
         0
@@ -158,7 +158,7 @@ priv fn claim(mut session: bfits.live_session.Session, args: bfits.LiveRun, piec
         session.known.check(path, .Fits)?
         outputs.push(path.clone())
     }
-    if args.json is .Some(path) { outputs.push(path.clone()) }
+    if bfits.paths.report_file(args.json) is .Some(path) { outputs.push(path.clone()) }
     bfits.paths.protect_inputs(given, lights, outputs)?
     lights
 }

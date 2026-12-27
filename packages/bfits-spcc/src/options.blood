@@ -2,7 +2,7 @@ namespace bfits_spcc
 
 /// Give a colour stack true colours, from the Gaia spectra of its own stars.
 @derive(cli.Command)
-@cli.Command(name: "bfits-spcc", version: "1.0.0")
+@cli.Command(name: "bfits-spcc", version: "1.0.1")
 pub struct Spcc {
     @cli.Command(positional: true, help: "Colour stack: 32-bit float FITS or .fits.fz with 3 planes and a sky position")
     input: Option<std.path.OsPath>,

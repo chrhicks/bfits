@@ -2,7 +2,7 @@ namespace bfits
 
 /// Measures raw FITS camera frames and draws previews of them.
 @derive(cli.Command)
-@cli.Command(name: "bfits", version: "1.0.0")
+@cli.Command(name: "bfits", version: "1.0.1")
 pub enum App {
     /// Measure one frame, and draw its preview in the same pass if asked.
     Analyze { args: Analyze },
@@ -26,7 +26,7 @@ pub enum App {
 pub struct Analyze {
     @cli.Command(positional: true, help: "FITS file with 16-bit integers or 32-bit floats; NaN and infinite pixels are left out")
     file: str,
-    @cli.Command(help: "Write the JSON here instead of to standard output", value_name: "PATH")
+    @cli.Command(help: "Write the JSON here, or - for standard output, which is also the default", value_name: "PATH")
     json: Option<str>,
     @cli.Command(help: "Also write the preview PNG here", value_name: "PATH")
     preview: Option<str>,
@@ -176,7 +176,7 @@ pub struct Stack {
     rgb_equal: bool,
     @cli.Command(help: "Divide by 65535 (fixed), or stretch from least to most (minmax)", default: "fixed", section: "Output")
     output_norm: str,
-    @cli.Command(help: "Write a report here", value_name: "PATH", section: "Output")
+    @cli.Command(help: "Write a report as JSON here, or - for standard output", value_name: "PATH", section: "Output")
     json: Option<str>,
     @cli.Command(help: "Write a stretched preview PNG here", value_name: "PATH", section: "Output")
     preview: Option<str>,
@@ -266,7 +266,7 @@ pub struct LiveRun {
     crop: Vec<str>,
     @cli.Command(help: "Write the stack here as 32-bit float FITS, with three planes for colour lights and one for mono", value_name: "PATH", section: "Output")
     out_fits: Option<str>,
-    @cli.Command(help: "Write a report here", value_name: "PATH", section: "Output")
+    @cli.Command(help: "Write a report as JSON here, or - for standard output", value_name: "PATH", section: "Output")
     json: Option<str>,
     @cli.Command(help: "Print the time of each stage to standard error as JSON")
     benchmark: bool,

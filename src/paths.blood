@@ -17,6 +17,7 @@ pub struct Wanted {
 
 const FITS_ENDINGS: [str; 3] = [".fits", ".fit", ".fts"]
 const PACKED_ENDING: str = ".fz"
+const STANDARD_OUTPUT: str = "-"
 
 pub fn is_fits(path: str) -> bool {
     let folded = bfits.fits.upper(path)
@@ -58,6 +59,14 @@ pub fn plan_batch(inputs: Vec<str>, out: str, wanted: Wanted) -> Vec<Item> needs
         items.push(move item)
     }
     items
+}
+
+pub fn report_file(json: Option<str>) -> Option<str> {
+    if json is .Some(path) && path != STANDARD_OUTPUT { .Some(path.clone()) } else { .None }
+}
+
+pub fn write_report(json: Option<str>, text: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if report_file(json) is .Some(path) { std.sys.Fs.write_atomic(path, text)? } else if json.is_some() { std.sys.Stdio.write_out(text)? }
 }
 
 pub fn protect_input(input: str, outputs: Vec<str>) needs { std.sys.Fs } fails { Refusal } {
