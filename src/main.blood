@@ -332,14 +332,16 @@ const TASKS_THAT_START_THE_POOL: u64 = 2
 const LARGE_BLOCK_OPTION: i32 = -3
 const LARGE_BLOCK_BYTES: i32 = 1_048_576
 
-extern service CHeap { fn set_option(option: i32, value: i32) -> i32 = "mallopt"; }
+extern service CHeap { @target(os: "linux") fn set_option(option: i32, value: i32) -> i32 = "mallopt"; }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let words = std.os.args()
     provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
         if !words.is_empty() && words[0] == "stack" {
             let _ = std.tasks.for_n_bounded(TASKS_THAT_START_THE_POOL, TASKS_THAT_START_THE_POOL) { i => i }
-            provide { CHeap } { let _ = CHeap.set_option(LARGE_BLOCK_OPTION, LARGE_BLOCK_BYTES) }
+            if std.os.target() is .Linux {
+                provide { CHeap } { let _ = CHeap.set_option(LARGE_BLOCK_OPTION, LARGE_BLOCK_BYTES) }
+            }
         }
         run(words)
     }

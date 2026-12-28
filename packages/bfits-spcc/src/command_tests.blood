@@ -381,6 +381,11 @@ priv fn listed_with(more: [str], variable: str, value: str) -> Answer needs { st
     }
 }
 
+test "the curve folder in the home folder is where Siril keeps it on each system" {
+    for system in [std.os.Os.Linux, .Windows, .Wasm] { assert curves_in_home(system) == ".local/share/siril/siril-spcc-database" }
+    assert curves_in_home(.MacOs) == "Library/Application Support/org.siril.Siril/siril-spcc-database"
+}
+
 test "a curve folder that is missing or holds no curves is named, however it was chosen" {
     provide { MadeWorld } {
         let folder = std.test.TempDir.with_prefix("bfits-spcc")?
@@ -389,7 +394,7 @@ test "a curve folder that is missing or holds no curves is named, however it was
         let _ = write_scene(base, Shot {})?
         std.sys.Fs.make_dir_all("$base/empty")?
         let before = files_in(base)
-        let in_home = "$base/home/.local/share/siril/siril-spcc-database"
+        let in_home = "$base/home/${curves_in_home(std.os.target())}"
         let refused = [
             ("$base/none", "does not exist", listed_with(["--spcc-db", "$base/none"], "HOME", "$base/home")?),
             ("$base/none", "does not exist", listed_with([], "BFITS_SPCC_DB", "$base/none")?),
