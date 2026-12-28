@@ -1,0 +1,211 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Expected release tag, such as v1.3.0. Empty takes the version of the build
+        type: string
+        default: ""
+      publish:
+        description: Publish a GitHub Release. The tag must exist and point at this commit
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            runner: ubuntu-latest
+            timeout_minutes: 20
+            test_timeout_ms: "120000"
+            blood_sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          - target: macos-arm64
+            runner: macos-15
+            timeout_minutes: 35
+            test_timeout_ms: "180000"
+            blood_sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+    env:
+      TARGET: ${{ matrix.target }}
+      BLOOD_VERSION: "0.0.23"
+      BLOOD_SHA256: ${{ matrix.blood_sha256 }}
+      BLOOD_TEST_TIMEOUT_MS: ${{ matrix.test_timeout_ms }}
+    steps:
+      - name: Check the tag
+        env:
+          PUBLISH: ${{ github.event_name == 'push' || inputs.publish }}
+        run: |
+          if [ -z "$TAG" ] && [ "$PUBLISH" = true ]; then
+            echo "::error::Publishing needs a tag"
+            exit 1
+          fi
+          if [ -n "$TAG" ] && ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$TAG' is not a tag such as v1.3.0"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set Blood paths
+        run: |
+          echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-cache" >> "$GITHUB_ENV"
+          echo "$HOME/.blood-ci/v$BLOOD_VERSION" >> "$GITHUB_PATH"
+
+      - name: Cache Blood
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood-ci/v${{ env.BLOOD_VERSION }}
+            ${{ env.BLOOD_CACHE_DIR }}/objs
+            ${{ env.BLOOD_CACHE_DIR }}/v1/pkgs
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+
+      - name: Install Blood
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-$TARGET.tar.gz"
+          echo "$BLOOD_SHA256  $archive" | shasum -a 256 -c -
+          mkdir -p "$HOME/.blood-ci/v$BLOOD_VERSION"
+          tar -xzf "$archive" -C "$HOME/.blood-ci/v$BLOOD_VERSION"
+
+      - run: blood --version
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint src/*.blood packages/*/src/*.blood
+      - run: blood test --release
+
+      - name: Build
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then export BLOOD_NO_RELR=1; fi
+          blood build --release bfits.main -o bfits --lto thin
+
+      - name: Check Linux compatibility
+        if: runner.os == 'Linux'
+        run: |
+          dynamic=$(readelf -W -d bfits)
+          symbols=$(readelf -W -V bfits | grep -oE 'GLIBC_[0-9A-Z_.]+' | sort -uV)
+          echo "$symbols"
+          if grep RELR <<< "$dynamic"; then
+            echo "::error::bfits has packed relocations, which glibc before 2.36 can't load"
+            exit 1
+          fi
+          if grep -E '^GLIBC_(2\.(3[5-9]|[4-9][0-9])|ABI_DT_RELR)' <<< "$symbols"; then
+            echo "::error::bfits needs a glibc newer than 2.34"
+            exit 1
+          fi
+
+      - name: Check macOS compatibility
+        if: runner.os == 'macOS'
+        run: |
+          file bfits | grep 'Mach-O 64-bit executable arm64'
+          libraries=$(otool -L bfits | tail -n +2 | awk '{ print $1 }')
+          echo "$libraries"
+          if grep -vE '^/(usr/lib|System/Library)/' <<< "$libraries"; then
+            echo "::error::bfits links a library that macOS doesn't have"
+            exit 1
+          fi
+          codesign -v bfits || codesign --force --sign - bfits
+          codesign -v --strict bfits
+
+      - name: Check the version
+        run: |
+          built=$(./bfits --version)
+          if [ -n "$TAG" ] && [ "$built" != "${TAG#v}" ]; then
+            echo "::error::bfits reports $built, but the tag is $TAG"
+            exit 1
+          fi
+          echo "ARTIFACT_TAG=${TAG:-v$built}" >> "$GITHUB_ENV"
+
+      - name: Package
+        run: |
+          archive="bfits-$ARTIFACT_TAG-$TARGET.tar.gz"
+          mkdir -p "$RUNNER_TEMP/package" "$RUNNER_TEMP/dist"
+          install -m 0755 bfits "$RUNNER_TEMP/package/bfits"
+          install -m 0644 LICENSE README.md "$RUNNER_TEMP/package"
+          COPYFILE_DISABLE=1 tar --format=ustar -czf "$RUNNER_TEMP/dist/$archive" -C "$RUNNER_TEMP/package" bfits LICENSE README.md
+          members=$(tar -tzf "$RUNNER_TEMP/dist/$archive")
+          echo "$members"
+          [ "$members" = "$(printf 'bfits\nLICENSE\nREADME.md')" ]
+
+      - name: Try the installer
+        run: |
+          cd "$RUNNER_TEMP/dist"
+          shasum -a 256 bfits-*.tar.gz > SHA256SUMS.txt
+          export BFITS_BASE_URL="file://$PWD" BFITS_VERSION="$ARTIFACT_TAG" BFITS_INSTALL_DIR="$RUNNER_TEMP/installed"
+          sh "$GITHUB_WORKSPACE/install.sh"
+          [ "$("$BFITS_INSTALL_DIR/bfits" --version)" = "${ARTIFACT_TAG#v}" ]
+          echo "$(printf '0%.0s' {1..64})  bfits-$ARTIFACT_TAG-$TARGET.tar.gz" > SHA256SUMS.txt
+          if sh "$GITHUB_WORKSPACE/install.sh"; then
+            echo "::error::install.sh accepted a wrong checksum"
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bfits-${{ matrix.target }}
+          path: ${{ runner.temp }}/dist/bfits-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: build
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check that the tag is the commit that was built
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          tagged=$(gh api "repos/$GH_REPO/commits/refs%2Ftags%2F$TAG" --jq .sha)
+          if [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "::error::$TAG is $tagged, but $GITHUB_SHA was built"
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bfits-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write the checksums
+        working-directory: dist
+        run: |
+          sha256sum bfits-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          [ "$(wc -l < SHA256SUMS.txt)" -eq 2 ]
+
+      - name: Publish the release
+        working-directory: dist
+        run: gh release create "$TAG" bfits-*.tar.gz SHA256SUMS.txt --verify-tag --title "bfits $TAG" --generate-notes

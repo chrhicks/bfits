@@ -2,7 +2,7 @@ namespace bfits_spcc
 
 /// Give a colour stack true colours, from the Gaia spectra of its own stars.
 @derive(cli.Command)
-@cli.Command(name: "bfits-spcc", version: "1.2.0")
+@cli.Command(name: "bfits-spcc", version: "1.3.0")
 pub struct Spcc {
     @cli.Command(positional: true, help: "Colour stack: 32-bit float FITS or .fits.fz with 3 planes and a sky position")
     input: Option<std.path.OsPath>,
@@ -38,7 +38,7 @@ pub struct Spcc {
     blue_filter: Option<str>,
     @cli.Command(help: "Narrow filter as 2 or 3 bands in nm, NM/WIDTH,NM/WIDTH, such as 656.3/3,500.7/3, or the name of a dual-band filter: hoo (3 nm), l-extreme, l-ultimate, alp-t, sv220 or nbz", value_name: "BANDS", section: "Filter options")
     narrowband: Option<str>,
-    @cli.Command(help: "Folder with the curve files. BFITS_SPCC_DB is used if absent, then siril/siril-spcc-database in the user's data folder", value_name: "DIR", section: "Data options")
+    @cli.Command(help: "Folder with the curve files. BFITS_SPCC_DB is used if absent, then siril/siril-spcc-database in the user's data folder, or Siril's own folder in the user's library on macOS", value_name: "DIR", section: "Data options")
     spcc_db: Option<std.path.OsPath>,
     @cli.Command(help: "Folder for the star spectra. BFITS_GAIA_CACHE is used if absent, then bfits/gaia-xp in the user's cache folder", value_name: "DIR", section: "Data options")
     gaia_cache: Option<std.path.OsPath>,
@@ -75,7 +75,10 @@ pub const CACHE_VARIABLE: str = "BFITS_GAIA_CACHE"
 pub const GAIA_CATALOG_VARIABLE: str = "BFITS_GAIA_CATALOG"
 pub const GAIA_MIRROR_VARIABLE: str = "BFITS_GAIA_MIRROR"
 const CURVES_IN_DATA_FOLDER: str = "siril/siril-spcc-database"
+const CURVES_IN_HOME: str = ".local/share/siril/siril-spcc-database"
+const CURVES_IN_MAC_HOME: str = "Library/Application Support/org.siril.Siril/siril-spcc-database"
 const CACHE_IN_CACHE_FOLDER: str = "bfits/gaia-xp"
+const CACHE_IN_HOME: str = ".cache/bfits/gaia-xp"
 const NARROW_EXAMPLE: str = "656.3/3,500.7/3"
 const NARROW_PRESETS: [(str, str); 6] = [("hoo", NARROW_EXAMPLE), ("l-extreme", "656.3/7,500.7/7"), ("l-ultimate", "656.3/3,500.7/3"), ("alp-t", "656.3/5,500.7/5"), ("sv220", "656.3/7,500.7/7"), ("nbz", "656.3/12,500.7/12")]
 const FILTER_KINDS: [CurveKind; 3] = [.ColourFilter, .BlockingFilter, .MonoFilter]
@@ -374,22 +377,24 @@ priv fn given_folder(option: str, path: Option<std.path.OsPath>, variable: str) 
     if named.is_empty() { .None } else { .Some(named) }
 }
 
-priv fn user_folder(variable: str, in_home: str, inside: str) -> Option<str> needs { std.sys.Env } {
+pub fn curves_in_home(system: std.os.Os) -> str { if system is .MacOs { CURVES_IN_MAC_HOME } else { CURVES_IN_HOME } }
+
+priv fn user_folder(variable: str, inside: str, in_home: str) -> Option<str> needs { std.sys.Env } {
     let base = std.sys.Env.var(variable) ?? ""
     if base.starts_with("/") { return .Some("$base/$inside") }
     let home = std.sys.Env.var("HOME") ?? ""
-    if home.is_empty() { .None } else { .Some("$home/$in_home/$inside") }
+    if home.is_empty() { .None } else { .Some("$home/$in_home") }
 }
 
 pub fn curve_folder(options: Spcc) -> str needs { std.sys.Env } fails { Refusal } {
     if given_folder("--spcc-db", options.spcc_db, CURVES_VARIABLE)? is .Some(folder) { return folder }
-    let .Some(folder) = user_folder("XDG_DATA_HOME", ".local/share", CURVES_IN_DATA_FOLDER) else { fail Refusal { reason: "the curve folder is not known: give --spcc-db, or set $CURVES_VARIABLE" } }
+    let .Some(folder) = user_folder("XDG_DATA_HOME", CURVES_IN_DATA_FOLDER, curves_in_home(std.os.target())) else { fail Refusal { reason: "the curve folder is not known: give --spcc-db, or set $CURVES_VARIABLE" } }
     folder
 }
 
 pub fn cache_folder(options: Spcc) -> str needs { std.sys.Env } fails { Refusal } {
     if given_folder("--gaia-cache", options.gaia_cache, CACHE_VARIABLE)? is .Some(folder) { return folder }
-    let .Some(folder) = user_folder("XDG_CACHE_HOME", ".cache", CACHE_IN_CACHE_FOLDER) else { fail Refusal { reason: "the star cache is not known: give --gaia-cache, or set $CACHE_VARIABLE" } }
+    let .Some(folder) = user_folder("XDG_CACHE_HOME", CACHE_IN_CACHE_FOLDER, CACHE_IN_HOME) else { fail Refusal { reason: "the star cache is not known: give --gaia-cache, or set $CACHE_VARIABLE" } }
     folder
 }
 

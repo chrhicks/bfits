@@ -86,7 +86,7 @@ test "every piece is a request of its own, with all the limits" {
         assert blocks > 3 && calls() == blocks + 2 && haul.requests == blocks + 2 && haul.fetched == blocks
         for request in Sky.requests() {
             let (first, last) = range_of(request)
-            assert request.method == .Get && request.url.starts_with("$MADE_MIRROR/") && request.body.is_empty() && header_names(request) == ["Range", "User-Agent"] && request.headers.get("User-Agent") == Option.Some("bfits/1.2")
+            assert request.method == .Get && request.url.starts_with("$MADE_MIRROR/") && request.body.is_empty() && header_names(request) == ["Range", "User-Agent"] && request.headers.get("User-Agent") == Option.Some("bfits/1.3")
             assert request.max_response_bytes == last - first + 1 && request.timeout.connect_ms == 10_000 && request.timeout.total_ms <= 20_000 && request.timeout.idle_ms == request.timeout.total_ms && request.timeout.headers_ms == request.timeout.total_ms
         }
         let batched = Config { gaia_mirror_pieces: 2, ..config.clone() }
