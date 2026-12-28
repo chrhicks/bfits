@@ -4,7 +4,7 @@ struct Said { code: u8, out: str, err: str }
 
 priv fn say(root: str, line: str) -> Said needs { std.sys.Fs, std.sys.Clock, http.Client, std.tasks.Tasks } fails { std.Malformed } {
     let words: Vec<str> = ["spcc"]
-    for word in line.split(" ") { words.push(word.replace("@", "$root/").replace("_", " ")) }
+    for word in line.split(" ") { words.push(word.replace("_", " ").replace("@", "$root/")) }
     provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
         let code = bfits.run(words)
         Said { code, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
