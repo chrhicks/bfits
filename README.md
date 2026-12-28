@@ -8,11 +8,41 @@ native binary.
 No daemon, no temporary FITS files, and no other programs: `bfits` starts none and
 needs none.
 
+## Install
+
+```sh
+curl -fsSL https://bfits.dev/install.sh | sh
+```
+
+This checks the SHA-256 of the latest release and puts `bfits` in `~/.local/bin`.
+Prebuilt binaries:
+
+| System | Needs |
+| --- | --- |
+| Linux x86_64 | glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9), and an x86-64-v3 processor (AVX2) |
+| macOS arm64 | macOS 15 or newer on Apple Silicon |
+
+On anything else, [build from source](#build). `BFITS_VERSION` picks a release and
+`BFITS_INSTALL_DIR` another folder:
+
+```sh
+curl -fsSL https://bfits.dev/install.sh | BFITS_VERSION=v1.3.0 BFITS_INSTALL_DIR="$HOME/bin" sh
+```
+
+To install by hand, download the archive for your system and `SHA256SUMS.txt` from the
+[releases](https://github.com/chrhicks/bfits/releases) into one folder, then:
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS.txt   # macOS: shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+tar -xzf bfits-v1.3.0-linux-x86_64.tar.gz bfits
+mkdir -p ~/.local/bin && mv bfits ~/.local/bin/
+```
+
 ## Build
 
-Requires `blood` `0.0.23`, and a network connection the first time: `blood pkg
-fetch` downloads the packages pinned in `package.lock`, `image` and `http` with what
-they need. All come from Blood's own repository.
+To build from source you need `blood` `0.0.23`, and a network connection the first
+time: `blood pkg fetch` downloads the packages pinned in `package.lock`, `image` and
+`http` with what they need. All come from Blood's own repository.
 
 ```sh
 # Download the packages that aren't in this repository
@@ -55,7 +85,7 @@ bfits solve light_001.fits
 
 `spcc` reads the JSON curves of Siril's public
 [siril-spcc-database](https://gitlab.com/free-astro/siril-spcc-database). Siril
-itself isn't needed. This puts them in the default folder:
+itself isn't needed. This puts them in the default folder on Linux:
 
 ```sh
 git clone https://gitlab.com/free-astro/siril-spcc-database.git \
@@ -63,9 +93,12 @@ git clone https://gitlab.com/free-astro/siril-spcc-database.git \
 bfits spcc --list-sensors
 ```
 
+On macOS the default is in the data folder of the Siril app:
+`~/Library/Application Support/org.siril.Siril/siril-spcc-database`.
+
 The last command prints the sensor names if the curves are found, and otherwise
 the folder it looked in. If `XDG_DATA_HOME` is set, the default is
-`$XDG_DATA_HOME/siril/siril-spcc-database`. For any other folder, pass
+`$XDG_DATA_HOME/siril/siril-spcc-database` on both systems. For any other folder, pass
 `--spcc-db <DIR>` or set `BFITS_SPCC_DB`.
 
 ### Star spectra for `spcc`
@@ -263,7 +296,7 @@ bfits spcc --list-sensors
 ```
 
 - The input is a 32-bit float RGB stack with a TAN, TAN-SIP, or TPV (`PVi_j`) position, from `bfits solve --out` or found on the way with `--solve`. Run `bfits background` first if the sky has a gradient.
-- `--spcc-db <DIR>` (or `BFITS_SPCC_DB`) names the folder with the JSON curve files. The default is `siril/siril-spcc-database` in your data folder. It is only read.
+- `--spcc-db <DIR>` (or `BFITS_SPCC_DB`) names the folder with the JSON curve files. The default is `siril/siril-spcc-database` in your data folder, or on macOS `~/Library/Application Support/org.siril.Siril/siril-spcc-database`. It is only read.
 - `--filter <NAME>` adds a filter in front of a colour camera. A mono sensor takes `--red-filter`, `--green-filter` and `--blue-filter` (common CMOS families such as `Sony IMX571`, `Sony IMX533`, `Sony IMX455`, and `Panasonic MN34230` also resolve their mono family curves when given mono filter flags).
 - Some names, such as `Sony IMX585`, are both a colour and a mono sensor. The three mono filters choose the mono one, and anything else the colour one. `--sensor-type osc|mono` says it outright, for example for a mono sensor with `--narrowband`. `--list-sensors` marks each name `[OSC]` or `[MONO]`; the mark is not part of the name.
 - `--narrowband <NM/WIDTH,NM/WIDTH>` describes a dual-band filter by its lines and widths in nm, or takes a preset: `hoo` (`656.3/3,500.7/3`), `l-extreme` (`656.3/7,500.7/7`), `l-ultimate` (`656.3/3,500.7/3`), `alp-t` (`656.3/5,500.7/5`), `sv220` (`656.3/7,500.7/7`), or `nbz` (`656.3/12,500.7/12`). If the header looks dual-band and no filter is given, `spcc` warns and goes on.
@@ -371,7 +404,7 @@ bfits stack lights/ --out stack.fit \
 
 The repository is a six-package Blood workspace (`workspace.blood`) with no
 dependencies beyond Blood's standard library, its `image` and `http` packages and
-`mallopt` from glibc, which keeps `stack` within `--max-mem`. No command needs
+on Linux `mallopt` from glibc, which keeps `stack` within `--max-mem`. No command needs
 another program:
 
 - `src/` — root `bfits` package (`analyze`, `preview`, `batch`, `stack`, `livestack`, CLI dispatch, FITS I/O, calibration, registration, warping, Winsorized clipping, and tests).
