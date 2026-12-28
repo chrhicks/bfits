@@ -52,7 +52,7 @@ detect_platform() {
 }
 
 request() {
-  curl -fsSL --proto-redir '=https' --connect-timeout 15 --retry 3 -A bfits-install "$@"
+  curl -q -fsSL --proto-redir '=https' --connect-timeout 15 --retry 3 -A bfits-install "$@"
 }
 
 request_api() {
@@ -200,7 +200,7 @@ main() {
 
   mkdir -p "$install_dir"
   [ ! -d "$install_dir/bfits" ] || die "$install_dir/bfits is a folder"
-  staged=$install_dir/.bfits.tmp.$$
+  staged=$(mktemp "$install_dir/.bfits.tmp.XXXXXX")
   cp "$binary" "$staged"
   chmod 0755 "$staged"
   mv -f "$staged" "$install_dir/bfits"
@@ -209,7 +209,10 @@ main() {
   printf 'Installed bfits %s at %s\n' "$reported" "$install_dir/bfits"
   case :${PATH:-}: in
     *":$install_dir:"*) ;;
-    *) printf 'Add it to your PATH:\n  export PATH="%s:%s"\n' "$install_dir" "\$PATH" ;;
+    *)
+      quoted_dir=$(printf '%s' "$install_dir" | sed "s/'/'\\\\''/g")
+      printf "Add it to your PATH:\n  export PATH='%s':\"\$PATH\"\n" "$quoted_dir"
+      ;;
   esac
 }
 
