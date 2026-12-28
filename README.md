@@ -20,7 +20,8 @@ Prebuilt binaries:
 | System | Needs |
 | --- | --- |
 | Linux x86_64 | glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9), and an x86-64-v3 processor (AVX2) |
-| macOS arm64 | macOS 15 or newer on Apple Silicon |
+| Linux arm64 | glibc 2.34 or newer, and any 64-bit Arm processor, such as a Raspberry Pi 4 or 5 |
+| macOS Apple Silicon | macOS 15 or newer |
 
 On anything else, [build from source](#build). `BFITS_VERSION` picks a release and
 `BFITS_INSTALL_DIR` another folder:

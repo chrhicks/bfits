@@ -42,6 +42,7 @@ detect_platform() {
   arch=$(uname -m)
   case $os/$arch in
     Linux/x86_64 | Linux/amd64) printf 'linux-x86_64\n' ;;
+    Linux/aarch64 | Linux/arm64) printf 'linux-arm64\n' ;;
     Darwin/arm64 | Darwin/aarch64) printf 'macos-arm64\n' ;;
     Darwin/x86_64)
       [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ] || unsupported "$os $arch"
@@ -195,7 +196,7 @@ main() {
   [ -f "$binary" ] && [ ! -L "$binary" ] || die "bfits in $archive is not a regular file"
   chmod 0755 "$binary"
   reported=$("$binary" --version </dev/null) ||
-    die "bfits can't run here. Linux needs glibc 2.34+ and an x86-64-v3 processor, macOS needs version 15+. Build from source: $BUILD_DOCS"
+    die "bfits can't run here. Linux x86_64 needs glibc 2.34+ and an x86-64-v3 processor, Linux arm64 needs glibc 2.34+, macOS needs version 15+. Build from source: $BUILD_DOCS"
   [ "$reported" = "${TAG#v}" ] || die "$archive holds bfits $reported, not ${TAG#v}"
 
   mkdir -p "$install_dir"

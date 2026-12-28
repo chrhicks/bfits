@@ -42,6 +42,16 @@ jobs:
             timeout_minutes: 20
             test_timeout_ms: "120000"
             blood_sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+            blood_no_relr: "1"
+            elf_arch: x86-64
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            timeout_minutes: 35
+            test_timeout_ms: "180000"
+            blood_sha256: d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
+            blood_no_relr: "1"
+            blood_cpu: generic
+            elf_arch: ARM aarch64
           - target: macos-arm64
             runner: macos-15
             timeout_minutes: 35
@@ -52,6 +62,8 @@ jobs:
       BLOOD_VERSION: "0.0.23"
       BLOOD_SHA256: ${{ matrix.blood_sha256 }}
       BLOOD_TEST_TIMEOUT_MS: ${{ matrix.test_timeout_ms }}
+      BLOOD_NO_RELR: ${{ matrix.blood_no_relr }}
+      BLOOD_CPU: ${{ matrix.blood_cpu }}
     steps:
       - name: Check the tag
         env:
@@ -101,13 +113,14 @@ jobs:
       - run: blood test --release
 
       - name: Build
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then export BLOOD_NO_RELR=1; fi
-          blood build --release bfits.main -o bfits --lto thin
+        run: blood build --release bfits.main -o bfits --lto thin
 
       - name: Check Linux compatibility
-        if: runner.os == 'Linux'
+        if: startsWith(matrix.target, 'linux-')
+        env:
+          ELF_ARCH: ${{ matrix.elf_arch }}
         run: |
+          file bfits | grep "ELF 64-bit LSB.* $ELF_ARCH,"
           dynamic=$(readelf -W -d bfits)
           symbols=$(readelf -W -V bfits | grep -oE 'GLIBC_[0-9A-Z_.]+' | sort -uV)
           echo "$symbols"
@@ -204,7 +217,7 @@ jobs:
         run: |
           sha256sum bfits-*.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          [ "$(wc -l < SHA256SUMS.txt)" -eq 2 ]
+          [ "$(wc -l < SHA256SUMS.txt)" -eq 3 ]
 
       - name: Publish the release
         working-directory: dist
