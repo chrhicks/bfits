@@ -68,7 +68,7 @@ test "the request holds one plain name, and nothing about the picture" {
         assert answer.code == 0
         let sent = Sky.requests()
         assert sent.len() == 1 && sent[0].method == .Post && sent[0].url == "https://dc.g-vo.org/tap/sync" && sent[0].max_response_bytes == config.max_reply_bytes
-        assert header_names(sent[0]) == ["Content-Type", "User-Agent"] && sent[0].headers.get("User-Agent") == Option.Some("bfits/1.2") && sent[0].headers.get("Content-Type") == Option.Some("application/x-www-form-urlencoded")
+        assert header_names(sent[0]) == ["Content-Type", "User-Agent"] && sent[0].headers.get("User-Agent") == Option.Some("bfits/1.3") && sent[0].headers.get("Content-Type") == Option.Some("application/x-www-form-urlencoded")
         assert sent[0].timeout.connect_ms == 10_000 && sent[0].timeout.total_ms == 120_000 && sent[0].timeout.headers_ms == 120_000 && sent[0].timeout.idle_ms == 120_000
         let words = form_of(sent[0])
         assert words.starts_with("REQUEST=doQuery&LANG=ADQL&FORMAT=fits&MAXREC=100000&QUERY=select ") && words.split("&").len() == 5
@@ -384,7 +384,7 @@ test "Zenodo is not asked while GAVO answers, and its requests hold only a file 
         assert reply is .Arrived { file } && file.view_of() == std.sys.Fs.read("$base/mirror.dat")?[128..256]
         let sent = Sky.requests()
         assert sent.len() == 1 && sent[0].method == .Get && sent[0].url == "https://zenodo.org/records/17988559/files/siril_cat1_healpix8_xpsamp_7.dat" && sent[0].body.is_empty()
-        assert header_names(sent[0]) == ["Range", "User-Agent"] && sent[0].headers.get("Range") == Option.Some("bytes=128-255") && sent[0].headers.get("User-Agent") == Option.Some("bfits/1.2")
+        assert header_names(sent[0]) == ["Range", "User-Agent"] && sent[0].headers.get("Range") == Option.Some("bytes=128-255") && sent[0].headers.get("User-Agent") == Option.Some("bfits/1.3")
         assert sent[0].timeout == http.ClientTimeout { connect_ms: 10_000, headers_ms: 33_000, idle_ms: 33_000, total_ms: 33_000 } && sent[0].max_response_bytes == 128
     }
 }

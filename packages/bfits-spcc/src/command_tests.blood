@@ -273,7 +273,7 @@ test "cards reach the picture, but not the report or the messages" {
         }
         for name in ["OBSERVER", "DATE-OBS", "TELESCOP", "SITELAT", "SITELONG"] { assert bfits_bg.find_card(header.cards, name).is_some() }
         assert bfits_bg.card_text(header.cards, "INSTRUME") == Option.Some("Example Cam") && bfits_bg.card_number(header.cards, "EXPTIME") == Option.Some(300.0)
-        assert bfits_bg.card_text(header.cards, "PROGRAM") == Option.Some("bfits 1.2.0") && bfits_bg.card_text(header.cards, "CTYPE1") == Option.Some("RA---TAN-SIP")
+        assert bfits_bg.card_text(header.cards, "PROGRAM") == Option.Some("bfits 1.3.0") && bfits_bg.card_text(header.cards, "CTYPE1") == Option.Some("RA---TAN-SIP")
         assert after[0..header.data_at].to_str()?.contains("HISTORY spcc kr=1.")
         assert !text.contains("149.1") && !text.contains("20.7,")
         assert has_warning(report_in(text)?, "filterCardLooksNarrow")? && answer.err.contains("--narrowband hoo")
