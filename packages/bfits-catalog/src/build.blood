@@ -71,10 +71,12 @@ priv fn clear_work(work: str, parts: [Part]) needs { std.sys.Fs, std.sys.Stdio }
         remove_own("${part.path}.unfinished")
     }
     let mark = std.path.join(work, WORK_MARK)
-    if !((try std.sys.Fs.exists(mark)) is .Ok(true)) { return }
+    if !is_own_mark(mark) { return }
     remove_own(mark)
     if (try std.sys.Fs.list(work)) is .Ok(left) && left.is_empty() { remove_own(work) }
 }
+
+priv fn is_own_mark(mark: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(mark)) is .Ok(found) && found.kind is .File && found.len == 0 }
 
 priv fn remove_own(path: str) needs { std.sys.Fs, std.sys.Stdio } {
     if (try std.sys.Fs.remove(path)) is .Err(error) && !(error.kind is .NotFound) { say("$path can't be removed: ${io_reason(error.kind)}. It is safe to delete") }
