@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Expected release tag, such as v1.3.0. Empty takes the version of the build
+        description: Expected release tag, such as v1.3.1. Empty takes the version of the build
         type: string
         default: ""
       publish:
@@ -74,7 +74,7 @@ jobs:
             exit 1
           fi
           if [ -n "$TAG" ] && ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::'$TAG' is not a tag such as v1.3.0"
+            echo "::error::'$TAG' is not a tag such as v1.3.1"
             exit 1
           fi
 

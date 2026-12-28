@@ -61,7 +61,7 @@ test "a refused frame among good ones is left out by name, and a refused dark st
         for name in ["a.json", "b.json"] {
             let report = std.sys.Fs.read_text("$root/$name")?
             assert report.contains("\"negative-pixels\"") && report.contains("\"blank-pixels\"")
-            assert report.contains("\"program\":\"bfits 1.3.0\"")
+            assert report.contains("\"program\":\"bfits 1.3.1\"")
         }
         write_like_night("$root/bad/low.fits", "Light Frame", "COMMENT", -800)?
         let odd = say(["stack", "$root/bad", "--ref", night.lights[0].clone(), "--out", "$root/c.fit"])?

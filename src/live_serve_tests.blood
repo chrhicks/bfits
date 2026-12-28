@@ -166,7 +166,7 @@ test "serve and run write the same bytes, whatever the threads" {
         }
         assert std.sys.Fs.list(root)?.len() == 20
         let saved = bfits.night_sky.read("$root/r1.fits")?
-        assert saved.value("PROGRAM").starts_with("'bfits 1.3.0")
+        assert saved.value("PROGRAM").starts_with("'bfits 1.3.1")
         assert saved.value("STACKCNT") == "5"
         assert saved.value("XBINNING").starts_with("4")
         assert bfits.night_sky.number(saved.value("LIVETIME")) == 300.0

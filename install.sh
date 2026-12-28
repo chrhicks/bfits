@@ -73,7 +73,7 @@ latest_tag() {
 
 normal_tag() {
   tag=v${1#v}
-  printf '%s\n' "$tag" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+' || die "'$1' is not a version such as v1.3.0"
+  printf '%s\n' "$tag" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+' || die "'$1' is not a version such as v1.3.1"
   printf '%s\n' "$tag"
 }
 

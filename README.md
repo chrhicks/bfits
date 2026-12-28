@@ -27,7 +27,7 @@ On anything else, [build from source](#build). `BFITS_VERSION` picks a release a
 `BFITS_INSTALL_DIR` another folder:
 
 ```sh
-curl -fsSL https://bfits.dev/install.sh | BFITS_VERSION=v1.3.0 BFITS_INSTALL_DIR="$HOME/bin" sh
+curl -fsSL https://bfits.dev/install.sh | BFITS_VERSION=v1.3.1 BFITS_INSTALL_DIR="$HOME/bin" sh
 ```
 
 To install by hand, download the archive for your system and `SHA256SUMS.txt` from the
@@ -35,7 +35,7 @@ To install by hand, download the archive for your system and `SHA256SUMS.txt` fr
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS.txt   # macOS: shasum -a 256 --ignore-missing -c SHA256SUMS.txt
-tar -xzf bfits-v1.3.0-linux-x86_64.tar.gz bfits
+tar -xzf bfits-v1.3.1-linux-x86_64.tar.gz bfits
 mkdir -p ~/.local/bin && mv bfits ~/.local/bin/
 ```
 
