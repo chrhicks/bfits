@@ -41,14 +41,14 @@ jobs:
             runner: ubuntu-latest
             timeout_minutes: 20
             test_timeout_ms: "120000"
-            blood_sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+            blood_sha256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
             blood_no_relr: "1"
             elf_arch: x86-64
           - target: linux-arm64
             runner: ubuntu-24.04-arm
             timeout_minutes: 35
             test_timeout_ms: "180000"
-            blood_sha256: d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
+            blood_sha256: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
             blood_no_relr: "1"
             blood_cpu: generic
             elf_arch: ARM aarch64
@@ -56,10 +56,10 @@ jobs:
             runner: macos-15
             timeout_minutes: 35
             test_timeout_ms: "180000"
-            blood_sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+            blood_sha256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
     env:
       TARGET: ${{ matrix.target }}
-      BLOOD_VERSION: "0.0.23"
+      BLOOD_VERSION: "0.0.28"
       BLOOD_SHA256: ${{ matrix.blood_sha256 }}
       BLOOD_TEST_TIMEOUT_MS: ${{ matrix.test_timeout_ms }}
       BLOOD_NO_RELR: ${{ matrix.blood_no_relr }}
@@ -160,11 +160,11 @@ jobs:
           archive="bfits-$ARTIFACT_TAG-$TARGET.tar.gz"
           mkdir -p "$RUNNER_TEMP/package" "$RUNNER_TEMP/dist"
           install -m 0755 bfits "$RUNNER_TEMP/package/bfits"
-          install -m 0644 LICENSE README.md "$RUNNER_TEMP/package"
-          COPYFILE_DISABLE=1 tar --format=ustar -czf "$RUNNER_TEMP/dist/$archive" -C "$RUNNER_TEMP/package" bfits LICENSE README.md
+          install -m 0644 LICENSE README.md THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/package"
+          COPYFILE_DISABLE=1 tar --format=ustar -czf "$RUNNER_TEMP/dist/$archive" -C "$RUNNER_TEMP/package" bfits LICENSE README.md THIRD-PARTY-NOTICES.txt
           members=$(tar -tzf "$RUNNER_TEMP/dist/$archive")
           echo "$members"
-          [ "$members" = "$(printf 'bfits\nLICENSE\nREADME.md')" ]
+          [ "$members" = "$(printf 'bfits\nLICENSE\nREADME.md\nTHIRD-PARTY-NOTICES.txt')" ]
 
       - name: Try the installer
         run: |
