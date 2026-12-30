@@ -41,9 +41,10 @@ mkdir -p ~/.local/bin && mv bfits ~/.local/bin/
 
 ## Build
 
-To build from source you need `blood` `0.0.23`, and a network connection the first
-time: `blood pkg fetch` downloads the packages pinned in `package.lock`, `image` and
-`http` with what they need. All come from Blood's own repository.
+To build from source you need `blood` `0.0.28`, and a network connection the first
+time: `blood pkg fetch` downloads the packages pinned in `package.lock`, `image`,
+`http` and `tls.awslc` with what they need, from Blood's own repository. `tls.awslc`
+also brings a prebuilt AWS-LC archive with a pinned checksum from `anoma.ly`.
 
 ```sh
 # Download the packages that aren't in this repository
@@ -336,10 +337,11 @@ bfits catalog verify gaia-xp
 ## Network
 
 Only `spcc`, when it has no star spectra for a field yet, and `catalog build` use the
-network. Both use the `http` and `tls` packages of Blood:
+network. Both use Blood's `http` package, with TLS from [AWS-LC](https://github.com/aws/aws-lc)
+through Blood's `tls.awslc`:
 
 - Only `https` addresses are asked. Certificates are checked against the certificate authorities that your system trusts, and redirects are not followed.
-- Blood is still pre-alpha, and so is its TLS. `bfits` uses it for public star data only and never sends a password, a key or anything about your pictures beyond the sky tiles they lie in.
+- AWS-LC is built into the binary, so no OpenSSL is needed. Blood is still pre-alpha, and its bindings to AWS-LC are unaudited. `bfits` uses it for public star data only and never sends a password, a key or anything about your pictures beyond the sky tiles they lie in.
 - What arrives is checked again. `catalog build` compares every file with ESA's MD5 list, which comes from the same server. A mirror's files must match the checksums in its own index. GAVO and Zenodo publish none for what `spcc` asks, so their replies are checked for form, size and complete rows.
 - Servers must speak TLS 1.3. ESA, GAVO and Zenodo do. A server of your own for `--gaia-mirror` or `--address` also needs a public address: those of a home network are refused.
 
@@ -403,18 +405,20 @@ bfits stack lights/ --out stack.fit \
 
 ## Workspace
 
-The repository is a six-package Blood workspace (`workspace.blood`) with no
-dependencies beyond Blood's standard library, its `image` and `http` packages and
-on Linux `mallopt` from glibc, which keeps `stack` within `--max-mem`. No command needs
-another program:
+The repository is a seven-package Blood workspace (`workspace.blood`) with no
+dependencies beyond Blood's standard library, its `image`, `http` and `tls.awslc`
+packages (the last one links AWS-LC) and on Linux `mallopt` from glibc, which keeps
+`stack` within `--max-mem`. No command needs another program:
 
 - `src/` — root `bfits` package (`analyze`, `preview`, `batch`, `stack`, `livestack`, CLI dispatch, FITS I/O, calibration, registration, warping, Winsorized clipping, and tests).
 - `packages/bfits-fits/` — `bfits_fits` FITS container library (multi-extension files, tile decompression, row reads, overscan trimming), used by every package that reads pictures.
-- `packages/bfits-bg/` — standalone `bfits_bg` library and CLI package wired into `bfits background` (`bfits_bg.run_background`), usable independently inside any Blood workspace.
+- `packages/bfits-bg/` — standalone `bfits_bg` library wired into `bfits background` (`bfits_bg.run_background`), usable independently inside any Blood workspace.
 - `packages/bfits-solve/` — standalone `bfits_solve` plate solver, wired into `bfits solve` (`bfits_solve.run_solve`).
 - `packages/bfits-spcc/` — standalone `bfits_spcc` colour calibration, wired into `bfits spcc` (`bfits_spcc.run_spcc`).
 - `packages/bfits-catalog/` — standalone `bfits_catalog` star catalogue builder and checker, wired into `bfits catalog` (`bfits_catalog.run_catalog`).
+- `packages/bfits-tools/` — the last four as programs of their own, such as `blood build --release bfits_tools.solve.main -o bfits-solve`.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The binaries contain AWS-LC, under the licences in
+[THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).

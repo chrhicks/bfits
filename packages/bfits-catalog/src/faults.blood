@@ -17,6 +17,7 @@ pub fn io_reason(kind: std.sys.IoKind) -> str {
     match kind {
         .NotFound => "no such file or folder",
         .Denied => "permission denied",
+        .NotPermitted => "the operation is not permitted",
         .Exists => "it already exists",
         .NotDir => "a part of the path is not a folder",
         .IsDir => "it is a folder",

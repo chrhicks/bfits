@@ -1,0 +1,8 @@
+namespace bfits_tools.spcc
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    try {
+        let options = cli.parse<bfits_spcc.Spcc>(std.os.args())?
+        provide { std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.Client.Live } { bfits_spcc.run_spcc(options) }
+    } catch { u => cli.report(u) }
+}

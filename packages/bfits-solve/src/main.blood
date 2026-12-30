@@ -1,8 +1,0 @@
-namespace bfits_solve
-
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
-    try {
-        let options = cli.parse<Solve>(std.os.args())?
-        provide { std.tasks.PoolTasks } { run_solve(options) }
-    } catch { u => cli.report(u) }
-}
