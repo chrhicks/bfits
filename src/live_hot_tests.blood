@@ -2,15 +2,15 @@ namespace bfits.live_hot_tests
 
 const WIDTH: u64 = 330
 const HEIGHT: u64 = 262
-const RULE: bfits.live_hot.Rule = bfits.live_hot.Rule { sigmas: 5.0, beside: 0.05, beside_sigmas: 3.0 }
+const RULE: bfits_core.live_hot.Rule = bfits_core.live_hot.Rule { sigmas: 5.0, beside: 0.05, beside_sigmas: 3.0 }
 
-priv fn found(levels: Vec<f64>, cards: Vec<str>, threads: u64) -> bfits.plane.Mask needs { std.tasks.Tasks } fails { bfits.fits.Refusal } {
+priv fn found(levels: Vec<f64>, cards: Vec<str>, threads: u64) -> bfits_core.plane.Mask needs { std.tasks.Tasks } fails { bfits_core.fits.Refusal } {
     let raw = [std.f64.clamp(level, 0.0, 65535.0).to_u16() for level in levels]
     let file = bfits.scene.file(bfits.scene.standard(WIDTH, HEIGHT, cards), raw, true)
-    let .Some(shot) = bfits.sets.look_at("light.fits", file, bfits.source.Reading {}).shot else { fail bfits.fits.Refusal.NotFits }
-    let tiles = bfits.normal.tiles_by(.Clipped, file, shot.header, bfits.live_session.uncalibrated(), .None, threads)
-    let mask = bfits.plane.Mask.new(WIDTH, HEIGHT)
-    bfits.live_hot.find(file, shot.header, tiles, RULE, threads, mut mask)
+    let .Some(shot) = bfits_core.shot.look_at("light.fits", file, bfits_core.source.Reading {}).shot else { fail bfits_core.fits.Refusal.NotFits }
+    let tiles = bfits_core.normal.tiles_by(.Clipped, file, shot.header, bfits_core.cal.uncalibrated(), .None, threads)
+    let mask = bfits_core.plane.Mask.new(WIDTH, HEIGHT)
+    bfits_core.live_hot.find(file, shot.header, tiles, RULE, threads, mut mask)
     mask
 }
 

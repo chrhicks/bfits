@@ -1,11 +1,11 @@
-namespace bfits.fits
+namespace bfits_core.fits
 
 pub fn parse(file: [u8]) -> Header fails { Refusal } { plain(file)?.of_light(file)? }
 
 fn parse_calibration(file: [u8]) -> Header fails { Refusal } { plain(file)?.of_calibration(file)? }
 
 fn plain(file: [u8]) -> Header fails { Refusal } {
-    let picture = bfits.source.picture(file, bfits_fits.Ask {})?
+    let picture = bfits_core.source.picture(file, bfits_fits.Ask {})?
     outline(picture.head, picture.pixels_at(), file.len())?
 }
 
@@ -70,7 +70,7 @@ test "a plain header" {
     assert header.sensor == .Bayer([.Red, .Green, .Green, .Blue])
     assert header.bottom_up
     assert header.light
-    assert bfits.report.number(header.arcsec_per_pixel ?? 0.0, 3) == "1.939"
+    assert bfits_core.number.trimmed(header.arcsec_per_pixel ?? 0.0, 3) == "1.939"
 }
 
 test "a header longer than one block" {

@@ -1,0 +1,18 @@
+namespace bfits_core.names
+
+pub fn file_name(path: str) -> str {
+    let plain = without_trailing_slashes(path)
+    let from: u64 = 0
+    for i in 0..plain.len() {
+        if plain.byte(i) == '/' { from = i + 1 }
+    }
+    let name: view str = plain[from..plain.len()]
+    name.to_owned()
+}
+
+pub fn without_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let kept: view str = path[0..end]
+    kept.to_owned()
+}

@@ -64,7 +64,7 @@ test "a whole night becomes one clean picture, whatever the threads and memory" 
             let pose = POSES[k]
             let frame = found.frames[k]
             let h = frame.homography ?? []
-            let map = bfits.align.Homography.new(WIDTH, HEIGHT, [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]])
+            let map = bfits_core.align.Homography.new(WIDTH, HEIGHT, [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]])
             let truth = bfits.night_sky.turned(pose[0], pose[1], pose[2])
             let sum: f64 = 0.0
             for i in 0u64..100 {

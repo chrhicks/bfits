@@ -1,0 +1,173 @@
+namespace bfits_core.strips
+
+pub const TILE_WIDTH: u64 = 256
+
+pub struct Frame {
+    pub header: bfits_core.fits.Header
+    pub dark: Option<u64>
+    pub map: bfits_core.align.Homography
+    pub blend: bfits_core.normal.Blend
+}
+
+pub struct Plan {
+    pub frames: Vec<Frame>
+    pub header: bfits_core.fits.Header
+    pub limits: bfits_core.winsor.Limits
+    pub tile_rows: u64
+    pub threads: u64
+}
+
+pub struct Stack {
+    pub planes: Vec<bfits_core.plane.Plane>
+    pub uncovered: bfits_core.plane.Mask
+    pub tallies: Vec<bfits_core.winsor.Tally>
+    pub drawn: Vec<u64>
+    pub coverage: Vec<u64>
+    pub work: Work
+}
+
+@derive(Copy)
+pub struct Work {
+    pub calibrate: u64
+    pub debayer: u64
+    pub warp: u64
+    pub combine: u64
+}
+
+pub struct Strip {
+    pub values: Vec<Vec<f32>>
+    pub uncovered: bfits_core.plane.Mask
+    pub tallies: Vec<bfits_core.winsor.Tally>
+    pub drawn: Vec<u64>
+    pub coverage: Vec<u64>
+    pub work: Work
+}
+
+pub struct Bench {
+    pub patch: bfits_core.cal.Patch
+    colours: bfits_core.debayer.Colours
+}
+
+pub fn Bench.new() -> Bench { Bench { patch: bfits_core.cal.Patch.new(), colours: bfits_core.debayer.Colours.new() } }
+
+pub fn Plan.weights(plan: Plan) -> Vec<Vec<f32>> { [[frame.blend.weight[colour].to_f32() for frame in plan.frames] for colour in 0..bfits_core.cal.colours(plan.header.sensor)] }
+
+priv fn Work.none() -> Work { Work { calibrate: 0, debayer: 0, warp: 0, combine: 0 } }
+
+pub fn Stack.new(plan: Plan) -> Stack {
+    let colours = bfits_core.cal.colours(plan.header.sensor)
+    let frames = plan.frames.len()
+    Stack {
+        planes: [bfits_core.plane.Plane { width: plan.header.width, height: plan.header.height, parts: [] } for _ in 0..colours],
+        uncovered: bfits_core.plane.Mask { words: (plan.header.width - 1) / 64 + 1, bits: [] },
+        tallies: [bfits_core.winsor.Tally.new(frames) for _ in 0..colours],
+        drawn: Vec.filled<u64>(frames, 0),
+        coverage: Vec.filled<u64>(frames + 1, 0),
+        work: Work.none(),
+    }
+}
+
+pub fn Stack.take(mut stack: Stack, move strip: Strip) {
+    let colour: u64 = 0
+    for values in move strip.values {
+        stack.planes[colour].parts.push(values)
+        stack.tallies[colour].add(strip.tallies[colour])
+        colour += 1
+    }
+    for word in strip.uncovered.bits { stack.uncovered.bits.push(word) }
+    for i in 0..stack.drawn.len() { stack.drawn[i] += strip.drawn[i] }
+    for i in 0..stack.coverage.len() { stack.coverage[i] += strip.coverage[i] }
+    stack.work.calibrate += strip.work.calibrate
+    stack.work.debayer += strip.work.debayer
+    stack.work.warp += strip.work.warp
+    stack.work.combine += strip.work.combine
+}
+
+pub fn Strip.new(plan: Plan, index: u64) -> Strip {
+    let width = plan.header.width
+    let rows = bfits_core.plane.part_rows(plan.header.height, index)
+    let frames = plan.frames.len()
+    let colours = bfits_core.cal.colours(plan.header.sensor)
+    Strip {
+        values: [Vec.filled<f32>(rows * width, 0.0) for _ in 0..colours],
+        uncovered: bfits_core.plane.Mask.new(width, rows),
+        tallies: [bfits_core.winsor.Tally.new(frames) for _ in 0..colours],
+        drawn: Vec.filled<u64>(frames, 0),
+        coverage: Vec.filled<u64>(frames + 1, 0),
+        work: Work.none(),
+    }
+}
+
+pub fn Strip.of(plan: Plan, weights: Vec<Vec<f32>>, index: u64, load: (u64, bfits_core.cal.Area, mut bfits_core.cal.Patch) -> () fails E) -> Strip fails E {
+    let strip = Strip.new(plan, index)
+    let bench = Bench.new()
+    let frames = plan.frames.len()
+    let stacks = [Vec.filled<f32>(TILE_WIDTH * plan.tile_rows * frames, bfits_core.winsor.ABSENT) for _ in weights]
+    let clipper = bfits_core.winsor.Clipper.new(frames, plan.limits)
+    let width = plan.header.width
+    let first = index * bfits_core.plane.PART_ROWS
+    let end = first + bfits_core.plane.part_rows(plan.header.height, index)
+    let top = first
+    while top < end {
+        let left: u64 = 0
+        while left < width {
+            let tile = bfits_core.warp.Tile { left, top, right: std.num.min(left + TILE_WIDTH, width), bottom: std.num.min(top + plan.tile_rows, end) }
+            for stack in mut stacks { std.slice.fill(mut stack, bfits_core.winsor.ABSENT) }
+            for i in 0..frames {
+                let frame = plan.frames[i]
+                if bfits_core.warp.source_area(frame.map, tile, frame.header.width, frame.header.height) is .Some(area) {
+                    let start = std.perf.now_ns()
+                    load(i, area, mut bench.patch)?
+                    strip.work.calibrate += std.perf.now_ns() - start
+                    strip.drawn[i] += bench.draw(frame, tile, bfits_core.warp.Slot { frame: i, frames }, mut stacks, mut strip.work)
+                }
+            }
+            let since = std.perf.now_ns()
+            strip.combine(mut clipper, stacks, weights, tile, first)
+            strip.work.combine += std.perf.now_ns() - since
+            left += TILE_WIDTH
+        }
+        top += plan.tile_rows
+    }
+    strip
+}
+
+pub fn Bench.draw(mut bench: Bench, frame: Frame, tile: bfits_core.warp.Tile, slot: bfits_core.warp.Slot, mut stacks: Vec<Vec<f32>>, mut work: Work) -> u64 {
+    let area = bench.patch.area
+    let start = std.perf.now_ns()
+    bench.colours.fill(bench.patch, frame.header.sensor)
+    let coloured = std.perf.now_ns()
+    let source = bfits_core.warp.Source { map: frame.map.clone(), area, width: frame.header.width, height: frame.header.height, gain: narrow(frame.blend.gain), add: narrow(frame.blend.add) }
+    let drawn = bfits_core.warp.draw(bench.colours, source, tile, slot, mut stacks)
+    if bench.patch.has_unknown() {
+        let veil = bfits_core.warp.Veil.over(bench.patch.gaps, area, if frame.header.sensor == .Mono { 0 } else { bfits_core.debayer.REACH })
+        drawn -= veil.draw(frame.map, tile, slot, bfits_core.warp.Span { first: 0, end: stacks.len() }, mut stacks)
+    }
+    work.debayer += coloured - start
+    work.warp += std.perf.now_ns() - coloured
+    drawn
+}
+
+priv fn narrow(values: [f64; 3]) -> [f32; 3] { [values[0].to_f32(), values[1].to_f32(), values[2].to_f32()] }
+
+pub fn Strip.combine(mut strip: Strip, mut clipper: bfits_core.winsor.Clipper, stacks: Vec<Vec<f32>>, weights: Vec<Vec<f32>>, tile: bfits_core.warp.Tile, first: u64) {
+    let size = weights[0].len() * bfits_core.winsor.LANES
+    let width = strip.values[0].len() / (strip.uncovered.bits.len() / strip.uncovered.words)
+    for block in 0..tile.blocks() {
+        let x = tile.left + block % tile.blocks_across() * bfits_core.winsor.LANES
+        let y = tile.top - first + block / tile.blocks_across()
+        let here = std.num.min(bfits_core.winsor.LANES, tile.right - x)
+        let least: [u32; 16] = [0xffffffff; 16]
+        for colour in 0..weights.len() {
+            let combined = clipper.combine(stacks[colour][block * size..(block + 1) * size], weights[colour], mut strip.tallies[colour])
+            for lane in 0..here {
+                strip.values[colour][y * width + x + lane] = combined.values[lane]
+                least[lane] = std.num.min(least[lane], combined.present[lane])
+            }
+        }
+        for lane in 0..here {
+            strip.coverage[least[lane].to_u64()] += 1
+            if least[lane] == 0 { strip.uncovered.set(x + lane, y) }
+        }
+    }
+}

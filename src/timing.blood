@@ -39,4 +39,4 @@ pub fn Watch.write(watch: Watch, mut w: std.json.Writer) fails { std.json.Bad } 
     w.end_object()
 }
 
-pub fn milliseconds(nanoseconds: u64) -> str { bfits.report.number(nanoseconds.to_f64() / 1.0e6, 3) }
+pub fn milliseconds(nanoseconds: u64) -> str { bfits_core.number.trimmed(nanoseconds.to_f64() / 1.0e6, 3) }

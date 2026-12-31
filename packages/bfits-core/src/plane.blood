@@ -1,0 +1,175 @@
+namespace bfits_core.plane
+
+pub const PART_ROWS: u64 = 64
+pub const EVERY_SITE: u64 = 15
+const HALF_KEYS: u64 = 65536
+const WORD: u64 = 64
+
+pub struct Plane {
+    pub width: u64
+    pub height: u64
+    pub parts: Vec<Vec<f32>>
+}
+
+pub fn part_count(height: u64) -> u64 { (height - 1) / PART_ROWS + 1 }
+
+pub fn part_rows(height: u64, part: u64) -> u64 { std.num.min(PART_ROWS, height - part * PART_ROWS) }
+
+@inline
+pub fn Plane.row(plane: Plane, y: u64) -> [f32] from { plane } {
+    let at = y % PART_ROWS * plane.width
+    plane.parts[y / PART_ROWS].view_of()[at..at + plane.width]
+}
+
+pub fn Plane.bytes(plane: Plane) -> u64 { plane.width * plane.height * 4 }
+
+pub struct Mask {
+    pub words: u64
+    pub bits: Vec<u64>
+}
+
+pub fn Mask.new(width: u64, height: u64) -> Mask {
+    let words = (width - 1) / WORD + 1
+    Mask { words, bits: Vec.filled<u64>(words * height, 0) }
+}
+
+@inline
+pub fn Mask.has(mask: Mask, x: u64, y: u64) -> bool { mask.bits[y * mask.words + x / WORD] >> (x % WORD) & 1 == 1 }
+
+pub fn Mask.set(mut mask: Mask, x: u64, y: u64) {
+    let at = y * mask.words + x / WORD
+    mask.bits[at] = mask.bits[at] | 1 << (x % WORD)
+}
+
+pub fn Mask.count(mask: Mask) -> u64 {
+    let total: u64 = 0
+    for word in mask.bits { total += word.popcount() }
+    total
+}
+
+pub fn Mask.add(mut mask: Mask, other: Mask) {
+    for i in 0..mask.bits.len() { mask.bits[i] = mask.bits[i] | other.bits[i] }
+}
+
+@derive(Copy)
+pub struct Pick {
+    pub sites: u64
+    pub about: Option<f32>
+}
+
+@derive(Copy)
+enum Round { High, Low { high: u32 } }
+
+@inline
+priv fn key(value: f32) -> u32 {
+    let bits = value.to_bits()
+    if bits >> 31 == 1 { ~bits } else { bits | 0x80000000 }
+}
+
+priv fn unkey(key: u32) -> f32 { std.f32.from_bits(if key >> 31 == 1 { key & 0x7fffffff } else { ~key }) }
+
+@overflow(wrap)
+priv fn tally(row: [f32], from: u64, step: u64, about: Option<f32>, round: Round, mut hist: [u32]) {
+    let centre = about ?? 0.0
+    let away = about.is_some()
+    let x = from
+    match round {
+        .High => {
+            while x < row.len() {
+                let value = if away { (row[x] - centre).abs() } else { row[x] }
+                hist[(key(value) >> 16).to_u64()] += 1
+                x += step
+            }
+        }
+        .Low(high) => {
+            while x < row.len() {
+                let value = if away { (row[x] - centre).abs() } else { row[x] }
+                let whole = key(value)
+                if whole >> 16 == high { hist[(whole & 0xffff).to_u64()] += 1 }
+                x += step
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn tally_unmasked(row: [f32], hidden: [u64], about: Option<f32>, round: Round, mut hist: [u32]) {
+    for x in 0..row.len() {
+        if hidden[x / WORD] >> (x % WORD) & 1 == 0 {
+            let whole = key(if about is .Some(centre) { (row[x] - centre).abs() } else { row[x] })
+            match round {
+                .High => { hist[(whole >> 16).to_u64()] += 1 }
+                .Low(high) => {
+                    if whole >> 16 == high { hist[(whole & 0xffff).to_u64()] += 1 }
+                }
+            }
+        }
+    }
+}
+
+priv fn count(plane: Plane, hidden: Mask, pick: Pick, round: Round, threads: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let pieces = std.num.min(threads, plane.parts.len())
+    let counted = std.tasks.for_n_bounded(pieces, pieces) { piece =>
+        let hist = Vec.filled<u32>(HALF_KEYS, 0)
+        for y in plane.height * piece / pieces..plane.height * (piece + 1) / pieces {
+            let row = plane.row(y)
+            let first = pick.sites >> (y % 2 * 2) & 3
+            if !hidden.bits.is_empty() {
+                tally_unmasked(row, hidden.bits[y * hidden.words..(y + 1) * hidden.words], pick.about, round, mut hist)
+            } else if first == 3 {
+                tally(row, 0, 1, pick.about, round, mut hist)
+            } else if first != 0 {
+                tally(row, first >> 1, 2, pick.about, round, mut hist)
+            }
+        }
+        hist
+    }
+    let total = Vec.filled<u32>(HALF_KEYS, 0)
+    for one in counted { bfits_core.kernel.add_into(one, mut total) }
+    total
+}
+
+@derive(Copy)
+struct Place { bin: u64, before: u64 }
+
+priv fn place(hist: [u32], rank: u64) -> Place {
+    let seen: u64 = 0
+    for bin in 0..hist.len() {
+        let here = hist[bin].to_u64()
+        if seen + here > rank { return Place { bin, before: seen } }
+        seen += here
+    }
+    Place { bin: hist.len() - 1, before: seen }
+}
+
+pub fn Plane.median(plane: Plane, hidden: Mask, pick: Pick, threads: u64) -> Option<f64> needs { std.tasks.Tasks } {
+    let highs = count(plane, hidden, pick, .High, threads)
+    let n = bfits_core.levels.count(highs)
+    if n == 0 { return .None }
+    let lower = place(highs, (n - 1) / 2)
+    let upper = place(highs, n / 2)
+    let lows = count(plane, hidden, pick, .Low(lower.bin.to_u32()), threads)
+    let a = place(lows, (n - 1) / 2 - lower.before).bin
+    let b = if upper.bin == lower.bin {
+        place(lows, n / 2 - upper.before).bin
+    } else {
+        place(count(plane, hidden, pick, .Low(upper.bin.to_u32()), threads), n / 2 - upper.before).bin
+    }
+    let first = unkey((lower.bin << 16 | a).to_u32()).to_f64()
+    let second = unkey((upper.bin << 16 | b).to_u32()).to_f64()
+    .Some((first + second) / 2.0)
+}
+
+@derive(Copy)
+pub struct Level {
+    pub median: f64
+    pub sigma: f64
+}
+
+pub fn Plane.level(plane: Plane, hidden: Mask, sites: u64, threads: u64) -> Level needs { std.tasks.Tasks } {
+    let median = plane.median(hidden, Pick { sites, about: .None }, threads) ?? 0.0
+    let away = plane.median(hidden, Pick { sites, about: .Some(median.to_f32()) }, threads) ?? 0.0
+    Level { median, sigma: bfits_core.levels.SIGMA_PER_MAD * away }
+}
+
+pub fn nothing_hidden() -> Mask { Mask { words: 0, bits: [] } }

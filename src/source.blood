@@ -1,103 +1,13 @@
 namespace bfits.source
 
-const ROWS_AT_ONCE: u64 = 96
-
-pub struct Reading {
-    pub ask: bfits_fits.Ask = bfits_fits.Ask {}
-    pub threads: u64 = 8
-    pub is_outline: bool = false
-    pub most_bytes: u64 = std.u64.MAX
-}
-
-pub fn Reading.outlined(reading: Reading) -> Reading { Reading { is_outline: true, ..reading.clone() } }
-
-pub struct Packing {
-    pub ask: bfits_fits.Ask
-    pub room: bfits_fits.Room
-    pub lane_bytes: u64
-}
-
-pub struct Packed {
-    pub picture: bfits_fits.Picture
-    pub restarts: Option<bfits_fits.Restarts>
-}
-
-@derive(Copy, Eq)
-pub enum Purpose { Light, Calibration }
-
-pub struct Body {
-    pub header: bfits.fits.Header
-    pub unpacked: Vec<u8>
-}
-
-pub fn picture(file: [u8], ask: bfits_fits.Ask) -> bfits_fits.Picture fails { bfits.fits.Refusal } {
-    bfits_fits.open_picture(file, ask) catch { bfits_fits.Fault { reason } => {
-        bfits.fits.check_start(file)?
-        fail bfits.fits.Refusal.Container(reason)
-    } }
-}
-
-pub fn unpacked(file: [u8], picture: bfits_fits.Picture, threads: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { bfits.fits.Refusal } {
-    if picture.is_in_place() { return [] }
-    picture.unpacked(file, threads) catch { bfits_fits.Fault { reason } => fail bfits.fits.Refusal.Container(reason) }
-}
-
-pub fn outline(file: [u8], picture: bfits_fits.Picture) -> bfits.fits.Header fails { bfits.fits.Refusal } { bfits.fits.outline(picture.head, picture.pixels_at(), picture.pixels_len(file))? }
-
-pub fn seen(file: [u8], picture: bfits_fits.Picture, purpose: Purpose, reading: Reading) -> bfits.fits.Header needs { std.tasks.Tasks } fails { bfits.fits.Refusal } {
-    let header = outline(file, picture)?
-    if !header.needs_look() || reading.is_outline { return header }
-    if picture.is_in_place() { return if purpose == .Light { header.of_light(file)? } else { header.of_calibration(file)? } }
-    let room = picture.room(file, ROWS_AT_ONCE)
-    let left = reading.most_bytes - std.num.min(reading.most_bytes, room.coded)
-    let workers = std.num.clamp(left / (room.band + room.scratch + picture.row_bytes()), 1, reading.threads)
-    let rows = picture.rows_per_piece(workers)
-    let parts = std.tasks.for_n_bounded((header.height - 1) / rows + 1, workers) { i => try part_extent(file, picture, header, i * rows, std.num.min((i + 1) * rows, header.height)) }
-    let whole = bfits.fits.Extent.empty()
-    for part in parts {
-        match part {
-            .Ok(found) => whole = whole.with(found),
-            .Err(fault) => fail bfits.fits.Refusal.Container(fault.reason.clone()),
-        }
-    }
-    if purpose == .Light { header.as_light(whole)? } else { header.as_calibration(whole)? }
-}
-
-priv fn part_extent(file: [u8], picture: bfits_fits.Picture, header: bfits.fits.Header, from: u64, end: u64) -> bfits.fits.Extent fails { bfits_fits.Fault } {
-    let reader = bfits_fits.RowReader.new()
-    let scratch = bfits_fits.Scratch.new()
-    let line = Vec.filled<u8>(picture.row_bytes(), 0)
-    let found = bfits.fits.Extent.empty()
-    for row in from..end {
-        reader.read(file, picture, .None, 0, row, 0, mut scratch, mut line)?
-        found = found.with(header.extent(line))
-    }
-    found
-}
-
-pub fn body(file: [u8], picture: bfits_fits.Picture, purpose: Purpose, threads: u64) -> Body needs { std.tasks.Tasks } fails { bfits.fits.Refusal } {
-    let header = outline(file, picture)?
-    let unpacked = unpacked(file, picture, threads)?
-    if !header.needs_look() { return Body { header, unpacked } }
-    let data = if picture.is_in_place() { file } else { unpacked.view_of() }
-    let seen = if purpose == .Light { header.of_light(data)? } else { header.of_calibration(data)? }
-    Body { header: seen, unpacked }
-}
-
-pub fn packing(file: [u8], picture: bfits_fits.Picture, ask: bfits_fits.Ask) -> Option<Packing> {
-    if picture.is_in_place() { return .None }
-    let room = picture.room(file, ROWS_AT_ONCE)
-    .Some(Packing { ask: ask.clone(), room, lane_bytes: room.band + room.coded_near + picture.row_bytes() })
-}
-
-pub fn unpacked_again(path: str, packing: Option<Packing>, threads: u64) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, bfits_fits.Fault } {
+pub fn unpacked_again(path: str, packing: Option<bfits_core.source.Packing>, threads: u64) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, bfits_fits.Fault } {
     let .Some(how) = packing else { return [] }
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     defer std.ReadMap.close(move map)?
     bfits_fits.open_picture(map.view_of(), how.ask)?.unpacked(map.view_of(), threads)?
 }
 
-pub fn reopened(path: str, packing: Option<Packing>, has_restarts: bool, threads: u64) -> Option<Packed> needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.sets.Broken } {
+pub fn reopened(path: str, packing: Option<bfits_core.source.Packing>, has_restarts: bool, threads: u64) -> Option<bfits_core.source.Packed> needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.sets.Broken } {
     let .Some(how) = packing else { return .None }
     try { .Some(opened(path, how.ask, has_restarts, threads)?) } catch {
         std.sys.IoError { kind, .. } => fail bfits.sets.Broken { reason: "cannot read $path: $kind" }
@@ -106,30 +16,10 @@ pub fn reopened(path: str, packing: Option<Packing>, has_restarts: bool, threads
     }
 }
 
-priv fn opened(path: str, ask: bfits_fits.Ask, has_restarts: bool, threads: u64) -> Packed needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, bfits_fits.Fault } {
+priv fn opened(path: str, ask: bfits_fits.Ask, has_restarts: bool, threads: u64) -> bfits_core.source.Packed needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, bfits_fits.Fault } {
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     defer std.ReadMap.close(move map)?
     let picture = bfits_fits.open_picture(map.view_of(), ask)?
     let restarts: Option<bfits_fits.Restarts> = if has_restarts { picture.restarts(map.view_of(), threads)? } else { .None }
-    Packed { picture, restarts }
-}
-
-pub struct Lane {
-    reader: bfits_fits.RowReader
-    bytes: Vec<u8>
-}
-
-pub fn Lane.new() -> Lane { Lane { reader: bfits_fits.RowReader.new(), bytes: [] } }
-
-pub fn Lane.row(mut lane: Lane, file: [u8], packed: Packed, from: u64, end: u64, y: u64, mut scratch: bfits_fits.Scratch) -> [u8] from { lane } fails { bfits_fits.Fault } {
-    let length = (end - from) * packed.picture.sample_bytes
-    if lane.bytes.len() < length { lane.bytes = Vec.filled<u8>(length, 0) }
-    lane.reader.read(file, packed.picture, packed.restarts, 0, y, from, mut scratch, mut lane.bytes.slice_mut(0, length))?
-    lane.bytes[..length]
-}
-
-pub fn add_notes(mut notes: Vec<str>, found: Vec<str>) {
-    for note in found {
-        if !notes.contains(note) { notes.push(note.clone()) }
-    }
+    bfits_core.source.Packed { picture, restarts }
 }

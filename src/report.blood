@@ -1,7 +1,7 @@
 namespace bfits.report
 
 pub struct Stats {
-    pub catalogue: Option<bfits.stars.Catalogue>
+    pub catalogue: Option<bfits_core.stars.Catalogue>
     pub arcsec_per_pixel: Option<f64>
     pub sky: u64
     pub noise: f64
@@ -16,17 +16,9 @@ pub struct Fine {
     pub decimals: u8
 }
 
-pub fn number(x: f64, decimals: u8) -> str {
-    let scale: f64 = 1.0
-    for _ in 0..decimals { scale *= 10.0 }
-    let out: str = ""
-    std.text.push_f64_trimmed(mut out, (x * scale + 0.5).floor() / scale, decimals)
-    out
-}
-
 priv fn field_number(mut w: std.json.Writer, name: str, value: Option<f64>, decimals: u8) fails { std.json.Bad } {
     match value {
-        .Some(x) => w.field_raw(name, number(x, decimals))?,
+        .Some(x) => w.field_raw(name, bfits_core.number.trimmed(x, decimals))?,
         .None => w.field_null(name),
     }
 }
@@ -52,12 +44,12 @@ pub fn json(stats: Stats, list_stars: bool, notes: Vec<str> = []) -> str fails {
     }
     match stats.fine {
         .Some(fine) => {
-            w.field_raw("sky", number(fine.sky, fine.decimals))?
-            w.field_raw("noise", number(fine.noise, fine.decimals))?
+            w.field_raw("sky", bfits_core.number.trimmed(fine.sky, fine.decimals))?
+            w.field_raw("noise", bfits_core.number.trimmed(fine.noise, fine.decimals))?
         }
         .None => {
             w.field_u64("sky", stats.sky)
-            w.field_raw("noise", number(stats.noise, 1))?
+            w.field_raw("noise", bfits_core.number.trimmed(stats.noise, 1))?
         }
     }
     if !notes.is_empty() {
@@ -76,17 +68,17 @@ pub fn json(stats: Stats, list_stars: bool, notes: Vec<str> = []) -> str fails {
     std.json.Writer.finish(move w)
 }
 
-priv fn star_list(mut w: std.json.Writer, found: bfits.stars.Catalogue, fine: Option<Fine>) fails { std.json.Bad } {
+priv fn star_list(mut w: std.json.Writer, found: bfits_core.stars.Catalogue, fine: Option<Fine>) fails { std.json.Bad } {
     let stars = found.stars.view_of()
     w.key("starList")
     w.begin_array()
     for i in found.order {
         w.begin_object()
-        w.field_raw("x", number(stars.x[i], 2))?
-        w.field_raw("y", number(stars.y[i], 2))?
-        w.field_raw("flux", if fine is .Some(own) { number(stars.flux[i] / own.unit, own.decimals) } else { number(stars.flux[i], 0) })?
-        w.field_raw("snr", number(stars.snr[i], 1))?
-        w.field_raw("hfd", number(stars.hfd[i], 2))?
+        w.field_raw("x", bfits_core.number.trimmed(stars.x[i], 2))?
+        w.field_raw("y", bfits_core.number.trimmed(stars.y[i], 2))?
+        w.field_raw("flux", if fine is .Some(own) { bfits_core.number.trimmed(stars.flux[i] / own.unit, own.decimals) } else { bfits_core.number.trimmed(stars.flux[i], 0) })?
+        w.field_raw("snr", bfits_core.number.trimmed(stars.snr[i], 1))?
+        w.field_raw("hfd", bfits_core.number.trimmed(stars.hfd[i], 2))?
         field_number(mut w, "elongation", stars.elongation[i], 2)?
         w.end_object()
     }

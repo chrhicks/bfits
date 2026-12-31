@@ -1,0 +1,79 @@
+namespace bfits_core.levels
+
+pub const SIGMA_PER_MAD: f64 = 1.4826
+const FULL_SCALE: f64 = 65535.0
+
+@derive(Copy, Eq)
+pub enum Middle { Lower, Upper }
+
+@derive(Copy)
+pub struct Spread {
+    pub median: u64
+    pub mad: u64
+}
+
+pub fn count(hist: [u32]) -> u64 {
+    let total: u64 = 0
+    for n in hist { total += n.to_u64() }
+    total
+}
+
+priv fn middle_index(n: u64, middle: Middle) -> u64 {
+    match middle {
+        .Lower => (n - 1) / 2,
+        .Upper => n / 2,
+    }
+}
+
+pub fn median(hist: [u32], middle: Middle) -> u64 {
+    let wanted = middle_index(count(hist), middle)
+    let seen: u64 = 0
+    for level in 0..hist.len() {
+        seen += hist[level].to_u64()
+        if seen > wanted { return level }
+    }
+    hist.len() - 1
+}
+
+pub fn spread(hist: [u32], middle: Middle) -> Spread {
+    let wanted = middle_index(count(hist), middle)
+    let centre = median(hist, middle)
+    let seen = hist[centre].to_u64()
+    let mad: u64 = 0
+    while seen <= wanted {
+        mad += 1
+        if mad <= centre { seen += hist[centre - mad].to_u64() }
+        if centre + mad < hist.len() { seen += hist[centre + mad].to_u64() }
+    }
+    Spread { median: centre, mad }
+}
+
+pub fn site_noise(sites: [u32]) -> f64 {
+    let mads: Vec<u64> = []
+    for site in 0..4 {
+        mads.push(spread(sites[site * bfits_core.kernel.LEVELS..(site + 1) * bfits_core.kernel.LEVELS], .Upper).mad)
+    }
+    mads.sort()
+    SIGMA_PER_MAD * (mads[1] + mads[2]).to_f64() / 2.0
+}
+
+pub fn mono_noise(all: [u32]) -> f64 { SIGMA_PER_MAD * spread(all, .Upper).mad.to_f64() }
+
+pub fn midtones(x: f64, m: f64) -> f64 { (m - 1.0) * x / ((2.0 * m - 1.0) * x - m) }
+
+pub fn curve(hist: [u32], black_sigmas: f64, target: f64) -> Vec<u8> {
+    let plane = spread(hist, .Lower)
+    let median = plane.median.to_f64()
+    let black = std.f64.max(0.0, median - black_sigmas * SIGMA_PER_MAD * plane.mad.to_f64())
+    let span = FULL_SCALE - black
+    let table = Vec.filled<u8>(hist.len(), 0)
+    if span <= 0.0 { return table }
+    let m = midtones((median - black) / span, target)
+    for level in 0..hist.len() {
+        let x = std.f64.min((level.to_f64() - black) / span, 1.0)
+        if x > 0.0 {
+            table[level] = if m > 0.0 { (midtones(x, m) * 255.0 + 0.5).floor().to_u8() } else { 255 }
+        }
+    }
+    table
+}

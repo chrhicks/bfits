@@ -36,7 +36,7 @@ priv fn light(k: u64) -> Vec<f64> {
     bfits.night.shaken(field, bfits.night_sky.NOISE, 40 + k)
 }
 
-priv fn limits() -> bfits.stars.Limits { bfits.stars.Limits { snr: 20.0, shape_snr: 25.0, max_shaped: 300, saturation: 60000.0, hot_fraction: 0.4 } }
+priv fn limits() -> bfits_core.stars.Limits { bfits_core.stars.Limits { snr: 20.0, shape_snr: 25.0, max_shaped: 300, saturation: 60000.0, hot_fraction: 0.4 } }
 
 priv fn measured(file: [u8]) -> bfits.report.Stats needs { std.tasks.Tasks } fails { bfits.frame.Failure } {
     let job = bfits.frame.Job { stats: true, stars: .Some(limits()), preview: .None, threads: 4 }
@@ -45,7 +45,7 @@ priv fn measured(file: [u8]) -> bfits.report.Stats needs { std.tasks.Tasks } fai
 }
 
 priv fn drawn(file: [u8]) -> image.Image needs { std.tasks.Tasks } fails { bfits.frame.Failure } {
-    let job = bfits.frame.Job { stats: false, stars: .None, preview: .Some(bfits.preview.Tone { bin: 1, black_sigmas: 2.8, target: 0.25 }), threads: 4 }
+    let job = bfits.frame.Job { stats: false, stars: .None, preview: .Some(bfits_core.preview.Tone { bin: 1, black_sigmas: 2.8, target: 0.25 }), threads: 4 }
     let bfits.frame.Product { png, .. } = bfits.frame.process(file, job, bfits.timing.Watch.start())?
     try { image.decode(png ?? [], image.Caps {})? } catch { _ => fail bfits.frame.Failure.NotEncoded }
 }
@@ -57,7 +57,7 @@ priv fn why(file: [u8]) -> str needs { std.tasks.Tasks } {
     } catch { failure => failure.message() }
 }
 
-priv fn stars(stats: bfits.report.Stats) -> bfits.stars.Catalogue { stats.catalogue.clone() ?? bfits.stars.catalogue(bfits.stars.Star.SoA.new(), 1) }
+priv fn stars(stats: bfits.report.Stats) -> bfits_core.stars.Catalogue { stats.catalogue.clone() ?? bfits_core.stars.catalogue(bfits_core.stars.Star.SoA.new(), 1) }
 
 priv fn native(stats: bfits.report.Stats) -> bfits.report.Fine { stats.fine ?? bfits.report.Fine { sky: -1.0, noise: -1.0, unit: 0.0, decimals: 0 } }
 
@@ -95,8 +95,8 @@ test "a float frame is measured like its 16-bit copy, in its own unit" {
             assert (own.sky * unit - whole.sky.to_f64()).abs() < 1.0
             assert close(own.noise * unit, whole.noise, 0.1)
             let text = bfits.report.json(stats, false)?
-            assert text.contains("\"noise\":${bfits.report.number(own.noise, own.decimals)}")
-            assert close(bfits.report.number(own.noise, own.decimals).len().to_f64(), 7.0, 0.5)
+            assert text.contains("\"noise\":${bfits_core.number.trimmed(own.noise, own.decimals)}")
+            assert close(bfits_core.number.trimmed(own.noise, own.decimals).len().to_f64(), 7.0, 0.5)
         }
     }
 }
@@ -119,7 +119,7 @@ test "faint, negative and strongly raised floats keep their stars" {
 test "sky, noise and preview are the same whether stars are asked for or not" {
     provide { std.tasks.PoolTasks } {
         let levels = light(0)
-        let tone = bfits.preview.Tone { bin: 1, black_sigmas: 2.8, target: 0.25 }
+        let tone = bfits_core.preview.Tone { bin: 1, black_sigmas: 2.8, target: 0.25 }
         for cards in [Vec.new<str>(), bayer()] {
             for values in [levels.clone(), holed(levels, 0)] {
                 let file = encoded(WIDTH, values, cards)

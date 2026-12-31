@@ -1,0 +1,548 @@
+namespace bfits_core.stars
+
+const REACH: u64 = 16
+const SIDE: u64 = 33
+const MARGIN: u64 = 18
+const PEAK_REACH: u64 = 4
+const BRIGHT_NEIGHBOURS: u64 = 7
+const RING: u64 = 40
+const ROUNDS: u64 = 4
+const SMALLEST_RADIUS: f64 = 5.0
+const LARGEST_RADIUS: f64 = 14.0
+const FWHM_PER_SIGMA: f64 = 2.3548
+const WINDOW_BLUR: f64 = 0.25
+const INDEX_BITS: u64 = 11
+const SORT_STEPS: f64 = 4294967296.0
+const LIT_SIGMAS: f64 = 3.0
+const FEWEST_LIT: u64 = 4
+const LEAST_BESIDE: f64 = 0.12
+const FULL_SCALE: f64 = 65535.0
+const UNSCALED_TOPS: [u16; 2] = [4095, 16383]
+const LOWEST_CLIP: f64 = 0.8
+const FEWEST_CLIPPED: u64 = 4
+const COARSER_BINS: [u64; 3] = [2, 4, 8]
+const PLENTY: u64 = 30
+const WIDEST_HFD: f64 = 10.0
+const BROADEST_STAR: f64 = 12.0
+const WIDE_HOT_FRACTION: f64 = 0.25
+const NARROWEST_HFD: f64 = 2.5
+
+pub const DEFAULT_SATURATION: f64 = 60000.0
+pub const DEFAULT_HOT_FRACTION: f64 = 0.4
+
+@derive(Copy)
+pub struct Limits {
+    pub snr: f64
+    pub shape_snr: f64
+    pub max_shaped: u64
+    pub saturation: f64
+    pub hot_fraction: f64
+}
+
+@derive(Copy, std.SoA)
+pub struct Star {
+    pub snr: f64
+    pub x: f64
+    pub y: f64
+    pub flux: f64
+    pub hfd: f64
+    pub elongation: Option<f64>
+}
+
+pub struct Catalogue {
+    pub stars: Star.SoA
+    pub order: Vec<u64>
+    pub hfd: Option<f64>
+    pub elongation: Option<f64>
+    pub shaped: u64
+}
+
+struct Window {
+    width: u64
+    next: u64
+    raw: Vec<u16>
+    residual: Vec<f32>
+    score: Vec<f32>
+    variance_above: Vec<f32>
+    backdrop: bfits_core.mesh.Backdrop
+}
+
+priv fn Window.new(mesh: bfits_core.mesh.Mesh, width: u64, first: u64) -> Window {
+    Window {
+        width,
+        next: first,
+        raw: Vec.filled<u16>(width, 0),
+        residual: Vec.filled<f32>(RING * width, 0.0),
+        score: Vec.filled<f32>(RING * width, 0.0),
+        variance_above: Vec.filled<f32>(width, 0.0),
+        backdrop: bfits_core.mesh.Backdrop.new(mesh, width),
+    }
+}
+
+priv fn Window.at(window: Window, row: u64) -> u64 { row % RING * window.width }
+
+priv fn Window.load(mut window: Window, pixels: [u8], samples: bfits_core.fits.Samples, mesh: bfits_core.mesh.Mesh) {
+    let width = window.width
+    let row = window.next
+    let here = window.at(row)
+    let above = window.at(row + RING - 1)
+    bfits_core.kernel.decode_row(pixels[row * width * 2..(row + 1) * width * 2], samples, mut window.raw)
+    std.mem.swap(mut window.variance_above, mut window.backdrop.variance)
+    window.backdrop.trace(mesh, row)
+    subtract(window.raw, window.backdrop.level, mut window.residual.slice_mut(here, here + width))
+    score_row(
+        window.residual[above..above + width],
+        window.residual[here..here + width],
+        window.variance_above,
+        window.backdrop.variance,
+        mut window.score.slice_mut(above, above + width),
+    )
+    window.next += 1
+}
+
+priv fn subtract(raw: [u16], level: [f32], mut residual: [f32]) {
+    for x in 0..residual.len() { residual[x] = raw[x].to_f32() - level[x] }
+}
+
+priv fn score_row(above: [f32], here: [f32], variance_above: [f32], variance: [f32], mut score: [f32]) {
+    for x in 0..score.len() - 1 {
+        let light = above[x] + above[x + 1] + here[x] + here[x + 1]
+        let noise = variance_above[x] + variance_above[x + 1] + variance[x] + variance[x + 1]
+        score[x] = light / noise.sqrt()
+    }
+}
+
+@overflow(wrap)
+priv fn next_above(scores: [f32], from: u64, least: f32) -> u64 {
+    let limit = std.simd.f32x8.splat(least)
+    let x = from
+    while x + 8 <= scores.len() {
+        let above = std.simd.boolx8.bitmask(std.simd.f32x8.load_slice(scores, x) > limit)
+        if above != 0 { return x + above.trailing_zeros().to_u64() }
+        x += 8
+    }
+    while x < scores.len() && !(scores[x] > least) { x += 1 }
+    x
+}
+
+priv fn Window.is_peak(window: Window, x: u64, y: u64, best: f32) -> bool {
+    for row in y - PEAK_REACH..=y + PEAK_REACH {
+        let at = window.at(row)
+        let scores = window.score[at + x - PEAK_REACH..at + x + PEAK_REACH + 1]
+        for i in 0..scores.len() {
+            let earlier = row < y || row == y && i < PEAK_REACH
+            if scores[i] > best || earlier && scores[i] == best { return false }
+        }
+    }
+    true
+}
+
+priv fn Window.is_extended(window: Window, x: u64, y: u64, least: f32) -> bool {
+    let bright: u64 = 0
+    for row in y - 1..=y + 1 {
+        let at = window.at(row) + x
+        for score in window.score[at - 1..at + 2] {
+            if score > least { bright += 1 }
+        }
+    }
+    bright >= BRIGHT_NEIGHBOURS
+}
+
+priv fn Window.is_clean(window: Window, pixels: [u8], samples: bfits_core.fits.Samples, x: u64, y: u64, limits: Limits) -> bool {
+    let brightest = Bright { x, y, light: 0.0 }
+    let total: f64 = 0.0
+    for row in y - 2..y + 4 {
+        let at = window.at(row)
+        let from = (row * window.width + x - 2) * 2
+        let raw: [u16; 6] = [0; 6]
+        bfits_core.kernel.decode_row(pixels[from..from + 12], samples, mut raw)
+        for column in x - 2..x + 4 {
+            if raw[column + 2 - x].to_f64() >= limits.saturation { return false }
+            let light = std.f64.max(window.residual[at + column].to_f64(), 0.0)
+            if light > brightest.light { brightest = Bright { x: column, y: row, light } }
+            total += light
+        }
+    }
+    if brightest.light <= limits.hot_fraction * total { return true }
+    limits.hot_fraction == DEFAULT_HOT_FRACTION && window.has_wings(brightest, window.noise(x, y))
+}
+
+@derive(Copy)
+struct Bright { x: u64, y: u64, light: f64 }
+
+priv fn Window.noise(window: Window, x: u64, y: u64) -> f64 {
+    let upper = window.at(y) + x
+    let lower = window.at(y + 1) + x
+    let light = window.residual[upper] + window.residual[upper + 1] + window.residual[lower] + window.residual[lower + 1]
+    (light / window.score[upper]).to_f64() / 2.0
+}
+
+priv fn Window.has_wings(window: Window, core: Bright, noise: f64) -> bool {
+    let lit: u64 = 0
+    let around: f64 = 0.0
+    let strongest: f64 = 0.0
+    for row in core.y - 1..=core.y + 1 {
+        for column in core.x - 1..=core.x + 1 {
+            if row != core.y || column != core.x {
+                let light = window.residual[window.at(row) + column].to_f64()
+                if light > LIT_SIGMAS * noise { lit += 1 }
+                around += light
+                strongest = std.f64.max(strongest, light)
+            }
+        }
+    }
+    lit >= FEWEST_LIT && around - strongest >= LEAST_BESIDE * core.light
+}
+
+struct Cutout {
+    light: Vec<f64>
+    nearest: Vec<u64>
+}
+
+priv fn Cutout.cut(mut cutout: Cutout, window: Window, x: u64, y: u64) {
+    cutout.light.clear()
+    for row in y - REACH..=y + REACH {
+        let upper = window.residual[window.at(row) + x - REACH..window.at(row) + x + REACH + 2]
+        let lower = window.residual[window.at(row + 1) + x - REACH..window.at(row + 1) + x + REACH + 2]
+        for i in 0..SIDE {
+            cutout.light.push((upper[i] + upper[i + 1] + lower[i] + lower[i + 1]).to_f64() / 4.0)
+        }
+    }
+}
+
+@derive(Copy)
+struct Centre { x: f64, y: f64 }
+
+priv fn offset(i: u64) -> f64 { i.to_f64() - REACH.to_f64() }
+
+priv fn squared_distance(centre: Centre, at: u64) -> f64 {
+    let dx = offset(at % SIDE) - centre.x
+    let dy = offset(at / SIDE) - centre.y
+    dx * dx + dy * dy
+}
+
+@derive(Copy)
+struct Span { from: u64, end: u64 }
+
+priv fn span(middle: f64, radius: f64) -> Span {
+    let from = (REACH.to_f64() + middle - radius).ceil().to_u64()
+    let end = (REACH.to_f64() + middle + radius).floor().to_u64() + 1
+    Span { from: std.num.min(from, SIDE), end: std.num.min(end, SIDE) }
+}
+
+priv fn Cutout.centroid(cutout: Cutout, centre: Centre, radius: f64) -> Option<Centre> {
+    let total: f64 = 0.0
+    let across: f64 = 0.0
+    let down: f64 = 0.0
+    let columns = span(centre.x, radius)
+    let rows = span(centre.y, radius)
+    for row in rows.from..rows.end {
+        for column in columns.from..columns.end {
+            let at = row * SIDE + column
+            let light = cutout.light[at]
+            if light > 0.0 && squared_distance(centre, at) <= radius * radius {
+                total += light
+                across += light * offset(column)
+                down += light * offset(row)
+            }
+        }
+    }
+    if total <= 0.0 { return .None }
+    .Some(Centre { x: across / total, y: down / total })
+}
+
+priv fn Cutout.sort_by_distance(mut cutout: Cutout, centre: Centre, radius: f64) {
+    cutout.nearest.clear()
+    let columns = span(centre.x, radius)
+    let rows = span(centre.y, radius)
+    for row in rows.from..rows.end {
+        for column in columns.from..columns.end {
+            let at = row * SIDE + column
+            let squared = squared_distance(centre, at)
+            if squared <= radius * radius { cutout.nearest.push((squared * SORT_STEPS).to_u64() << INDEX_BITS | at) }
+        }
+    }
+    std.slice.sort_u64(mut cutout.nearest)
+}
+
+priv fn Cutout.index(cutout: Cutout, i: u64) -> u64 { cutout.nearest[i] & ((1 << INDEX_BITS) - 1) }
+
+priv fn Cutout.half_distance(cutout: Cutout, centre: Centre) -> Option<f64> {
+    let total: f64 = 0.0
+    for i in 0..cutout.nearest.len() { total += std.f64.max(cutout.light[cutout.index(i)], 0.0) }
+    if total <= 0.0 { return .None }
+    let seen: f64 = 0.0
+    for i in 0..cutout.nearest.len() {
+        seen += std.f64.max(cutout.light[cutout.index(i)], 0.0)
+        if seen >= total / 2.0 { return .Some(squared_distance(centre, cutout.index(i)).sqrt()) }
+    }
+    .None
+}
+
+@derive(Copy)
+struct Size { flux: f64, hfd: f64 }
+
+priv fn Cutout.size(cutout: Cutout, centre: Centre) -> Option<Size> {
+    let flux: f64 = 0.0
+    for i in 0..cutout.nearest.len() { flux += cutout.light[cutout.index(i)] }
+    if flux <= 0.0 { return .None }
+    let half = flux / 2.0
+    let seen: f64 = 0.0
+    let inner: f64 = 0.0
+    for i in 0..cutout.nearest.len() {
+        let light = cutout.light[cutout.index(i)]
+        let away = squared_distance(centre, cutout.index(i)).sqrt()
+        if seen + light >= half {
+            return .Some(Size { flux, hfd: 2.0 * (inner + (away - inner) * (half - seen) / light) })
+        }
+        seen += light
+        inner = away
+    }
+    .None
+}
+
+priv fn Cutout.elongation(cutout: Cutout, centre: Centre, hfd: f64) -> Option<f64> {
+    let width = 1.5 * std.f64.max(hfd / FWHM_PER_SIGMA, 1.0)
+    let total: f64 = 0.0
+    let xx: f64 = 0.0
+    let yy: f64 = 0.0
+    let xy: f64 = 0.0
+    let falloff_x = [falloff(offset(i) - centre.x, width) for i in 0..SIDE]
+    let columns = span(centre.x, LARGEST_RADIUS)
+    let rows = span(centre.y, LARGEST_RADIUS)
+    for row in rows.from..rows.end {
+        let dy = offset(row) - centre.y
+        let falloff_y = falloff(dy, width)
+        for column in columns.from..columns.end {
+            let dx = offset(column) - centre.x
+            if dx * dx + dy * dy <= LARGEST_RADIUS * LARGEST_RADIUS {
+                let weight = cutout.light[row * SIDE + column] * falloff_x[column] * falloff_y
+                total += weight
+                xx += weight * dx * dx
+                yy += weight * dy * dy
+                xy += weight * dx * dy
+            }
+        }
+    }
+    if total <= 0.0 { return .None }
+    axis_ratio(xx / total - WINDOW_BLUR, yy / total - WINDOW_BLUR, xy / total)
+}
+
+priv fn falloff(away: f64, width: f64) -> f64 { (-(away * away) / (2.0 * width * width)).exp() }
+
+pub fn axis_ratio(xx: f64, yy: f64, xy: f64) -> Option<f64> {
+    let middle = (xx + yy) / 2.0
+    let reach = ((xx - yy) * (xx - yy) / 4.0 + xy * xy).sqrt()
+    if middle - reach <= 0.0 { return .None }
+    .Some(((middle + reach) / (middle - reach)).sqrt())
+}
+
+priv fn Cutout.measure(mut cutout: Cutout, x: u64, y: u64, snr: f64, limits: Limits) -> Option<Star> {
+    let centre = Centre { x: 0.0, y: 0.0 }
+    let radius = SMALLEST_RADIUS
+    for _ in 0..ROUNDS {
+        centre = cutout.centroid(centre, radius)?
+        cutout.sort_by_distance(centre, radius)
+        radius = std.f64.clamp(3.0 * cutout.half_distance(centre)?, SMALLEST_RADIUS, LARGEST_RADIUS)
+    }
+    let size = cutout.size(centre)?
+    let elongation: Option<f64> = if snr > limits.shape_snr { cutout.elongation(centre, size.hfd) } else { .None }
+    .Some(Star { snr, x: x.to_f64() + 0.5 + centre.x, y: y.to_f64() + 0.5 + centre.y, flux: size.flux, hfd: size.hfd, elongation })
+}
+
+priv fn search(pixels: [u8], header: bfits_core.fits.Header, mesh: bfits_core.mesh.Mesh, limits: Limits, first: u64, end: u64) -> Star.SoA {
+    let stars = Star.SoA.new()
+    let window = Window.new(mesh, header.width, first - REACH)
+    let cutout = Cutout { light: Vec.with_capacity<f64>(SIDE * SIDE), nearest: Vec.with_capacity<u64>(SIDE * SIDE) }
+    let least = limits.snr.to_f32()
+    for y in first..end {
+        while window.next <= y + REACH + 1 { window.load(pixels, header.samples, mesh) }
+        let at = window.at(y)
+        let x = MARGIN
+        loop {
+            x = next_above(window.score[at..at + header.width - MARGIN - 1], x, least)
+            if x >= header.width - MARGIN - 1 { break }
+            let score = window.score[at + x]
+            if window.is_peak(x, y, score) && window.is_extended(x, y, least / 3.0) && window.is_clean(pixels, header.samples, x, y, limits) {
+                cutout.cut(window, x, y)
+                if cutout.measure(x, y, score.to_f64(), limits) is .Some(star) { stars.push(star) }
+            }
+            x += 1
+        }
+    }
+    stars
+}
+
+pub fn find(pixels: [u8], header: bfits_core.fits.Header, limits: Limits, threads: u64) -> Catalogue needs { std.tasks.Tasks } {
+    let top = Top.of(pixels, header, threads)
+    let own = Limits { saturation: top.saturation(limits.saturation), ..limits }
+    let best = catalogue(all_stars(pixels, header, own, threads), limits.max_shaped)
+    let best_bin: u64 = 1
+    for bin in COARSER_BINS {
+        if best.is_settled(best_bin) || header.width / bin < bfits_core.mesh.TILE || header.height / bin < bfits_core.mesh.TILE { break }
+        let coarser = catalogue(binned_stars(pixels, header, own, top.gain(bin), bin, threads), limits.max_shaped)
+        if coarser.beats(best, best_bin, bin) {
+            best = coarser
+            best_bin = bin
+        }
+    }
+    best
+}
+
+priv fn Catalogue.is_wide(found: Catalogue, bin: u64) -> bool { found.hfd is .Some(hfd) && hfd > WIDEST_HFD * bin.to_f64() }
+
+priv fn Catalogue.is_settled(found: Catalogue, bin: u64) -> bool { found.stars.len() >= PLENTY && !found.is_wide(bin) }
+
+priv fn Catalogue.beats(coarser: Catalogue, finer: Catalogue, finer_bin: u64, bin: u64) -> bool {
+    let .Some(hfd) = coarser.hfd else { return false }
+    if hfd < NARROWEST_HFD * bin.to_f64() { return false }
+    if finer.is_wide(finer_bin) { 2 * coarser.stars.len() >= finer.stars.len() } else { coarser.stars.len() > finer.stars.len() }
+}
+
+@derive(Copy)
+struct Top { level: u16, count: u64 }
+
+priv fn Top.of(pixels: [u8], header: bfits_core.fits.Header, threads: u64) -> Top needs { std.tasks.Tasks } {
+    let pieces = std.num.max(std.num.min(threads, header.height), 1u64)
+    let tops = std.tasks.for_n_bounded(pieces, pieces) { i =>
+        Top.within(pixels, header, header.height * i / pieces, header.height * (i + 1) / pieces)
+    }
+    let highest = Top { level: 0, count: 0 }
+    for top in tops { highest = highest.joined(top) }
+    highest
+}
+
+priv fn Top.within(pixels: [u8], header: bfits_core.fits.Header, first: u64, end: u64) -> Top {
+    let raw = Vec.filled<u16>(header.width, 0)
+    let highest = Top { level: 0, count: 0 }
+    for row in first..end {
+        bfits_core.kernel.decode_row(pixels[row * header.width * 2..(row + 1) * header.width * 2], header.samples, mut raw)
+        let level: u16 = 0
+        for value in raw { level = std.num.max(level, value) }
+        if level > UNSCALED_TOPS[1] { return Top { level, count: 1 } }
+        if level >= highest.level {
+            let count: u64 = 0
+            for value in raw { if value == level { count += 1 } }
+            highest = highest.joined(Top { level, count })
+        }
+    }
+    highest
+}
+
+priv fn Top.joined(a: Top, b: Top) -> Top {
+    if a.level == b.level { return Top { level: a.level, count: a.count + b.count } }
+    if a.level > b.level { a } else { b }
+}
+
+priv fn Top.saturation(top: Top, asked: f64) -> f64 {
+    if asked != DEFAULT_SATURATION || top.count < FEWEST_CLIPPED { return asked }
+    for full in UNSCALED_TOPS {
+        if top.level <= full && top.level.to_f64() >= LOWEST_CLIP * full.to_f64() { return DEFAULT_SATURATION / FULL_SCALE * top.level.to_f64() }
+    }
+    asked
+}
+
+pub fn clip_level(level: u16, count: u64, asked: f64) -> f64 { Top { level, count }.saturation(asked) }
+
+priv fn Top.gain(top: Top, bin: u64) -> u64 {
+    if top.level > UNSCALED_TOPS[1] { return 1 }
+    std.num.min(bin * bin, 65534 / std.num.max(top.level.to_u64(), 1u64))
+}
+
+priv fn all_stars(pixels: [u8], header: bfits_core.fits.Header, limits: Limits, threads: u64) -> Star.SoA needs { std.tasks.Tasks } {
+    let stars = Star.SoA.new()
+    if header.width < bfits_core.mesh.TILE || header.height < bfits_core.mesh.TILE { return stars }
+    let mesh = bfits_core.mesh.build(pixels, header.width, header.height, header.samples, threads)
+    let rows = header.height - 2 * MARGIN - 1
+    let strips = std.num.min(threads, rows)
+    let parts = std.tasks.for_n_bounded(strips, strips) { i =>
+        search(pixels, header, mesh, limits, MARGIN + rows * i / strips, MARGIN + rows * (i + 1) / strips)
+    }
+    for part in parts { append(mut stars, part) }
+    stars
+}
+
+priv fn binned_stars(pixels: [u8], header: bfits_core.fits.Header, limits: Limits, gain: u64, bin: u64, threads: u64) -> Star.SoA needs { std.tasks.Tasks } {
+    let small = bfits_core.fits.Header { width: header.width / bin, height: header.height / bin, samples: .Unsigned, ..header }
+    let shrunk = binned(pixels, header, small, limits.saturation, gain, bin, threads)
+    let found = all_stars(shrunk, small, Limits { saturation: FULL_SCALE, hot_fraction: std.f64.min(limits.hot_fraction, WIDE_HOT_FRACTION), ..limits }, threads)
+    let from = found.view_of()
+    let stars = Star.SoA.new()
+    let side = bin.to_f64()
+    let area = side * side
+    let blur = FWHM_PER_SIGMA * FWHM_PER_SIGMA * (area - 1.0) / 3.0
+    for i in 0..found.len() {
+        if from.hfd[i] <= BROADEST_STAR {
+            let hfd = side * from.hfd[i]
+            stars.push(Star {
+                snr: from.snr[i],
+                x: side * from.x[i] + (side - 1.0) / 2.0,
+                y: side * from.y[i] + (side - 1.0) / 2.0,
+                flux: from.flux[i] * area / gain.to_f64(),
+                hfd: std.f64.max(hfd * hfd - blur, 0.0).sqrt(),
+                elongation: from.elongation[i],
+            })
+        }
+    }
+    stars
+}
+
+priv fn binned(pixels: [u8], header: bfits_core.fits.Header, small: bfits_core.fits.Header, saturation: f64, gain: u64, bin: u64, threads: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let stride = small.width * 2
+    let clip = saturation.ceil().to_u16()
+    let out = Vec.filled<u8>(stride * small.height, 0)
+    let rows = bfits_core.sweep.share(small.height, threads)
+    std.tasks.par_for_chunks_mut(mut out, rows * stride) { index, mut piece =>
+        let raw = Vec.filled<u16>(header.width, 0)
+        let sums = Vec.filled<u32>(small.width, 0)
+        let clipped = Vec.filled<bool>(small.width, false)
+        for row in 0..piece.len() / stride {
+            std.slice.fill(mut sums, 0)
+            std.slice.fill(mut clipped, false)
+            for line in (index * rows + row) * bin..(index * rows + row + 1) * bin {
+                bfits_core.kernel.decode_row(pixels[line * header.width * 2..(line + 1) * header.width * 2], header.samples, mut raw)
+                for cell in 0..small.width {
+                    for value in raw[cell * bin..(cell + 1) * bin] {
+                        sums[cell] += value.to_u32()
+                        if value >= clip { clipped[cell] = true }
+                    }
+                }
+            }
+            for cell in 0..small.width {
+                let level = if clipped[cell] { 65535 } else { std.num.min((sums[cell].to_u64() * gain + bin * bin / 2) / (bin * bin), 65534) }
+                let bits = level.to_u16() ^ 0x8000
+                piece[row * stride + cell * 2] = (bits >> 8).to_u8()
+                piece[row * stride + cell * 2 + 1] = (bits & 255).to_u8()
+            }
+        }
+    }
+    out
+}
+
+priv fn append(mut stars: Star.SoA, more: Star.SoA) {
+    let from = more.view_of()
+    for i in 0..more.len() {
+        stars.push(Star { snr: from.snr[i], x: from.x[i], y: from.y[i], flux: from.flux[i], hfd: from.hfd[i], elongation: from.elongation[i] })
+    }
+}
+
+pub fn catalogue(move stars: Star.SoA, max_shaped: u64) -> Catalogue {
+    let columns = stars.view_of()
+    let order: Vec<u64> = [i for i in 0..stars.len()]
+    order.sort_by { a, b => if columns.snr[a] == columns.snr[b] { a.cmp(b) } else { columns.snr[b].cmp(columns.snr[a]) } }
+    let shapes: Vec<f64> = []
+    for i in order {
+        if shapes.len() < max_shaped {
+            if columns.elongation[i] is .Some(ratio) { shapes.push(ratio) }
+        }
+    }
+    let shaped = shapes.len()
+    let hfd = middle(columns.hfd.to_vec())
+    Catalogue { order, hfd, elongation: middle(move shapes), shaped, stars: move stars }
+}
+
+priv fn middle(move values: Vec<f64>) -> Option<f64> {
+    if values.is_empty() { return .None }
+    std.slice.sort_f64(mut values)
+    .Some((values[(values.len() - 1) / 2] + values[values.len() / 2]) / 2.0)
+}

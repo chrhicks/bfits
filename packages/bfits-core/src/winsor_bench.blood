@@ -1,0 +1,66 @@
+namespace bfits_core.winsor_bench
+
+priv fn samples(frames: u64) -> Vec<f32> {
+    let dice = std.rand.seeded(frames)
+    [(500.0 + 10.0 * dice.normal()).to_f32() for _ in 0..frames * bfits_core.winsor.LANES]
+}
+
+priv fn full_sort(mut b: std.perf.Bencher, frames: u64) -> u64 {
+    let xs = samples(frames)
+    let column = Vec.filled<f32>(frames, 0.0)
+    let total: f32 = 0.0
+    while b.step() {
+        for lane in 0..bfits_core.winsor.LANES {
+            for i in 0..frames { column[i] = xs[i * bfits_core.winsor.LANES + lane] }
+            std.slice.sort_f32(mut column)
+            let centre = column[frames / 2]
+            for i in 0..frames { column[i] = (column[i] - centre).abs() }
+            std.slice.sort_f32(mut column)
+            total += centre + column[frames / 2]
+        }
+    }
+    total.to_u64()
+}
+
+priv fn selection(mut b: std.perf.Bencher, frames: u64) -> u64 {
+    let xs = samples(frames)
+    let column = Vec.filled<f32>(frames, 0.0)
+    let total: f32 = 0.0
+    while b.step() {
+        for lane in 0..bfits_core.winsor.LANES {
+            for i in 0..frames { column[i] = xs[i * bfits_core.winsor.LANES + lane] }
+            let centre = bfits_core.normal.select(mut column, frames / 2)
+            for i in 0..frames { column[i] = (column[i] - centre).abs() }
+            total += centre + bfits_core.normal.select(mut column, frames / 2)
+        }
+    }
+    total.to_u64()
+}
+
+priv fn whole_clip(mut b: std.perf.Bencher, frames: u64) -> u64 {
+    let xs = samples(frames)
+    let weights = Vec.filled<f32>(frames, 1.0)
+    let clipper = bfits_core.winsor.Clipper.new(frames, bfits_core.winsor.Limits { low: 3.0, high: 3.0 })
+    let tally = bfits_core.winsor.Tally.new(frames)
+    let total: f32 = 0.0
+    while b.step() { total += clipper.combine(xs, weights, mut tally).values[0] }
+    total.to_u64()
+}
+
+pub fn bench_selection_10(mut b: std.perf.Bencher) -> u64 { selection(mut b, 10) }
+
+pub fn bench_selection_50(mut b: std.perf.Bencher) -> u64 { selection(mut b, 50) }
+
+pub fn bench_selection_300(mut b: std.perf.Bencher) -> u64 { selection(mut b, 300) }
+
+pub fn bench_full_sort_10(mut b: std.perf.Bencher) -> u64 { full_sort(mut b, 10) }
+
+pub fn bench_full_sort_50(mut b: std.perf.Bencher) -> u64 { full_sort(mut b, 50) }
+
+pub fn bench_full_sort_300(mut b: std.perf.Bencher) -> u64 { full_sort(mut b, 300) }
+
+pub fn bench_whole_clip_10(mut b: std.perf.Bencher) -> u64 { whole_clip(mut b, 10) }
+
+pub fn bench_whole_clip_50(mut b: std.perf.Bencher) -> u64 { whole_clip(mut b, 50) }
+
+pub fn bench_whole_clip_300(mut b: std.perf.Bencher) -> u64 { whole_clip(mut b, 300) }

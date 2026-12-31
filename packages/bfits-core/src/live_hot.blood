@@ -1,0 +1,147 @@
+namespace bfits_core.live_hot
+
+const GROUP: u64 = 8
+const KEPT_ROWS: u64 = 5
+
+@derive(Copy)
+pub struct Rule {
+    pub sigmas: f64
+    pub beside: f64
+    pub beside_sigmas: f64
+}
+
+struct Ground {
+    across: u64
+    tiles: Vec<bfits_core.normal.Tile>
+    colours: [u64; 4]
+}
+
+priv fn Ground.sky(ground: Ground, x: u64, y: u64) -> f32 {
+    let step = bfits_core.normal.TILE * bfits_core.normal.EVERY
+    let row = std.num.min(y / step, ground.tiles.len() / ground.across - 1)
+    let column = std.num.min(x / step, ground.across - 1)
+    ground.tiles[row * ground.across + column].sky[ground.colours[y % 2 * 2 + x % 2]]
+}
+
+@derive(Copy)
+struct Limits {
+    height: [f32; 4]
+    beside: [f32; 4]
+    share: f32
+}
+
+priv fn Limits.of(rule: Rule, noise: [f64; 3], colours: [u64; 4]) -> Limits {
+    let limits = Limits { height: [0.0; 4], beside: [0.0; 4], share: rule.beside.to_f32() }
+    let variance = [noise[colour] * noise[colour] for colour in colours]
+    for site in 0u64..4 {
+        let across = variance[site / 2 * 2 + 1 - site % 2]
+        let along = variance[(1 - site / 2) * 2 + site % 2]
+        let corner = variance[3 - site]
+        limits.height[site] = (rule.sigmas * noise[colours[site]]).to_f32()
+        limits.beside[site] = (rule.beside_sigmas * (2.0 * across + 2.0 * along + 4.0 * corner).sqrt()).to_f32()
+    }
+    limits
+}
+
+struct Lines {
+    raw: Vec<u16>
+    values: Vec<f32>
+    width: u64
+}
+
+priv fn Lines.load(mut lines: Lines, file: [u8], header: bfits_core.fits.Header, ground: Ground, y: u64) {
+    let line = lines.values.slice_mut(y % KEPT_ROWS * lines.width, (y % KEPT_ROWS + 1) * lines.width)
+    bfits_core.cal.decode(bfits_core.cal.row_bytes(file, header, 0, lines.width, y), header, mut lines.raw, mut line)
+    if !header.has_missing { return }
+    for x in 0..line.len() {
+        if !line[x].is_finite() { line[x] = ground.sky(x, y) }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn Lines.row(lines: Lines, y: u64) -> [f32] from { lines } { lines.values.view_of()[y % KEPT_ROWS * lines.width..(y % KEPT_ROWS + 1) * lines.width] }
+
+pub fn find(file: [u8], header: bfits_core.fits.Header, tiles: Vec<bfits_core.normal.Tile>, rule: Rule, threads: u64, mut mask: bfits_core.plane.Mask) needs { std.tasks.Tasks } {
+    let width = header.width
+    let step: u64 = if header.sensor == .Mono { 1 } else { 2 }
+    let ground = Ground { across: bfits_core.normal.along(width), tiles: tiles.clone(), colours: [0; 4] }
+    for site in 0u64..4 { ground.colours[site] = bfits_core.cal.colour_at(header.sensor, site) }
+    let limits = Limits.of(rule, typical_noise(tiles), ground.colours)
+    let words = mask.words
+    let rows_per_piece = bfits_core.sweep.share(header.height, threads)
+    std.tasks.par_for_chunks_mut(mut mask.bits, rows_per_piece * words) { index, mut piece =>
+        std.slice.fill(mut piece, 0)
+        let lines = Lines { raw: Vec.filled<u16>(width, 0), values: Vec.filled<f32>(KEPT_ROWS * width, 0.0), width }
+        let first = std.num.max(index * rows_per_piece, step)
+        let end = std.num.min(index * rows_per_piece + piece.len() / words, header.height - step)
+        if first < end {
+            for y in first - step..first + step { lines.load(file, header, ground, y) }
+        }
+        for y in first..std.num.max(first, end) {
+            lines.load(file, header, ground, y + step)
+            let from = (y - index * rows_per_piece) * words
+            search(lines, ground, limits, step, y, mut piece[from..from + words])
+        }
+    }
+}
+
+priv fn typical_noise(tiles: Vec<bfits_core.normal.Tile>) -> [f64; 3] {
+    let noise: [f64; 3] = [0.0; 3]
+    for colour in 0u64..3 {
+        let all = [tile.noise[colour].to_f64() for tile in tiles]
+        std.slice.sort_f64(mut all)
+        noise[colour] = std.f64.max(all[all.len() / 2], bfits_core.normal.ROUNDING_NOISE)
+    }
+    noise
+}
+
+@overflow(wrap)
+priv fn search(lines: Lines, ground: Ground, limits: Limits, step: u64, y: u64, mut found: [u64]) {
+    let above = lines.row(y - step)
+    let here = lines.row(y)
+    let below = lines.row(y + step)
+    let end = lines.width - step
+    let even = limits.height[y % 2 * 2]
+    let odd = limits.height[y % 2 * 2 + 1]
+    let limit = if step % 2 == 0 {
+        std.simd.f32x8.from_array([even, odd, even, odd, even, odd, even, odd])
+    } else {
+        std.simd.f32x8.from_array([odd, even, odd, even, odd, even, odd, even])
+    }
+    let x = step
+    while x + GROUP <= end {
+        let highest = std.simd.f32x8.max(brightest(above, x, step), brightest(below, x, step))
+        let beside = std.simd.f32x8.max(std.simd.f32x8.load_slice(here, x - step), std.simd.f32x8.load_slice(here, x + step))
+        let bits = std.simd.boolx8.bitmask(std.simd.f32x8.load_slice(here, x) - std.simd.f32x8.max(highest, beside) > limit)
+        while bits != 0 {
+            let at = x + bits.trailing_zeros().to_u64()
+            bits = bits & (bits - 1)
+            if stands_alone(lines, ground, limits, at, y) { found[at / 64] = found[at / 64] | 1 << (at % 64) }
+        }
+        x += GROUP
+    }
+    while x < end {
+        let highest: f32 = here[x - step]
+        for value in [here[x + step], above[x - step], above[x], above[x + step], below[x - step], below[x], below[x + step]] { highest = std.f32.max(highest, value) }
+        if here[x] - highest > limits.height[y % 2 * 2 + x % 2] && stands_alone(lines, ground, limits, x, y) { found[x / 64] = found[x / 64] | 1 << (x % 64) }
+        x += 1
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn brightest(row: [f32], x: u64, step: u64) -> simd<f32, 8> {
+    std.simd.f32x8.max(std.simd.f32x8.load_slice(row, x), std.simd.f32x8.max(std.simd.f32x8.load_slice(row, x - step), std.simd.f32x8.load_slice(row, x + step)))
+}
+
+priv fn stands_alone(lines: Lines, ground: Ground, limits: Limits, x: u64, y: u64) -> bool {
+    let height = lines.row(y)[x] - ground.sky(x, y)
+    let around: f32 = 0.0
+    for row in y - 1..y + 2 {
+        for column in x - 1..x + 2 {
+            if row != y || column != x { around += lines.row(row)[column] - ground.sky(column, row) }
+        }
+    }
+    around < limits.share * height + limits.beside[y % 2 * 2 + x % 2]
+}

@@ -28,7 +28,7 @@ struct Options {
     exclude_header: Vec<str>
 }
 
-struct Piece { area: bfits.live_render.Box, path: str }
+struct Piece { area: bfits_core.live_render.Box, path: str }
 
 struct Results {
     added: Vec<bfits.live_session.Added>
@@ -47,7 +47,7 @@ pub fn run(args: bfits.LiveRun) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tas
     let start = std.perf.now_ns()
     if args.lights.is_empty() { fail cli.refuse("no lights given") }
     if args.bin < 1 || args.bin > 8 { fail cli.refuse("--bin must be 1 to 8") }
-    if args.out_png.is_some() && bfits.live_render.cell_of(args.bin, options.accumulate_bin).is_none() { fail cli.refuse("--bin ${args.bin} does not fit --accumulate-bin ${options.accumulate_bin}") }
+    if args.out_png.is_some() && bfits_core.live_render.cell_of(args.bin, options.accumulate_bin).is_none() { fail cli.refuse("--bin ${args.bin} does not fit --accumulate-bin ${options.accumulate_bin}") }
     let pieces = [piece(written)? for written in args.crop]
     let session = session(options)?
     let lights = try { claim(mut session, args, pieces)? } catch { bfits.paths.Refusal { reason } => fail cli.refuse(reason) }
@@ -90,22 +90,22 @@ priv fn settings(options: Options) -> bfits.live_session.Settings needs { std.sy
     bfits.live_session.Settings {
         bin: options.accumulate_bin,
         kernel: match options.warp {
-            "auto" => if options.accumulate_bin == 4 { bfits.warp.Kernel.Linear } else { bfits.warp.Kernel.Cubic },
-            "cubic" => bfits.warp.Kernel.Cubic,
-            "bilinear" => bfits.warp.Kernel.Linear,
+            "auto" => if options.accumulate_bin == 4 { bfits_core.warp.Kernel.Linear } else { bfits_core.warp.Kernel.Cubic },
+            "cubic" => bfits_core.warp.Kernel.Cubic,
+            "bilinear" => bfits_core.warp.Kernel.Linear,
             _ => fail cli.refuse("--warp must be auto, cubic or bilinear"),
         },
         stars: bfits.live_session.star_limits(options.snr, options.saturation, options.hot_fraction)?,
-        rules: bfits.cal.Rules {
-            limits: bfits.winsor.Limits { low: bfits.options.above_zero("--cal-sigma-low", options.cal_sigma_low)?, high: bfits.options.above_zero("--cal-sigma-high", options.cal_sigma_high)? },
+        rules: bfits_core.cal.Rules {
+            limits: bfits_core.winsor.Limits { low: bfits.options.above_zero("--cal-sigma-low", options.cal_sigma_low)?, high: bfits.options.above_zero("--cal-sigma-high", options.cal_sigma_high)? },
             hot_sigma: bfits.options.above_zero("--hot-sigma", options.hot_sigma)?,
             threads,
         },
-        hot: bfits.live_hot.Rule { sigmas: bfits.options.above_zero("--lone-sigma", options.lone_sigma)?, beside: bfits.options.not_negative("--lone-beside", options.lone_beside)?, beside_sigmas: bfits.options.not_negative("--lone-beside-sigma", options.lone_beside_sigma)? },
+        hot: bfits_core.live_hot.Rule { sigmas: bfits.options.above_zero("--lone-sigma", options.lone_sigma)?, beside: bfits.options.not_negative("--lone-beside", options.lone_beside)?, beside_sigmas: bfits.options.not_negative("--lone-beside-sigma", options.lone_beside_sigma)? },
         max_rms: bfits.options.above_zero("--max-rms", options.max_rms)?,
         threads,
         excluded: bfits.options.excluded_cards(options.exclude_header)?,
-        tone: bfits.live_render.Tone { black_sigmas: tone.black_sigmas, target: tone.target },
+        tone: bfits_core.live_render.Tone { black_sigmas: tone.black_sigmas, target: tone.target },
         calibration: try { calibration(options)? } catch {
             bfits.paths.Refusal { reason } => fail cli.refuse(reason)
             _ => ?
@@ -125,7 +125,7 @@ priv fn calibration(options: Options) -> bfits.sets.Request needs { std.sys.Fs }
         temperature_tolerance: bfits.options.not_negative("--dark-temp-tolerance", options.dark_temp_tolerance)?,
         ignore_filter: options.ignore_filter,
         uncooled_tolerance: bfits.options.not_negative("--uncooled-temp-tolerance", options.uncooled_temp_tolerance)?,
-        reading: bfits.source.Reading { ask: bfits_fits.Ask { hdu: options.hdu.clone(), is_whole: options.no_trim }, threads: options.threads },
+        reading: bfits_core.source.Reading { ask: bfits_fits.Ask { hdu: options.hdu.clone(), is_whole: options.no_trim }, threads: options.threads },
     }
 }
 
@@ -137,7 +137,7 @@ priv fn piece(written: str) -> Piece fails { cli.Usage } {
         numbers.push(part.parse_u64() catch { _ => fail cli.refuse("--crop $written must look like X,Y,W,H:PATH") })
     }
     if numbers.len() != 4 { fail cli.refuse("--crop $written must look like X,Y,W,H:PATH") }
-    Piece { area: bfits.live_render.Box { x: numbers[0], y: numbers[1], width: numbers[2], height: numbers[3] }, path: written[colon + 1..written.len()].clone() }
+    Piece { area: bfits_core.live_render.Box { x: numbers[0], y: numbers[1], width: numbers[2], height: numbers[3] }, path: written[colon + 1..written.len()].clone() }
 }
 
 priv fn claim(mut session: bfits.live_session.Session, args: bfits.LiveRun, pieces: Vec<Piece>) -> Vec<bfits.paths.Source> needs { std.sys.Fs } fails { bfits.paths.Refusal } {

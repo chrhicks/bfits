@@ -37,14 +37,14 @@ pub struct Saved {
 
 pub fn picture(mut session: bfits.live_session.Session, out: str, bin: u64) -> Drawn needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
     if bin < 1 || bin > 8 { fail problem("bad-field", "bin must be 1 to 8") }
-    let .Some(cell) = bfits.live_render.cell_of(bin, session.settings.bin) else {
+    let .Some(cell) = bfits_core.live_render.cell_of(bin, session.settings.bin) else {
         fail problem("bad-field", "bin $bin does not fit an accumulator binned by ${session.settings.bin}")
     }
     allowed(session, out, .Png)?
     draw(mut session, out, cell, .None)?
 }
 
-pub fn crop(mut session: bfits.live_session.Session, out: str, area: bfits.live_render.Box) -> Drawn needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+pub fn crop(mut session: bfits.live_session.Session, out: str, area: bfits_core.live_render.Box) -> Drawn needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
     allowed(session, out, .Png)?
     if area.objection(session.canvas.width, session.canvas.height) is .Some(reason) { fail problem("out-of-bounds", reason) }
     draw(mut session, out, 1, .Some(area))?
@@ -55,9 +55,9 @@ priv fn allowed(session: bfits.live_session.Session, out: str, written: bfits.pa
     try { session.known.check(out, written)? } catch { bfits.paths.Refusal { reason } => fail problem("refused-path", reason) }
 }
 
-priv fn draw(mut session: bfits.live_session.Session, out: str, cell: u64, area: Option<bfits.live_render.Box>) -> Drawn needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+priv fn draw(mut session: bfits.live_session.Session, out: str, cell: u64, area: Option<bfits_core.live_render.Box>) -> Drawn needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
     let start = std.perf.now_ns()
-    let shown = bfits.live_render.Shown { canvas: session.canvas, ground: session.ground(), tone: session.settings.tone, bin: session.settings.bin, bottom_up: session.is_bottom_up(), threads: session.settings.threads }
+    let shown = bfits_core.live_render.Shown { canvas: session.canvas, ground: session.ground(), tone: session.settings.tone, bin: session.settings.bin, bottom_up: session.is_bottom_up(), threads: session.settings.threads }
     session.view.prepare(shown)
     let ready = std.perf.now_ns()
     let drawn = if area is .Some(box) { session.view.crop(shown, box) } else { session.view.picture(shown, cell) }
@@ -76,7 +76,7 @@ pub fn save(session: bfits.live_session.Session, out: str) -> Saved needs { std.
     allowed(session, out, .Fits)?
     let start = std.perf.now_ns()
     let facts = session.facts()
-    let shown = bfits.live_render.Shown { canvas: session.canvas, ground: session.ground(), tone: session.settings.tone, bin: session.settings.bin, bottom_up: session.is_bottom_up(), threads: session.settings.threads }
+    let shown = bfits_core.live_render.Shown { canvas: session.canvas, ground: session.ground(), tone: session.settings.tone, bin: session.settings.bin, bottom_up: session.is_bottom_up(), threads: session.settings.threads }
     try { bfits.live_render.save(out, bfits.fits_out.PROGRAM, facts, shown)? } catch { std.sys.IoError { kind, .. } => fail problem("write-failed", "cannot write $out: $kind") }
     Saved { width: facts.width, height: facts.height, scale: facts.scale, pedestal: facts.pedestal, nanoseconds: std.perf.now_ns() - start }
 }
@@ -99,7 +99,7 @@ pub fn describe(mut w: std.json.Writer, added: bfits.live_session.Added) {
     number_or_null(mut w, "elongation", if measured is .Some(one) { bfits.stack_report.rounded_if(one.elongation, 3) } else { .None })
     count_or_null(mut w, "votes", if measured is .Some(one) { Option<u64>.Some(one.votes) } else { .None })
     count_or_null(mut w, "pairs", if measured is .Some(one) { Option<u64>.Some(one.pairs) } else { .None })
-    let found: Option<bfits.transforms.Found> = if measured is .Some(one) { one.found.clone() } else { .None }
+    let found: Option<bfits_core.register.Found> = if measured is .Some(one) { one.found.clone() } else { .None }
     if found is .Some(place) {
         let shift = place.map.shift()
         w.field_f64("rmsPixels", bfits.stack_report.rounded(place.rms, 4))

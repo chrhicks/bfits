@@ -176,7 +176,7 @@ priv fn act(mut session: bfits.live_session.Session, line: Line, verb: Verb, mut
             tell_drawn(mut w, session, out, drawn)
         }
         .Crop => {
-            let area = bfits.live_render.Box { x: line.x ?? 0, y: line.y ?? 0, width: line.width ?? 0, height: line.height ?? 0 }
+            let area = bfits_core.live_render.Box { x: line.x ?? 0, y: line.y ?? 0, width: line.width ?? 0, height: line.height ?? 0 }
             let drawn = bfits.live_output.crop(mut session, out, area)?
             w.field_u64("x", area.x)
             w.field_u64("y", area.y)

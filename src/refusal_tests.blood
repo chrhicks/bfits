@@ -47,7 +47,7 @@ test "no output may touch an input or another output" {
             }
         }
         assert code([light.clone(), "--out", "$root/a.fit", "--json", "$root/a.fit"]) == 2
-        assert code([light.clone(), "--out", "$root/a.fit", "--preview", "$root/../${bfits.paths.file_name(root)}/a.fit"]) == 2
+        assert code([light.clone(), "--out", "$root/a.fit", "--preview", "$root/../${bfits_core.names.file_name(root)}/a.fit"]) == 2
         assert code(["--list", "$root/list.txt", "--out", "$root/list.txt"]) == 2
         assert code(["$root/in", "--out", "$root/in/new.fit"]) == 2
         assert code([light.clone(), "--out", "$root/a.fit", "--load-transforms", "$root/kept.txt", "--save-transforms", "$root/kept.txt"]) == 2

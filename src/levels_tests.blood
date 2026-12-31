@@ -1,7 +1,7 @@
-namespace bfits.levels
+namespace bfits_core.levels
 
 fn counted(values: Vec<u64>) -> Vec<u32> {
-    let hist = Vec.filled<u32>(bfits.kernel.LEVELS, 0)
+    let hist = Vec.filled<u32>(bfits_core.kernel.LEVELS, 0)
     for value in values { hist[value] += 1 }
     hist
 }
@@ -27,8 +27,8 @@ test "noise averages the middle two sites" {
     for mad in [30u64, 23, 24, 30] {
         for n in counted([500 - mad, 500, 500 + mad]) { sites.push(n) }
     }
-    assert bfits.report.number(site_noise(sites), 1) == "40"
-    assert bfits.report.number(mono_noise(counted([493, 500, 507])), 1) == "10.4"
+    assert bfits_core.number.trimmed(site_noise(sites), 1) == "40"
+    assert bfits_core.number.trimmed(mono_noise(counted([493, 500, 507])), 1) == "10.4"
 }
 
 test "the median becomes the target" {

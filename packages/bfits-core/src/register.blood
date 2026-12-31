@@ -1,0 +1,90 @@
+namespace bfits_core.register
+
+pub struct Found {
+    pub map: bfits_core.align.Homography
+    pub rms: f64
+    pub star_gain: Option<f64>
+    pub levels: bfits_core.normal.Levels
+}
+
+pub struct Measured {
+    pub stars: u64
+    pub hfd: Option<f64>
+    pub elongation: Option<f64>
+    pub votes: u64
+    pub pairs: u64
+    pub failure: Option<bfits_core.shot.Exclusion>
+    pub found: Option<Found>
+}
+
+pub struct Scan {
+    pub stars: Vec<bfits_core.pose.Star>
+    pub count: u64
+    pub hfd: Option<f64>
+    pub elongation: Option<f64>
+    pub tiles: Vec<bfits_core.normal.Tile>
+}
+
+pub fn Scan.of(file: [u8], header: bfits_core.fits.Header, masters: bfits_core.cal.Masters, dark: Option<u64>, limits: bfits_core.stars.Limits, threads: u64) -> Option<Scan> needs { std.tasks.Tasks } {
+    if file.len() < header.data_at + header.data_len { return .None }
+    let catalogue = bfits_core.floats.find(header.pixels(file), header, limits, threads)
+    .Some(Scan {
+        stars: bfits_core.normal.without_vignetting(bfits_core.pose.brightest(catalogue), masters),
+        count: catalogue.stars.len(),
+        hfd: catalogue.hfd,
+        elongation: catalogue.elongation,
+        tiles: bfits_core.normal.tiles(file, header, masters, dark, threads),
+    })
+}
+
+pub fn best_reference(scans: Vec<Option<Scan>>) -> Option<u64> {
+    let counts: Vec<u64> = []
+    for scan in scans {
+        if scan is .Some(one) { counts.push(one.count) }
+    }
+    if counts.is_empty() { return .None }
+    counts.sort()
+    let least = counts[counts.len() / 2]
+    let best: Option<u64> = .None
+    let smallest = std.f64.INFINITY
+    let roundest = std.f64.INFINITY
+    for i in 0..scans.len() {
+        if scans[i] is .Some(one) {
+            let blur = (one.hfd ?? std.f64.INFINITY) * (one.elongation ?? std.f64.INFINITY)
+            let shape = one.elongation ?? std.f64.INFINITY
+            if 2 * one.count >= least && (blur < smallest || blur == smallest && shape < roundest) {
+                best = .Some(i)
+                smallest = blur
+                roundest = shape
+            }
+        }
+    }
+    best
+}
+
+pub fn aligned(reference: Scan, shapes: bfits_core.pose.Shapes, scan: Option<Scan>, header: bfits_core.fits.Header, is_reference: bool) -> Option<bfits_core.register.Measured> {
+    let .Some(frame) = scan else { return .None }
+    let measured = bfits_core.register.Measured { stars: frame.count, hfd: frame.hfd, elongation: frame.elongation, votes: 0, pairs: 0, failure: .None, found: .None }
+    if is_reference {
+        let map = bfits_core.align.Homography.identity(header.width, header.height)
+        measured.pairs = frame.stars.len()
+        measured.found = .Some(bfits_core.register.Found { map, rms: 0.0, star_gain: .Some(1.0), levels: bfits_core.normal.levels(frame.tiles, map, header.width, header.height) })
+        return .Some(measured)
+    }
+    let identity = bfits_core.align.Homography.identity(header.width, header.height)
+    let vote = bfits_core.pose.vote(shapes, bfits_core.pose.Shapes.of(frame.stars), identity.centre_x, identity.centre_y)
+    measured.votes = vote.votes
+    match bfits_core.align.refine(reference.stars, frame.stars, vote, header.width, header.height) {
+        .Aligned { alignment } => {
+            measured.pairs = alignment.pairs.len()
+            measured.found = .Some(bfits_core.register.Found {
+                map: alignment.map,
+                rms: alignment.rms,
+                star_gain: bfits_core.normal.star_gain(alignment.pairs),
+                levels: bfits_core.normal.levels(frame.tiles, alignment.map, header.width, header.height),
+            })
+        }
+        .Failed { why } => { measured.failure = .Some(why) }
+    }
+    .Some(measured)
+}

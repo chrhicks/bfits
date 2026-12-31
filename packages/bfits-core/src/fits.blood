@@ -1,0 +1,415 @@
+namespace bfits_core.fits
+
+const BLOCK: u64 = 2880
+const CARD: u64 = 80
+const VALUE_AT: u64 = 10
+const LARGEST_SIDE: f64 = 4294967295.0
+const LARGEST_PIXEL_COUNT: u64 = 4294967295
+const FULL_CIRCLE_ARCSEC: f64 = 1296000.0
+const RADIANS_TO_ARCSEC_MICRONS: f64 = 206.265
+pub const FULL_SCALE: f32 = 65535.0
+const NOT_FINITE: u32 = 0x7f800000
+const BRIGHTEST_OF_ONE: f32 = 1.5
+const BRIGHTEST_COUNT: f32 = 72000.0
+
+@derive(Eq)
+pub enum Refusal {
+    NotFits
+    Truncated
+    Missing { keyword: str }
+    Invalid { keyword: str }
+    Unsupported { keyword: str }
+    NegativePixels
+    BlankPixels
+    NothingFinite
+    TooBright
+    Container { reason: str }
+}
+
+pub fn Refusal.message(refusal: Refusal) -> str {
+    match refusal {
+        .NotFits => "not a FITS file",
+        .Truncated => "truncated",
+        .Missing(keyword) => "missing $keyword",
+        .Invalid(keyword) => "invalid $keyword",
+        .Unsupported(keyword) => "unsupported $keyword",
+        .NegativePixels => "unsupported signed pixels: some are below zero, and only 16-bit data from 0 up can be measured",
+        .BlankPixels => "unsupported BLANK: frames that mark missing pixels can't be measured",
+        .NothingFinite => "unsupported pixels: every one is NaN or infinite",
+        .TooBright => "unsupported 32-bit float pixels: lights must run from 0 to 1 or in camera counts up to 72000",
+        .Container(reason) => reason.clone(),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Channel { Red, Green, Blue }
+
+@derive(Copy, Eq)
+pub enum Sensor {
+    Mono
+    Bayer { sites: [Channel; 4] }
+}
+
+@derive(Copy, Eq)
+pub enum Samples { Signed, Unsigned }
+
+@derive(Copy, Eq)
+pub enum Stored { Integers, Floats, NormalisedFloats }
+
+@derive(Copy)
+pub struct Header {
+    pub width: u64
+    pub height: u64
+    pub data_at: u64
+    pub data_len: u64
+    pub samples: Samples
+    pub stored: Stored
+    pub sensor: Sensor
+    pub bottom_up: bool
+    pub light: bool
+    pub has_missing: bool = false
+    pub largest: f32 = 0.0
+    pub arcsec_per_pixel: Option<f64>
+}
+
+pub fn outline(cards: [u8], data_at: u64, file_len: u64) -> Header fails { Refusal } {
+    if logical(cards, "SIMPLE")? != .Some(true) { fail Refusal.NotFits }
+    if data_at > file_len { fail Refusal.Truncated }
+    let room = Room { data_at, bytes: file_len - data_at }
+    if number(cards, "BITPIX")? == .Some(-32.0) { return floats_laid_out(cards, room)? }
+    expect(cards, "BITPIX", 16.0)?
+    expect(cards, "NAXIS", 2.0)?
+    if (number(cards, "BSCALE")? ?? 1.0) != 1.0 { fail Refusal.Unsupported("BSCALE") }
+    let header = laid_out(cards, room, 2)?
+    if states(cards, "BLANK") { fail Refusal.BlankPixels }
+    header.samples = samples(cards)?
+    header
+}
+
+pub fn Header.needs_look(header: Header) -> bool { header.stored != .Integers || header.samples == .Signed }
+
+pub fn Header.pixels(header: Header, data: [u8]) -> [u8] from { data } { data[header.data_at..header.data_at + header.data_len] }
+
+pub fn Header.of_light(header: Header, data: [u8]) -> Header fails { Refusal } { header.as_light(header.extent(header.pixels(data)))? }
+
+pub fn Header.as_light(header: Header, found: Extent) -> Header fails { Refusal } {
+    if header.stored == .Integers { return header.as_integers(found)? }
+    let seen = header
+    if found.missing == header.width * header.height { fail Refusal.NothingFinite }
+    if found.largest > BRIGHTEST_COUNT { fail Refusal.TooBright }
+    seen.stored = if found.largest <= BRIGHTEST_OF_ONE { .NormalisedFloats } else { .Floats }
+    seen.has_missing = found.missing > 0
+    seen.largest = found.largest
+    seen
+}
+
+pub fn Header.of_calibration(header: Header, data: [u8]) -> Header fails { Refusal } { header.as_calibration(header.extent(header.pixels(data)))? }
+
+pub fn Header.as_calibration(header: Header, found: Extent) -> Header fails { Refusal } {
+    if header.stored == .Integers { return header.as_integers(found)? }
+    if found.missing > 0 { fail Refusal.BlankPixels }
+    let seen = header
+    seen.stored = if found.largest <= 1.0 { .NormalisedFloats } else { .Floats }
+    seen
+}
+
+priv fn Header.as_integers(header: Header, found: Extent) -> Header fails { Refusal } {
+    if found.has_negative { fail Refusal.NegativePixels }
+    header
+}
+
+pub fn Header.extent(header: Header, pixels: [u8]) -> Extent {
+    if header.stored == .Integers { return Extent { has_negative: header.samples == .Signed && bfits_core.kernel.has_negative(pixels), ..Extent.empty() } }
+    extent_of_floats(pixels)
+}
+
+@derive(Copy)
+struct Room { data_at: u64, bytes: u64 }
+
+priv fn floats_laid_out(cards: [u8], room: Room) -> Header fails { Refusal } {
+    expect(cards, "NAXIS", 2.0)?
+    if (number(cards, "BSCALE")? ?? 1.0) != 1.0 { fail Refusal.Unsupported("BSCALE") }
+    if (number(cards, "BZERO")? ?? 0.0) != 0.0 { fail Refusal.Unsupported("BZERO") }
+    Header { stored: .Floats, ..laid_out(cards, room, 4)? }
+}
+
+@derive(Copy)
+pub struct Extent {
+    priv largest: f32
+    priv missing: u64
+    priv has_negative: bool
+}
+
+pub fn Extent.empty() -> Extent { Extent { largest: -std.f32.MAX, missing: 0, has_negative: false } }
+
+pub fn Extent.with(one: Extent, other: Extent) -> Extent { Extent { largest: std.f32.max(one.largest, other.largest), missing: one.missing + other.missing, has_negative: one.has_negative || other.has_negative } }
+
+@overflow(wrap)
+priv fn extent_of_floats(bytes: [u8]) -> Extent {
+    let found = Extent.empty()
+    for i in 0..bytes.len() / 4 {
+        let bits = float_bits(bytes, i)
+        if bits & NOT_FINITE == NOT_FINITE { found.missing += 1 } else { found.largest = std.f32.max(found.largest, std.f32.from_bits(bits)) }
+    }
+    found
+}
+
+pub fn Header.unit(header: Header) -> f32 { if header.stored == .NormalisedFloats { FULL_SCALE } else { 1.0 } }
+
+pub fn Header.sample_bytes(header: Header) -> u64 {
+    match header.stored {
+        .Integers => 2,
+        .Floats | .NormalisedFloats => 4,
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn float_bits(bytes: [u8], i: u64) -> u32 {
+    bytes[4 * i].to_u32() << 24 | bytes[4 * i + 1].to_u32() << 16 | bytes[4 * i + 2].to_u32() << 8 | bytes[4 * i + 3].to_u32()
+}
+
+pub fn check_start(file: [u8]) fails { Refusal } {
+    if file.len() < CARD || !names(file[..CARD], "SIMPLE") { fail Refusal.NotFits }
+    let _ = data_start(file)?
+}
+
+priv fn laid_out(cards: [u8], room: Room, sample_bytes: u64) -> Header fails { Refusal } {
+    let width = side(cards, "NAXIS1")?
+    let height = side(cards, "NAXIS2")?
+    let data_len = pixel_count(width, height)? * sample_bytes
+    if data_len > room.bytes { fail Refusal.Truncated }
+    Header {
+        width,
+        height,
+        data_at: room.data_at,
+        data_len,
+        samples: .Unsigned,
+        stored: .Integers,
+        sensor: sensor(cards, width, height)?,
+        bottom_up: bottom_up(cards)?,
+        light: light(cards)?,
+        arcsec_per_pixel: scale(cards)?,
+    }
+}
+
+priv fn data_start(file: [u8]) -> u64 fails { Refusal } {
+    let at: u64 = 0
+    while file.len() - at >= CARD {
+        if is_end(file[at..at + CARD]) {
+            let blocks = at / BLOCK + 1
+            if blocks * BLOCK > file.len() { fail Refusal.Truncated }
+            return blocks * BLOCK
+        }
+        at += CARD
+    }
+    fail Refusal.Truncated
+}
+
+priv fn is_end(card: [u8]) -> bool {
+    card[0] == 'E' && card[1] == 'N' && card[2] == 'D' && card[3..].all { c => c == ' ' }
+}
+
+priv fn names(card: [u8], keyword: str) -> bool {
+    let name: [u8] = keyword
+    for i in 0..8 {
+        let want: u8 = if i < name.len() { name[i] } else { ' ' }
+        if card[i] != want { return false }
+    }
+    card[8] == '=' && card[9] == ' '
+}
+
+priv fn value_of(cards: [u8], keyword: str) -> Option<[u8]> from { cards } {
+    let at: u64 = 0
+    while at + CARD <= cards.len() {
+        let card = cards[at..at + CARD]
+        if is_end(card) { return .None }
+        if names(card, keyword) { return .Some(trimmed(card[VALUE_AT..])) }
+        at += CARD
+    }
+    .None
+}
+
+priv fn states(cards: [u8], keyword: str) -> bool { value_of(cards, keyword) is .Some(value) && !before_comment(value).is_empty() }
+
+priv fn trimmed(text: [u8]) -> [u8] from { text } {
+    let from: u64 = 0
+    let to = text.len()
+    while from < to && text[from] == ' ' { from += 1 }
+    while to > from && text[to - 1] == ' ' { to -= 1 }
+    text[from..to]
+}
+
+priv fn before_comment(value: [u8]) -> [u8] from { value } {
+    let to: u64 = 0
+    while to < value.len() && value[to] != '/' { to += 1 }
+    trimmed(value[..to])
+}
+
+pub fn number(cards: [u8], keyword: str) -> Option<f64> fails { Refusal } {
+    let .Some(value) = value_of(cards, keyword) else { return .None }
+    let digits = before_comment(value)
+    if digits.is_empty() { return .None }
+    let .Some(parsed) = decimal(digits) else { fail Refusal.Invalid(keyword.clone()) }
+    .Some(parsed)
+}
+
+pub fn number_if_valid(cards: [u8], keyword: str) -> Option<f64> {
+    let .Some(value) = value_of(cards, keyword) else { return .None }
+    if value.is_empty() || value[0] != '\'' { return decimal(before_comment(value)) }
+    let .Some(written) = quoted(value) else { return .None }
+    decimal(std.bytes.of_str(written))
+}
+
+priv fn decimal(digits: [u8]) -> Option<f64> {
+    let plain = std.bytes.Bytes.new()
+    for c in digits {
+        match c {
+            '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9' | '+' | '-' | '.' => plain.push_byte(c),
+            'E' | 'e' | 'D' | 'd' => plain.push_byte('e'),
+            _ => return .None,
+        }
+    }
+    let parsed = try { std.num.parse_f64(plain.to_str()?)? } catch { std.Malformed { .. } => return .None }
+    if parsed.is_finite() { .Some(parsed) } else { .None }
+}
+
+pub fn upper(text: str) -> str {
+    let raised = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(text) { raised.push_byte(if c >= 'a' && c <= 'z' { c ^ 0x20 } else { c }) }
+    raised.to_str() ?? ""
+}
+
+priv fn logical(cards: [u8], keyword: str) -> Option<bool> fails { Refusal } {
+    let .Some(value) = value_of(cards, keyword) else { return .None }
+    let flag = before_comment(value)
+    if flag.len() == 1 && flag[0] == 'T' { return .Some(true) }
+    if flag.len() == 1 && flag[0] == 'F' { return .Some(false) }
+    fail Refusal.Invalid(keyword.clone())
+}
+
+pub fn text(cards: [u8], keyword: str) -> Option<str> fails { Refusal } {
+    let .Some(value) = value_of(cards, keyword) else { return .None }
+    if before_comment(value).is_empty() { return .None }
+    let .Some(decoded) = quoted(value) else { fail Refusal.Invalid(keyword.clone()) }
+    if decoded.is_empty() { return .None }
+    .Some(decoded)
+}
+
+pub fn text_if_valid(cards: [u8], keyword: str) -> Option<str> {
+    let .Some(value) = value_of(cards, keyword) else { return .None }
+    if value.is_empty() { return .None }
+    quoted(value)
+}
+
+priv fn quoted(value: [u8]) -> Option<str> {
+    if value[0] != '\'' { return .None }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 1
+    loop {
+        if at >= value.len() { return .None }
+        if value[at] == '\'' {
+            if at + 1 < value.len() && value[at + 1] == '\'' { at += 1 } else { break }
+        }
+        out.push_byte(value[at])
+        at += 1
+    }
+    if !before_comment(value[at + 1..]).is_empty() { return .None }
+    try { .Some(std.text.from_utf8_slice(trimmed(out.view_of()))?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn expect(cards: [u8], keyword: str, wanted: f64) fails { Refusal } {
+    let .Some(found) = number(cards, keyword)? else { fail Refusal.Missing(keyword.clone()) }
+    if found != wanted { fail Refusal.Unsupported(keyword.clone()) }
+}
+
+priv fn side(cards: [u8], keyword: str) -> u64 fails { Refusal } {
+    let .Some(found) = number(cards, keyword)? else { fail Refusal.Missing(keyword.clone()) }
+    if found < 1.0 || found > LARGEST_SIDE || found != found.floor() { fail Refusal.Invalid(keyword.clone()) }
+    found.to_u64()
+}
+
+priv fn pixel_count(width: u64, height: u64) -> u64 fails { Refusal } {
+    let pixels = width * height
+    if pixels > LARGEST_PIXEL_COUNT { fail Refusal.Unsupported("NAXIS1 x NAXIS2") }
+    pixels
+}
+
+priv fn samples(cards: [u8]) -> Samples fails { Refusal } {
+    let zero = number(cards, "BZERO")? ?? 0.0
+    if zero == 32768.0 { return .Unsigned }
+    if zero == 0.0 { return .Signed }
+    fail Refusal.Unsupported("BZERO")
+}
+
+priv fn parity(cards: [u8], keyword: str) -> u64 fails { Refusal } {
+    let offset = number(cards, keyword)? ?? 0.0
+    if offset != offset.floor() || offset.abs() > LARGEST_SIDE { fail Refusal.Invalid(keyword.clone()) }
+    (offset.to_i64() & 1).to_u64()
+}
+
+priv fn sensor(cards: [u8], width: u64, height: u64) -> Sensor fails { Refusal } {
+    let stated = text(cards, "BAYERPAT")?
+    let is_stated = stated.is_some()
+    let pattern = upper(stated ?? text_if_valid(cards, "COLORTYP") ?? "")
+    let top_left: [Channel; 4] = match pattern {
+        "RGGB" => [.Red, .Green, .Green, .Blue],
+        "BGGR" => [.Blue, .Green, .Green, .Red],
+        "GRBG" => [.Green, .Red, .Blue, .Green],
+        "GBRG" => [.Green, .Blue, .Red, .Green],
+        _ => {
+            if is_stated { fail Refusal.Unsupported("BAYERPAT") }
+            if pattern.contains("TRANS") { fail Refusal.Unsupported("COLORTYP") }
+            return .Mono
+        }
+    }
+    if width < 2 { fail Refusal.Unsupported("NAXIS1") }
+    if height < 2 { fail Refusal.Unsupported("NAXIS2") }
+    let right = parity(cards, "XBAYROFF")?
+    let down = parity(cards, "YBAYROFF")?
+    let sites = top_left
+    for site in 0..4 {
+        sites[site] = top_left[((site / 2 + down) & 1) * 2 + ((site + right) & 1)]
+    }
+    .Bayer(sites)
+}
+
+priv fn bottom_up(cards: [u8]) -> bool fails { Refusal } {
+    let order = text(cards, "ROWORDER")? ?? "BOTTOM-UP"
+    match order {
+        "TOP-DOWN" => false,
+        "BOTTOM-UP" => true,
+        _ => fail Refusal.Unsupported("ROWORDER"),
+    }
+}
+
+priv fn light(cards: [u8]) -> bool fails { Refusal } {
+    let .Some(kind) = text(cards, "IMAGETYP")? else { return true }
+    let word: [u8] = kind
+    let wanted: [u8; 5] = b"light"
+    if word.len() < 5 || word.len() > 5 && word[5] != ' ' { return false }
+    for i in 0..5 {
+        if word[i] | 0x20 != wanted[i] { return false }
+    }
+    true
+}
+
+priv fn positive(cards: [u8], keyword: str) -> Option<f64> fails { Refusal } {
+    let .Some(found) = number(cards, keyword)? else { return .None }
+    if found > 0.0 { .Some(found) } else { .None }
+}
+
+priv fn scale(cards: [u8]) -> Option<f64> fails { Refusal } {
+    let .Some(arcsec) = stated_scale(cards)? else { return .None }
+    if arcsec > 0.0 && arcsec <= FULL_CIRCLE_ARCSEC { .Some(arcsec) } else { .None }
+}
+
+priv fn stated_scale(cards: [u8]) -> Option<f64> fails { Refusal } {
+    let pixel = positive(cards, "XPIXSZ")? ?? number_if_valid(cards, "PIXSIZE1") ?? 0.0
+    let focal = positive(cards, "FOCALLEN")?
+    let written = positive(cards, "SCALE")?
+    if focal is .Some(millimetres) {
+        if pixel > 0.0 { return .Some(RADIANS_TO_ARCSEC_MICRONS * pixel / millimetres) }
+    }
+    written
+}

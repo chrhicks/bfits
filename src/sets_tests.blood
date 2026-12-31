@@ -251,8 +251,8 @@ test "frames keep the order of the arguments and count once" {
         let folder = std.path.join(dir.path(), "in")
         let list = std.path.join(dir.path(), "list.txt")
         std.sys.Fs.write_atomic(list, "in/b.fits\n\n  \nin/a.fit\r\n")?
-        assert [bfits.paths.file_name(source.path) for source in bfits.paths.sources([c.clone(), folder.clone()])?] == ["c.fits", "a.fit", "b.fits"]
-        assert [bfits.paths.file_name(path) for path in bfits.paths.listed(list)?] == ["b.fits", "a.fit"]
+        assert [bfits_core.names.file_name(source.path) for source in bfits.paths.sources([c.clone(), folder.clone()])?] == ["c.fits", "a.fit", "b.fits"]
+        assert [bfits_core.names.file_name(path) for path in bfits.paths.listed(list)?] == ["b.fits", "a.fit"]
         let asked = only([c.clone()])
         asked.reference = .Some(std.path.join(folder, "b.fits"))
         let plan = night(asked)?
@@ -261,8 +261,8 @@ test "frames keep the order of the arguments and count once" {
     }
 }
 
-priv fn kind_of(stated: str) -> bfits.labels.Kind fails { bfits.fits.Refusal } {
-    bfits.labels.kind(bfits.scene.file(bfits.scene.standard(4, 4, ["IMAGETYP= '$stated'"]), Vec.filled<u16>(16, 500), true)[..2880])?
+priv fn kind_of(stated: str) -> bfits_core.labels.Kind fails { bfits_core.fits.Refusal } {
+    bfits_core.labels.kind(bfits.scene.file(bfits.scene.standard(4, 4, ["IMAGETYP= '$stated'"]), Vec.filled<u16>(16, 500), true)[..2880])?
 }
 
 test "frame types in other programs' spelling" {
@@ -342,7 +342,7 @@ priv fn dark_names(asked: Asked) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks
 
 priv fn live_dark_names(asked: Asked) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken, std.sys.IoError } {
     let request = request_of(asked)?
-    let .Some(shot) = bfits.sets.look_at(asked.lights[0], std.sys.Fs.read(asked.lights[0])?, request.reading).shot else { return [] }
+    let .Some(shot) = bfits_core.shot.look_at(asked.lights[0], std.sys.Fs.read(asked.lights[0])?, request.reading).shot else { return [] }
     let darks = bfits.sets.library(request, shot)?.darks
     let .Some(group) = bfits.sets.matching_dark(darks, shot, request.tolerance()) else { return [] }
     [one.name.clone() for one in darks[group].shots]

@@ -112,7 +112,7 @@ test "the result, model, preview and report are written under the name of bfits"
         for name in ["out.fits", "model.fits"] {
             let file = std.sys.Fs.read("$root/$name")?
             assert file.len() % 2880 == 0
-            assert bfits.fits.text(file, "PROGRAM")? == Option.Some("bfits 1.3.1")
+            assert bfits_core.fits.text(file, "PROGRAM")? == Option.Some("bfits 1.3.1")
             let cards = file[0..2880].to_vec().to_str()?
             assert !cards.contains(root) && cards.contains("SITELAT = 33.45") == (name == "out.fits") && cards.contains("Planted Person") == (name == "out.fits")
         }

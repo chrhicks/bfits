@@ -23,13 +23,13 @@ pub fn stars(seed: u64) -> Vec<Spot> {
     all
 }
 
-pub fn turned(degrees: f64, right: f64, down: f64) -> bfits.align.Homography {
+pub fn turned(degrees: f64, right: f64, down: f64) -> bfits_core.align.Homography {
     let angle = degrees * std.f64.PI / 180.0
     let scale = WIDTH.to_f64() / 2.0
-    bfits.align.Homography.new(WIDTH, HEIGHT, [angle.cos(), -angle.sin(), right / scale, angle.sin(), angle.cos(), down / scale, 0.0, 0.0])
+    bfits_core.align.Homography.new(WIDTH, HEIGHT, [angle.cos(), -angle.sin(), right / scale, angle.sin(), angle.cos(), down / scale, 0.0, 0.0])
 }
 
-pub fn seen(stars: Vec<Spot>, map: bfits.align.Homography) -> Vec<f64> {
+pub fn seen(stars: Vec<Spot>, map: bfits_core.align.Homography) -> Vec<f64> {
     let light = Vec.filled<f64>(WIDTH * HEIGHT, 0.0)
     for star in stars {
         let at = map.apply(star.x, star.y)

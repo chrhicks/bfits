@@ -39,26 +39,9 @@ pub struct SavedFrame {
     pub noise: Vec<f64>
 }
 
-pub struct Found {
-    pub map: bfits.align.Homography
-    pub rms: f64
-    pub star_gain: Option<f64>
-    pub levels: bfits.normal.Levels
-}
-
-pub struct Measured {
-    pub stars: u64
-    pub hfd: Option<f64>
-    pub elongation: Option<f64>
-    pub votes: u64
-    pub pairs: u64
-    pub failure: Option<bfits.sets.Exclusion>
-    pub found: Option<Found>
-}
-
 pub struct Settings {
-    pub stars: bfits.stars.Limits
-    pub rules: bfits.cal.Rules
+    pub stars: bfits_core.stars.Limits
+    pub rules: bfits_core.cal.Rules
     pub temperature_tolerance: f64
     pub ask: bfits_fits.Ask = bfits_fits.Ask {}
 }
@@ -115,7 +98,7 @@ priv fn light_id(light: bfits.sets.Light) -> Option<str> needs { std.sys.Fs } {
     if light.shot is .Some(shot) { file_id(shot.path) } else { .None }
 }
 
-priv fn set_id(shots: Vec<bfits.sets.Shot>, threads: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.sets.Broken } {
+priv fn set_id(shots: Vec<bfits_core.shot.Shot>, threads: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.sets.Broken } {
     if shots.is_empty() { return "none" }
     let ids = std.tasks.for_n_bounded(shots.len(), threads) { i => file_id(shots[i].path) }
     let text = ""
@@ -152,7 +135,7 @@ priv fn SavedFrame.is_sound(frame: SavedFrame) -> bool {
     shaped && three(frame.sky) && three(frame.noise) && frame.noise.all { x => x > 0.0 }
 }
 
-priv fn failure_named(text: str) -> Option<bfits.sets.Exclusion> {
+priv fn failure_named(text: str) -> Option<bfits_core.shot.Exclusion> {
     match text {
         "no-match" => .Some(.NoMatch),
         "few-pairs" => .Some(.FewPairs),
@@ -163,8 +146,8 @@ priv fn failure_named(text: str) -> Option<bfits.sets.Exclusion> {
 
 priv fn triple(values: Vec<f64>) -> [f64; 3] { [values[0], values[1], values[2]] }
 
-pub fn SavedReference.levels(reference: SavedReference) -> bfits.normal.Levels {
-    bfits.normal.Levels { sky: triple(reference.sky), noise: triple(reference.noise) }
+pub fn SavedReference.levels(reference: SavedReference) -> bfits_core.normal.Levels {
+    bfits_core.normal.Levels { sky: triple(reference.sky), noise: triple(reference.noise) }
 }
 
 pub fn Saved.record(saved: Saved, id: str) -> Option<SavedFrame> {
@@ -174,30 +157,30 @@ pub fn Saved.record(saved: Saved, id: str) -> Option<SavedFrame> {
     .None
 }
 
-pub fn Saved.find(saved: Saved, id: str, darks: str, header: bfits.fits.Header) -> Option<Measured> {
+pub fn Saved.find(saved: Saved, id: str, darks: str, header: bfits_core.fits.Header) -> Option<bfits_core.register.Measured> {
     for frame in saved.frames {
         if frame.id == id && frame.darks == darks { return .Some(frame.measured(header)) }
     }
     .None
 }
 
-priv fn SavedFrame.measured(frame: SavedFrame, header: bfits.fits.Header) -> Measured {
-    let found: Option<Found> = .None
+priv fn SavedFrame.measured(frame: SavedFrame, header: bfits_core.fits.Header) -> bfits_core.register.Measured {
+    let found: Option<bfits_core.register.Found> = .None
     if frame.failure.is_none() {
         if frame.homography is .Some(h) {
-            found = .Some(Found {
-                map: bfits.align.Homography.new(header.width, header.height, [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]),
+            found = .Some(bfits_core.register.Found {
+                map: bfits_core.align.Homography.new(header.width, header.height, [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]),
                 rms: frame.rms ?? 0.0,
                 star_gain: frame.star_gain,
-                levels: bfits.normal.Levels { sky: triple(frame.sky), noise: triple(frame.noise) },
+                levels: bfits_core.normal.Levels { sky: triple(frame.sky), noise: triple(frame.noise) },
             })
         }
     }
-    let failure: Option<bfits.sets.Exclusion> = if frame.failure is .Some(why) { failure_named(why) } else { .None }
-    Measured { stars: frame.stars, hfd: frame.hfd, elongation: frame.elongation, votes: frame.votes, pairs: frame.pairs, failure, found }
+    let failure: Option<bfits_core.shot.Exclusion> = if frame.failure is .Some(why) { failure_named(why) } else { .None }
+    bfits_core.register.Measured { stars: frame.stars, hfd: frame.hfd, elongation: frame.elongation, votes: frame.votes, pairs: frame.pairs, failure, found }
 }
 
-pub fn SavedFrame.of(name: str, id: str, darks: str, measured: Measured) -> SavedFrame {
+pub fn SavedFrame.of(name: str, id: str, darks: str, measured: bfits_core.register.Measured) -> SavedFrame {
     let saved = SavedFrame {
         name: name.clone(),
         id: id.clone(),

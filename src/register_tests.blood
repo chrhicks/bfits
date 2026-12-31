@@ -3,7 +3,7 @@ namespace bfits.register_tests
 priv fn settings() -> bfits.transforms.Settings fails { cli.Usage } {
     bfits.transforms.Settings {
         stars: bfits.options.limits(20.0, 25.0, 300, 60000, 0.4)?,
-        rules: bfits.cal.Rules { limits: bfits.winsor.Limits { low: 3.0, high: 3.0 }, hot_sigma: 10.0, threads: 4 },
+        rules: bfits_core.cal.Rules { limits: bfits_core.winsor.Limits { low: 3.0, high: 3.0 }, hot_sigma: 10.0, threads: 4 },
         temperature_tolerance: 2.0,
     }
 }

@@ -405,12 +405,13 @@ bfits stack lights/ --out stack.fit \
 
 ## Workspace
 
-The repository is a seven-package Blood workspace (`workspace.blood`) with no
+The repository is an eight-package Blood workspace (`workspace.blood`) with no
 dependencies beyond Blood's standard library, its `image`, `http` and `tls.awslc`
 packages (the last one links AWS-LC) and on Linux `mallopt` from glibc, which keeps
 `stack` within `--max-mem`. No command needs another program:
 
-- `src/` — root `bfits` package (`analyze`, `preview`, `batch`, `stack`, `livestack`, CLI dispatch, FITS I/O, calibration, registration, warping, Winsorized clipping, and tests).
+- `src/` — root `bfits` package (`analyze`, `preview`, `batch`, `stack`, `livestack`, CLI dispatch, night grouping, memory budget and file I/O).
+- `packages/bfits-core/` — `bfits_core`, the arithmetic behind those commands on byte buffers: star measurement, calibration, registration, warping, Winsorized clipping, live accumulation and rendering. It opens no files and has no CLI or network dependency.
 - `packages/bfits-fits/` — `bfits_fits` FITS container library (multi-extension files, tile decompression, row reads, overscan trimming), used by every package that reads pictures.
 - `packages/bfits-bg/` — standalone `bfits_bg` library wired into `bfits background` (`bfits_bg.run_background`), usable independently inside any Blood workspace.
 - `packages/bfits-solve/` — standalone `bfits_solve` plate solver, wired into `bfits solve` (`bfits_solve.run_solve`).

@@ -2,39 +2,31 @@ namespace bfits.live_session
 
 const SHAPE_SNR: f64 = 25.0
 const MOST_SHAPED: u64 = 300
-const FEWEST_FIRST_STARS: u64 = 10
 const ALREADY_EXCLUDED: str = "already-excluded"
 
 pub struct Settings {
     pub bin: u64
-    pub kernel: bfits.warp.Kernel
-    pub stars: bfits.stars.Limits
-    pub rules: bfits.cal.Rules
-    pub hot: bfits.live_hot.Rule
+    pub kernel: bfits_core.warp.Kernel
+    pub stars: bfits_core.stars.Limits
+    pub rules: bfits_core.cal.Rules
+    pub hot: bfits_core.live_hot.Rule
     pub max_rms: f64
     pub threads: u64
-    pub tone: bfits.live_render.Tone
+    pub tone: bfits_core.live_render.Tone
     pub calibration: bfits.sets.Request
     pub excluded: Vec<str>
 }
 
-pub fn star_limits(snr: f64, saturation: u64, hot_fraction: f64) -> bfits.stars.Limits fails { cli.Usage } {
+pub fn star_limits(snr: f64, saturation: u64, hot_fraction: f64) -> bfits_core.stars.Limits fails { cli.Usage } {
     bfits.options.limits(snr, SHAPE_SNR, MOST_SHAPED, saturation, hot_fraction)?
 }
 
-struct Lead {
-    shot: bfits.sets.Shot
-    stars: Vec<bfits.pose.Star>
-    shapes: bfits.pose.Shapes
-    levels: bfits.normal.Levels
-}
-
 struct Calibration {
-    opened: Option<bfits.sets.Shot>
+    opened: Option<bfits_core.shot.Shot>
     library: bfits.sets.Library
     places: Vec<Option<u64>>
-    masters: bfits.cal.Masters
-    dead: Option<bfits.plane.Mask>
+    masters: bfits_core.cal.Masters
+    dead: Option<bfits_core.plane.Mask>
 }
 
 pub struct Session {
@@ -42,10 +34,10 @@ pub struct Session {
     pub frames: u64
     pub left_out: u64
     pub exposures: Vec<Option<f64>>
-    pub view: bfits.live_render.View
+    pub view: bfits_core.live_render.View
     pub known: bfits.paths.Protected
-    pub canvas: bfits.live_accum.Canvas
-    priv lead: Option<Lead>
+    pub canvas: bfits_core.live_accum.Canvas
+    priv lead: Option<bfits_core.live_frame.Lead>
     priv calibration: Calibration
     priv calibrated: Vec<bfits.sets.Light>
     priv added: Set<str>
@@ -77,14 +69,6 @@ pub struct Costs {
     pub total: u64
 }
 
-pub struct Blend {
-    pub gain: f64
-    pub gain_measured: bool
-    pub weight: f64
-    pub levels: bfits.normal.Levels
-    pub colours: u64
-}
-
 pub struct Added {
     pub name: str
     pub status: Status
@@ -92,8 +76,8 @@ pub struct Added {
     pub refusal: Option<str>
     pub frames: u64
     pub left_out: u64
-    pub measured: Option<bfits.transforms.Measured>
-    pub blend: Option<Blend>
+    pub measured: Option<bfits_core.register.Measured>
+    pub blend: Option<bfits_core.live_frame.Blend>
     pub dark_group: Option<u64>
     pub hot_pixels: Option<u64>
     pub costs: Costs
@@ -102,7 +86,7 @@ pub struct Added {
 
 priv fn Added.new(path: str) -> Added {
     Added {
-        name: bfits.paths.file_name(path),
+        name: bfits_core.names.file_name(path),
         status: .Excluded,
         reason: .None,
         refusal: .None,
@@ -129,11 +113,11 @@ pub fn Session.new(move settings: Settings, known: bfits.paths.Protected) -> Ses
         frames: 0,
         left_out: 0,
         exposures: [],
-        view: bfits.live_render.View.new(),
+        view: bfits_core.live_render.View.new(),
         known: known.clone(),
-        canvas: bfits.live_accum.Canvas { width: 0, height: 0, strips: [] },
+        canvas: bfits_core.live_accum.Canvas { width: 0, height: 0, strips: [] },
         lead: .None,
-        calibration: Calibration { opened: .None, library: bfits.sets.Library { darks: [], flats: [], offsets: [], offset: .None, notes: [] }, places: [], masters: uncalibrated(), dead: .None },
+        calibration: Calibration { opened: .None, library: bfits.sets.Library { darks: [], flats: [], offsets: [], offset: .None, notes: [] }, places: [], masters: bfits_core.cal.uncalibrated(), dead: .None },
         calibrated: [],
         added: Set.new(),
         excluded: Set.new(),
@@ -171,7 +155,7 @@ pub fn Session.add_picture(mut session: Session, path: str, ask: bfits_fits.Ask)
         true
     } catch { bfits.paths.Refusal { .. } => false }
     try {
-        if guarded { session.take(path, ask, mut added)? } else { added.because(.Excluded, bfits.sets.Exclusion.Unreadable.text()) }
+        if guarded { session.take(path, ask, mut added)? } else { added.because(.Excluded, bfits_core.shot.Exclusion.Unreadable.text()) }
     } catch {
         bfits.paths.Refusal { reason } => fail Failure { reason }
         bfits.sets.Broken { reason, is_refused } => fail Failure { reason, is_refused }
@@ -187,7 +171,7 @@ priv fn Session.take(mut session: Session, path: str, ask: bfits_fits.Ask, mut a
     let start = std.perf.now_ns()
     let real = try { std.sys.Fs.resolve(path)? } catch {
         std.sys.IoError { .. } => {
-            added.because(.Excluded, bfits.sets.Exclusion.Unreadable.text())
+            added.because(.Excluded, bfits_core.shot.Exclusion.Unreadable.text())
             return
         }
     }
@@ -202,12 +186,12 @@ priv fn Session.take(mut session: Session, path: str, ask: bfits_fits.Ask, mut a
     session.file.clear()
     try { std.sys.Fs.read_into(path, mut session.file)? } catch {
         std.sys.IoError { .. } => {
-            added.because(.Excluded, bfits.sets.Exclusion.Unreadable.text())
+            added.because(.Excluded, bfits_core.shot.Exclusion.Unreadable.text())
             return
         }
     }
     added.costs.read = std.perf.now_ns() - start
-    let seen = bfits.sets.look_at(path, session.file.view_of(), bfits.source.Reading { ask: ask.clone(), threads: session.settings.threads })
+    let seen = bfits_core.shot.look_at(path, session.file.view_of(), bfits_core.source.Reading { ask: ask.clone(), threads: session.settings.threads })
     session.unpacked = std.mem.take(mut seen.unpacked)
     if seen.kind is .Some(kind) {
         if kind != .Light && kind != .Unstated {
@@ -229,7 +213,7 @@ priv fn Session.take(mut session: Session, path: str, ask: bfits_fits.Ask, mut a
             session.exposures.push(shot.labels.exposure)
             if added.dark_group.is_some() { session.calibrated.push(bfits.sets.Light.of(shot, added.dark_group)) }
             session.added.insert(real)
-            bfits.source.add_notes(mut session.notes, shot.notes)
+            bfits_core.source.add_notes(mut session.notes, shot.notes)
             session.view.forget()
         }
         .Excluded => { let _ = session.excluded.insert(real) }
@@ -237,7 +221,7 @@ priv fn Session.take(mut session: Session, path: str, ask: bfits_fits.Ask, mut a
     }
 }
 
-priv fn Session.mismatch(session: Session, shot: bfits.sets.Shot) -> Option<bfits.sets.Exclusion> {
+priv fn Session.mismatch(session: Session, shot: bfits_core.shot.Shot) -> Option<bfits_core.shot.Exclusion> {
     let .Some(lead) = session.lead else { return .None }
     if !bfits.sets.same_setup(lead.shot, shot) { return .Some(.DifferentSetup) }
     if !bfits.sets.same_format(lead.shot, shot) { return .Some(.DifferentPixelFormat) }
@@ -246,14 +230,14 @@ priv fn Session.mismatch(session: Session, shot: bfits.sets.Shot) -> Option<bfit
     .None
 }
 
-priv fn Session.measure(mut session: Session, shot: bfits.sets.Shot, mut added: Added) needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken } {
+priv fn Session.measure(mut session: Session, shot: bfits_core.shot.Shot, mut added: Added) needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken } {
     let threads = session.settings.threads
     let start = std.perf.now_ns()
     session.open_library(shot)?
     if session.settings.calibration.wants.darks {
         if session.lead.is_none() { bfits.sets.require_exposure(session.calibration.library.darks, shot)? }
         let .Some(group) = bfits.sets.matching_dark(session.calibration.library.darks, shot, session.settings.calibration.tolerance()) else {
-            added.because(.Excluded, bfits.sets.Exclusion.NoMatchingDark.text())
+            added.because(.Excluded, bfits_core.shot.Exclusion.NoMatchingDark.text())
             return
         }
         added.dark_group = .Some(group)
@@ -264,11 +248,11 @@ priv fn Session.measure(mut session: Session, shot: bfits.sets.Shot, mut added: 
     let before_sky = std.perf.now_ns()
     let tiles = session.calibration.ready(file, shot.header, dark, session.settings.hot, threads, mut added)
     let before_stars = std.perf.now_ns()
-    let catalogue = bfits.floats.find(shot.header.pixels(file), shot.header, session.settings.stars, threads)
+    let catalogue = bfits_core.floats.find(shot.header.pixels(file), shot.header, session.settings.stars, threads)
     let before_align = std.perf.now_ns()
-    let stars = bfits.normal.without_vignetting(bfits.pose.brightest(catalogue), session.calibration.masters)
-    let measured = bfits.transforms.Measured { stars: catalogue.stars.len(), hfd: catalogue.hfd, elongation: catalogue.elongation, votes: 0, pairs: 0, failure: .None, found: .None }
-    let why = align(session.lead, stars, tiles, shot.header, session.settings.max_rms, threads, mut measured)
+    let stars = bfits_core.normal.without_vignetting(bfits_core.pose.brightest(catalogue), session.calibration.masters)
+    let measured = bfits_core.register.Measured { stars: catalogue.stars.len(), hfd: catalogue.hfd, elongation: catalogue.elongation, votes: 0, pairs: 0, failure: .None, found: .None }
+    let why = bfits_core.live_frame.align(session.lead, stars, tiles, shot.header, session.settings.max_rms, threads, mut measured)
     added.costs.sky = before_stars - before_sky
     added.costs.stars = before_align - before_stars
     added.costs.align = std.perf.now_ns() - before_align
@@ -278,61 +262,24 @@ priv fn Session.measure(mut session: Session, shot: bfits.sets.Shot, mut added: 
         return
     }
     let .Some(found) = measured.found else { return }
-    if session.lead.is_none() { session.lead = .Some(Lead { shot: shot.clone(), shapes: bfits.pose.Shapes.of(stars), stars, levels: found.levels }) }
+    if session.lead.is_none() { session.lead = .Some(bfits_core.live_frame.Lead { shot: shot.clone(), shapes: bfits_core.pose.Shapes.of(stars), stars, levels: found.levels }) }
     let .Some(lead) = session.lead else { return }
-    let blend = blend(lead.levels, found, bfits.cal.colours(shot.header.sensor))
+    let blend = bfits_core.live_frame.blend(lead.levels, found, bfits_core.cal.colours(shot.header.sensor))
     let before_adding = std.perf.now_ns()
     if !fits(session.canvas, shot.header, session.settings.bin) { session.canvas = canvas_for(shot.header, session.settings.bin) }
-    session.canvas.add(file, session.calibration.masters, bfits.live_accum.Frame { header: shot.header, dark, map: found.map.clone(), kernel: session.settings.kernel, gain: blend.gain, sky: found.levels.sky, weight: blend.weight }, session.settings.bin, threads)
+    session.canvas.add(file, session.calibration.masters, bfits_core.live_accum.Frame { header: shot.header, dark, map: found.map.clone(), kernel: session.settings.kernel, gain: blend.gain, sky: found.levels.sky, weight: blend.weight }, session.settings.bin, threads)
     added.costs.accumulate = std.perf.now_ns() - before_adding
     added.blend = .Some(blend)
     added.status = .Accepted
 }
 
-priv fn canvas_for(header: bfits.fits.Header, bin: u64) -> bfits.live_accum.Canvas { bfits.live_accum.Canvas.new(header.width / bin, header.height / bin, bfits.cal.colours(header.sensor)) }
+priv fn canvas_for(header: bfits_core.fits.Header, bin: u64) -> bfits_core.live_accum.Canvas { bfits_core.live_accum.Canvas.new(header.width / bin, header.height / bin, bfits_core.cal.colours(header.sensor)) }
 
-priv fn fits(canvas: bfits.live_accum.Canvas, header: bfits.fits.Header, bin: u64) -> bool {
-    canvas.width == header.width / bin && canvas.height == header.height / bin && canvas.colours() == bfits.cal.colours(header.sensor)
+priv fn fits(canvas: bfits_core.live_accum.Canvas, header: bfits_core.fits.Header, bin: u64) -> bool {
+    canvas.width == header.width / bin && canvas.height == header.height / bin && canvas.colours() == bfits_core.cal.colours(header.sensor)
 }
 
-pub fn uncalibrated() -> bfits.cal.Masters { bfits.cal.Masters { darks: [], relief: .None, flagged: [] } }
-
-priv fn align(lead: Option<Lead>, stars: Vec<bfits.pose.Star>, tiles: Vec<bfits.normal.Tile>, header: bfits.fits.Header, max_rms: f64, threads: u64, mut measured: bfits.transforms.Measured) -> Option<bfits.sets.Exclusion> needs { std.tasks.Tasks } {
-    let identity = bfits.align.Homography.identity(header.width, header.height)
-    let .Some(first) = lead else {
-        if stars.len() < FEWEST_FIRST_STARS { return .Some(.FewStars) }
-        measured.pairs = stars.len()
-        measured.found = .Some(bfits.transforms.Found { map: identity.clone(), rms: 0.0, star_gain: .Some(1.0), levels: bfits.normal.levels(tiles, identity, header.width, header.height) })
-        return .None
-    }
-    let vote = bfits.pose.vote_in_parallel(first.shapes, bfits.pose.Shapes.of(stars), identity.centre_x, identity.centre_y, threads)
-    measured.votes = vote.votes
-    match bfits.align.refine(first.stars, stars, vote, header.width, header.height) {
-        .Failed { why } => .Some(why),
-        .Aligned { alignment } => {
-            measured.pairs = alignment.pairs.len()
-            measured.found = .Some(bfits.transforms.Found {
-                map: alignment.map.clone(),
-                rms: alignment.rms,
-                star_gain: bfits.normal.star_gain(alignment.pairs),
-                levels: bfits.normal.levels(tiles, alignment.map, header.width, header.height),
-            })
-            if alignment.rms <= max_rms { .None } else { .Some(.HighRms) }
-        }
-    }
-}
-
-priv fn blend(reference: bfits.normal.Levels, found: bfits.transforms.Found, colours: u64) -> Blend {
-    let gain = found.star_gain ?? 1.0
-    let weight: f64 = 0.0
-    for colour in 0..colours {
-        let ratio = reference.noise[colour] / (gain * found.levels.noise[colour])
-        weight += ratio * ratio / colours.to_f64()
-    }
-    Blend { gain, gain_measured: found.star_gain.is_some(), weight, levels: found.levels, colours }
-}
-
-priv fn Session.open_library(mut session: Session, shot: bfits.sets.Shot) needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken } {
+priv fn Session.open_library(mut session: Session, shot: bfits_core.shot.Shot) needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken } {
     let request = session.settings.calibration
     if session.calibration.opened is .Some(first) {
         if bfits.sets.same_setup(first, shot) && (request.ignore_filter || first.labels.filter == shot.labels.filter) { return }
@@ -340,12 +287,12 @@ priv fn Session.open_library(mut session: Session, shot: bfits.sets.Shot) needs 
     session.calibration = open_calibration(request, shot, session.settings.rules)?
 }
 
-priv fn open_calibration(request: bfits.sets.Request, shot: bfits.sets.Shot, rules: bfits.cal.Rules) -> Calibration needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken } {
+priv fn open_calibration(request: bfits.sets.Request, shot: bfits_core.shot.Shot, rules: bfits_core.cal.Rules) -> Calibration needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, bfits.sets.Broken } {
     let library = bfits.sets.library(request, shot)?
     let calibration = Calibration {
         opened: .Some(shot.clone()),
         places: [Option<u64>.None for _ in library.darks],
-        masters: uncalibrated(),
+        masters: bfits_core.cal.uncalibrated(),
         dead: .None,
         library,
     }
@@ -358,15 +305,15 @@ priv fn open_calibration(request: bfits.sets.Request, shot: bfits.sets.Shot, rul
     }
     calibration.masters = bfits.cal.build(night_of(shot.header, [], calibration.library.flats, offsets, offset), rules)?
     if request.wants.darks { calibration.masters.offset = .None }
-    calibration.dead = .Some(calibration.masters.flagged.pop() ?? bfits.plane.nothing_hidden())
+    calibration.dead = .Some(calibration.masters.flagged.pop() ?? bfits_core.plane.nothing_hidden())
     calibration
 }
 
-priv fn night_of(header: bfits.fits.Header, darks: Vec<bfits.sets.DarkGroup>, flats: Vec<bfits.sets.Shot>, offsets: Vec<bfits.sets.Shot>, offset: bfits.sets.Offset) -> bfits.sets.Night {
+priv fn night_of(header: bfits_core.fits.Header, darks: Vec<bfits.sets.DarkGroup>, flats: Vec<bfits_core.shot.Shot>, offsets: Vec<bfits_core.shot.Shot>, offset: bfits.sets.Offset) -> bfits.sets.Night {
     bfits.sets.Night { lights: [], reference: .None, header, darks: darks.clone(), flats: flats.clone(), offsets: offsets.clone(), offset, notes: [] }
 }
 
-priv fn Calibration.master_of(mut calibration: Calibration, group: u64, header: bfits.fits.Header, rules: bfits.cal.Rules) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.sets.Broken } {
+priv fn Calibration.master_of(mut calibration: Calibration, group: u64, header: bfits_core.fits.Header, rules: bfits_core.cal.Rules) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.sets.Broken } {
     if calibration.places[group] is .Some(place) { return place }
     let built = bfits.cal.build(night_of(header, [calibration.library.darks[group].clone()], [], [], .None), rules)?
     let place = calibration.masters.darks.len()
@@ -380,15 +327,15 @@ priv fn Calibration.master_of(mut calibration: Calibration, group: u64, header: 
     place
 }
 
-priv fn Calibration.ready(mut calibration: Calibration, file: [u8], header: bfits.fits.Header, dark: Option<u64>, rule: bfits.live_hot.Rule, threads: u64, mut added: Added) -> Vec<bfits.normal.Tile> needs { std.tasks.Tasks } {
-    if dark.is_some() { return bfits.normal.tiles_by(.Clipped, file, header, calibration.masters, dark, threads) }
-    let raw = bfits.normal.tiles_by(.Clipped, file, header, uncalibrated(), .None, threads)
-    if calibration.masters.flagged.is_empty() { calibration.masters.flagged.push(bfits.plane.Mask.new(header.width, header.height)) }
-    bfits.live_hot.find(file, header, raw, rule, threads, mut calibration.masters.flagged[0])
+priv fn Calibration.ready(mut calibration: Calibration, file: [u8], header: bfits_core.fits.Header, dark: Option<u64>, rule: bfits_core.live_hot.Rule, threads: u64, mut added: Added) -> Vec<bfits_core.normal.Tile> needs { std.tasks.Tasks } {
+    if dark.is_some() { return bfits_core.normal.tiles_by(.Clipped, file, header, calibration.masters, dark, threads) }
+    let raw = bfits_core.normal.tiles_by(.Clipped, file, header, bfits_core.cal.uncalibrated(), .None, threads)
+    if calibration.masters.flagged.is_empty() { calibration.masters.flagged.push(bfits_core.plane.Mask.new(header.width, header.height)) }
+    bfits_core.live_hot.find(file, header, raw, rule, threads, mut calibration.masters.flagged[0])
     added.hot_pixels = .Some(calibration.masters.flagged[0].count())
     if calibration.dead is .Some(dead) { calibration.masters.flagged[0].add(dead) }
     if calibration.masters.relief.is_none() { return raw }
-    bfits.normal.tiles_by(.Clipped, file, header, calibration.masters, .None, threads)
+    bfits_core.normal.tiles_by(.Clipped, file, header, calibration.masters, .None, threads)
 }
 
 pub fn Session.is_empty(session: Session) -> bool { session.lead.is_none() }
@@ -397,29 +344,29 @@ pub fn Session.notes(session: Session) -> Vec<str> {
     let library = session.calibration.library
     let notes = bfits.sets.dark_notes(session.calibrated, library.darks, session.settings.calibration.temperature_tolerance)
     for note in library.notes { notes.push(note.clone()) }
-    bfits.source.add_notes(mut notes, session.notes)
+    bfits_core.source.add_notes(mut notes, session.notes)
     for light in session.calibrated {
         if light.dark is .Some(group) { bfits.sets.note_pictures(library.darks[group].shots, mut notes) }
     }
     notes
 }
 
-pub fn Session.reference(session: Session) -> Option<bfits.sets.Shot> { if session.lead is .Some(lead) { .Some(lead.shot.clone()) } else { .None } }
+pub fn Session.reference(session: Session) -> Option<bfits_core.shot.Shot> { if session.lead is .Some(lead) { .Some(lead.shot.clone()) } else { .None } }
 
-pub fn Session.ground(session: Session) -> bfits.live_render.Ground {
-    let .Some(lead) = session.lead else { return bfits.live_render.Ground { sky: [0.0; 3], pedestal: 0.0 } }
-    let colours = bfits.cal.colours(lead.shot.header.sensor)
-    bfits.live_render.Ground {
+pub fn Session.ground(session: Session) -> bfits_core.live_render.Ground {
+    let .Some(lead) = session.lead else { return bfits_core.live_render.Ground { sky: [0.0; 3], pedestal: 0.0 } }
+    let colours = bfits_core.cal.colours(lead.shot.header.sensor)
+    bfits_core.live_render.Ground {
         sky: lead.levels.sky,
-        pedestal: bfits.picture.room_below([lead.levels.sky[i] for i in 0..colours], [lead.levels.noise[i] for i in 0..colours]),
+        pedestal: bfits_core.picture.room_below([lead.levels.sky[i] for i in 0..colours], [lead.levels.noise[i] for i in 0..colours]),
     }
 }
 
 pub fn Session.is_bottom_up(session: Session) -> bool { if session.lead is .Some(lead) { lead.shot.header.bottom_up } else { false } }
 
-pub fn Session.facts(session: Session) -> bfits.fits_out.Facts {
+pub fn Session.facts(session: Session) -> bfits_core.fits_out.Facts {
     let ground = session.ground()
-    let facts = bfits.fits_out.Facts {
+    let facts = bfits_core.fits_out.Facts {
         width: session.canvas.width,
         height: session.canvas.height,
         planes: session.canvas.colours(),
@@ -431,13 +378,13 @@ pub fn Session.facts(session: Session) -> bfits.fits_out.Facts {
         pixel_sizes: [],
         source: if session.lead is .Some(lead) { lead.shot.cards.clone() } else { [] },
         excluded: session.settings.excluded.clone(),
-        scale: bfits.picture.FULL_SCALE,
+        scale: bfits_core.picture.FULL_SCALE,
         pedestal: ground.pedestal,
     }
     if session.settings.bin > 1 && session.lead is .Some(lead) {
         facts.across_binning = effective(lead.shot.labels.across_binning, session.settings.bin)
         facts.down_binning = effective(lead.shot.labels.down_binning, session.settings.bin)
-        facts.pixel_sizes = [bfits.labels.PixelSize { name: size.name.clone(), value: size.value * session.settings.bin.to_f64() } for size in lead.shot.labels.pixel_sizes]
+        facts.pixel_sizes = [bfits_core.labels.PixelSize { name: size.name.clone(), value: size.value * session.settings.bin.to_f64() } for size in lead.shot.labels.pixel_sizes]
     }
     let known: Vec<f64> = []
     let total: f64 = 0.0

@@ -88,27 +88,27 @@ test "pixels that no frame reaches are zero and finite" {
         let path = bfits.night.write(dir, "a.fits", bfits.night.taken("Light Frame", 60.0), WIDTH, bfits.night.even(WIDTH, HEIGHT, 900.0))?
         let night = bfits.night.arrange([path.clone()], [], [], [])?
         let header = night.header
-        let blend = bfits.normal.Blend { gain: [1.0; 3], add: [0.0; 3], weight: [1.0; 3] }
-        let away = bfits.align.Homography.new(WIDTH, HEIGHT, [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0])
-        let far = bfits.align.Homography.new(WIDTH, HEIGHT, [1.0, 0.0, 40.0, 0.0, 1.0, 0.0, 0.0, 0.0])
-        let frame = bfits.strips.Frame { path, name: "a", header, dark: .None, map: away, blend }
-        let gone = bfits.strips.Frame { path: frame.path.clone(), name: "b", header, dark: .None, map: far, blend: frame.blend.clone() }
-        let masters = bfits.cal.Masters { darks: [], relief: .None, flagged: [] }
-        let stack = bfits.strips.run(bfits.strips.Plan { frames: [frame, gone], header, limits: bfits.winsor.Limits { low: 3.0, high: 3.0 }, tile_rows: 32, threads: 2 }, masters)?
+        let blend = bfits_core.normal.Blend { gain: [1.0; 3], add: [0.0; 3], weight: [1.0; 3] }
+        let away = bfits_core.align.Homography.new(WIDTH, HEIGHT, [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+        let far = bfits_core.align.Homography.new(WIDTH, HEIGHT, [1.0, 0.0, 40.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+        let frame = bfits_core.strips.Frame { header, dark: .None, map: away, blend }
+        let gone = bfits_core.strips.Frame { header, dark: .None, map: far, blend: frame.blend.clone() }
+        let masters = bfits_core.cal.Masters { darks: [], relief: .None, flagged: [] }
+        let stack = bfits.strips.run([bfits.strips.File { path: path.clone() }, bfits.strips.File { path }], bfits_core.strips.Plan { frames: [frame, gone], header, limits: bfits_core.winsor.Limits { low: 3.0, high: 3.0 }, tile_rows: 32, threads: 2 }, masters)?
         assert stack.drawn[1] == 0
         assert stack.coverage[2] == 0
         assert stack.coverage[0] == stack.uncovered.count()
         assert stack.coverage[0] + stack.coverage[1] == WIDTH * HEIGHT
         assert !stack.uncovered.has(20, 40)
         assert stack.uncovered.has(80, 40)
-        bfits.picture.finish(mut stack.planes, stack.uncovered, .Fixed, false, 2)
+        bfits_core.picture.finish(mut stack.planes, stack.uncovered, .Fixed, false, 2)
         assert stack.planes[0].row(40)[80] == 0.0
         assert (stack.planes[0].row(40)[20] * 65535.0 - 900.0).abs() < 0.01
     }
 }
 
 test "the smallest tiles that fit are chosen, and too little memory is refused" {
-    let header = bfits.fits.parse(bfits.scene.Scene.sky(640, 512, [800.0; 4], 5.0, 1).camera_file())?
+    let header = bfits_core.fits.parse(bfits.scene.Scene.sky(640, 512, [800.0; 4], 5.0, 1).camera_file())?
     let need = bfits.budget.Need { header, lights: 300, dark_groups: 1, largest_set: 30, flat: true, flat_offset: true }
     let roomy = bfits.budget.choose(need, 8, 4, 2048)?
     assert roomy.tile_rows == 64
@@ -133,8 +133,8 @@ test "the smallest tiles that fit are chosen, and too little memory is refused" 
 const LARGE_TILE: u64 = 8_388_608
 const LARGE_LIGHT: u64 = 67_108_864
 
-priv fn packed_need(lights: u64) -> bfits.budget.Need fails { bfits.fits.Refusal } {
-    let header = bfits.fits.parse(bfits.scene.Scene.sky(640, 512, [800.0; 4], 5.0, 1).camera_file())?
+priv fn packed_need(lights: u64) -> bfits.budget.Need fails { bfits_core.fits.Refusal } {
+    let header = bfits_core.fits.parse(bfits.scene.Scene.sky(640, 512, [800.0; 4], 5.0, 1).camera_file())?
     header.width = 4096
     header.height = 4096
     let packed = bfits.budget.Packed { light: LARGE_LIGHT, coded: LARGE_LIGHT / 2, unpacking: LARGE_TILE, light_lanes: lights * (LARGE_TILE + LARGE_TILE / 2), light_scratch: LARGE_TILE }

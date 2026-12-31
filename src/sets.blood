@@ -10,45 +10,13 @@ pub struct Broken { pub reason: str, pub is_refused: bool = false }
 @derive(Copy, Eq)
 pub enum Role { Lights, Reference, Darks, Flats, DarkFlats, Bias }
 
-@derive(Copy, Eq)
-pub enum Exclusion { Unreadable, NegativePixels, BlankPixels, DifferentSetup, DifferentPixelFormat, DifferentTarget, DifferentFilter, NoMatchingDark, FewStars, NoMatch, FewPairs, BadShape, HighRms }
-
-pub fn Exclusion.text(why: Exclusion) -> str {
-    match why {
-        .Unreadable => "unreadable",
-        .NegativePixels => "negative-pixels",
-        .BlankPixels => "blank-pixels",
-        .DifferentSetup => "different-setup",
-        .DifferentPixelFormat => "different-pixel-format",
-        .DifferentTarget => "different-target",
-        .DifferentFilter => "different-filter",
-        .NoMatchingDark => "no-matching-dark",
-        .FewStars => "few-stars",
-        .NoMatch => "no-match",
-        .FewPairs => "few-pairs",
-        .BadShape => "bad-shape",
-        .HighRms => "high-rms",
-    }
-}
-
-pub struct Shot {
-    pub path: str
-    pub name: str
-    pub header: bfits.fits.Header
-    pub labels: bfits.labels.Labels
-    pub packing: Option<bfits.source.Packing> = .None
-    pub notes: Vec<str> = []
-    pub cards: Vec<u8> = []
-    pub is_seen: bool = true
-}
-
 pub struct Light {
     pub name: str
-    pub shot: Option<Shot>
+    pub shot: Option<bfits_core.shot.Shot>
     pub real: str
     pub stacked: bool
     pub dark: Option<u64>
-    pub excluded: Option<Exclusion>
+    pub excluded: Option<bfits_core.shot.Exclusion>
     pub problem: str = ""
     pub is_refused: bool = false
 }
@@ -58,7 +26,7 @@ pub struct DarkGroup {
     pub temperature: Option<f64>
     pub offset: Option<f64>
     pub offset_rank: u64
-    pub shots: Vec<Shot>
+    pub shots: Vec<bfits_core.shot.Shot>
 }
 
 @derive(Copy, Eq)
@@ -67,10 +35,10 @@ pub enum Offset { None, DarkFlats, Bias, DarkGroup { index: u64 } }
 pub struct Night {
     pub lights: Vec<Light>
     pub reference: Option<u64>
-    pub header: bfits.fits.Header
+    pub header: bfits_core.fits.Header
     pub darks: Vec<DarkGroup>
-    pub flats: Vec<Shot>
-    pub offsets: Vec<Shot>
+    pub flats: Vec<bfits_core.shot.Shot>
+    pub offsets: Vec<bfits_core.shot.Shot>
     pub offset: Offset
     pub notes: Vec<str>
 }
@@ -86,7 +54,7 @@ pub struct Request {
     pub temperature_tolerance: f64
     pub ignore_filter: bool
     pub uncooled_tolerance: f64
-    pub reading: bfits.source.Reading = bfits.source.Reading {}
+    pub reading: bfits_core.source.Reading = bfits_core.source.Reading {}
     pub limit: Option<bfits.budget.Limit> = .None
 }
 
@@ -98,7 +66,7 @@ pub fn Request.tolerance(request: Request) -> Tolerance { Tolerance { cooled: re
 @derive(Copy)
 pub struct Wants { pub darks: bool, pub flats: bool, pub dark_flats: bool, pub bias: bool }
 
-priv fn Role.fits(role: Role, kind: bfits.labels.Kind) -> bool {
+priv fn Role.fits(role: Role, kind: bfits_core.labels.Kind) -> bool {
     match role {
         .Lights | .Reference => kind == .Light || kind == .Unstated,
         .Darks | .DarkFlats => kind == .Dark,
@@ -106,6 +74,8 @@ priv fn Role.fits(role: Role, kind: bfits.labels.Kind) -> bool {
         .Bias => kind == .Bias,
     }
 }
+
+priv fn Role.purpose(role: Role) -> bfits_core.source.Purpose { if role == .Lights || role == .Reference { .Light } else { .Calibration } }
 
 priv fn Role.option(role: Role) -> str {
     match role {
@@ -153,7 +123,7 @@ priv fn unusable_reference(request: Request, problem: str) -> bfits.paths.Refusa
 priv fn Light.awaits_look(light: Light) -> bool { light.excluded.is_none() && light.shot is .Some(shot) && !shot.is_seen }
 
 priv fn Night.unpacks_to_look(night: Night) -> bool {
-    let sets: Vec<Vec<Shot>> = [night.flats.clone(), night.offsets.clone()]
+    let sets: Vec<Vec<bfits_core.shot.Shot>> = [night.flats.clone(), night.offsets.clone()]
     for light in night.lights {
         if light.excluded.is_none() && light.shot is .Some(shot) { sets.push([shot.clone()]) }
     }
@@ -161,7 +131,7 @@ priv fn Night.unpacks_to_look(night: Night) -> bool {
     sets.any { shots => shots.any { shot => !shot.is_seen && shot.packing.is_some() } }
 }
 
-priv fn Light.look(mut light: Light, reading: bfits.source.Reading) needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn Light.look(mut light: Light, reading: bfits_core.source.Reading) needs { std.sys.Fs, std.tasks.Tasks } {
     let .Some(shot) = light.shot.clone() else { return }
     let seen = look(shot.path, .Lights, reading)
     light.shot = seen.shot.clone()
@@ -172,19 +142,19 @@ priv fn Light.look(mut light: Light, reading: bfits.source.Reading) needs { std.
     }
 }
 
-priv fn Night.look_at_calibration(mut night: Night, reading: bfits.source.Reading) needs { std.sys.Fs, std.tasks.Tasks } fails { Broken } {
+priv fn Night.look_at_calibration(mut night: Night, reading: bfits_core.source.Reading) needs { std.sys.Fs, std.tasks.Tasks } fails { Broken } {
     for group in mut night.darks { group.shots = all_seen(group.shots, .Darks, reading)? }
     night.flats = all_seen(night.flats, .Flats, reading)?
     night.offsets = all_seen(night.offsets, if night.offset == .Bias { .Bias } else { .DarkFlats }, reading)?
 }
 
-priv fn all_seen(shots: Vec<Shot>, role: Role, reading: bfits.source.Reading) -> Vec<Shot> needs { std.sys.Fs, std.tasks.Tasks } fails { Broken } {
-    let found: Vec<Shot> = []
+priv fn all_seen(shots: Vec<bfits_core.shot.Shot>, role: Role, reading: bfits_core.source.Reading) -> Vec<bfits_core.shot.Shot> needs { std.sys.Fs, std.tasks.Tasks } fails { Broken } {
+    let found: Vec<bfits_core.shot.Shot> = []
     for shot in shots { found.push(if shot.is_seen { shot.clone() } else { readable(role, shot.path, look(shot.path, role, reading))? }) }
     found
 }
 
-priv fn readable(role: Role, path: str, seen: Look) -> Shot fails { Broken } {
+priv fn readable(role: Role, path: str, seen: bfits_core.shot.Look) -> bfits_core.shot.Shot fails { Broken } {
     let .Some(shot) = seen.shot else { fail Broken { reason: "${role.option()}: $path: ${seen.problem}", is_refused: seen.is_refused } }
     shot.clone()
 }
@@ -201,7 +171,7 @@ priv fn from_headers(request: Request, opened: Vec<Light>, reference: Option<u64
     }
     let notes: Vec<str> = []
     for light in lights {
-        if light.shot is .Some(shot) { bfits.source.add_notes(mut notes, shot.notes) }
+        if light.shot is .Some(shot) { bfits_core.source.add_notes(mut notes, shot.notes) }
     }
     leave_out_other_formats(mut lights, standard, mut notes)
     let darks: Vec<DarkGroup> = []
@@ -213,8 +183,8 @@ priv fn from_headers(request: Request, opened: Vec<Light>, reference: Option<u64
         for note in move dark_notes(lights, darks, tolerance) { notes.push(note) }
     }
     let filter = lights_filter(lights)
-    let flats: Vec<Shot> = []
-    let offsets: Vec<Shot> = []
+    let flats: Vec<bfits_core.shot.Shot> = []
+    let offsets: Vec<bfits_core.shot.Shot> = []
     let offset: Offset = .None
     if request.wants.flats {
         flats = chosen_flats(open_all(request.flats, .Flats, setup, request.reading.outlined())?, setup.offset, filter, request.ignore_filter, mut notes)?
@@ -229,23 +199,23 @@ priv fn from_headers(request: Request, opened: Vec<Light>, reference: Option<u64
     Night { lights, reference, header: standard.header, darks: used.groups, flats, offsets, offset: used.offset, notes }
 }
 
-pub fn note_pictures(shots: Vec<Shot>, mut notes: Vec<str>) {
-    for shot in shots { bfits.source.add_notes(mut notes, shot.notes) }
+pub fn note_pictures(shots: Vec<bfits_core.shot.Shot>, mut notes: Vec<str>) {
+    for shot in shots { bfits_core.source.add_notes(mut notes, shot.notes) }
 }
 
 struct FlatOffset {
-    shots: Vec<Shot>
+    shots: Vec<bfits_core.shot.Shot>
     offset: Offset
 }
 
-priv fn flat_offset(request: Request, setup: Setup, darks: Vec<DarkGroup>, flats: Vec<Shot>, mut notes: Vec<str>) -> FlatOffset needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, Broken } {
+priv fn flat_offset(request: Request, setup: Setup, darks: Vec<DarkGroup>, flats: Vec<bfits_core.shot.Shot>, mut notes: Vec<str>) -> FlatOffset needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, Broken } {
     let below = below_flats(request, setup, darks, flats, mut notes)?
     let subtracted = if below.offset is .DarkGroup(index) { darks[index].shots.clone() } else { below.shots.clone() }
     if !subtracted.is_empty() && clash(flats[0].labels.offset, subtracted[0].labels.offset) == .Differs { notes.push(OTHER_OFFSET.clone()) }
     below
 }
 
-priv fn below_flats(request: Request, setup: Setup, darks: Vec<DarkGroup>, flats: Vec<Shot>, mut notes: Vec<str>) -> FlatOffset needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, Broken } {
+priv fn below_flats(request: Request, setup: Setup, darks: Vec<DarkGroup>, flats: Vec<bfits_core.shot.Shot>, mut notes: Vec<str>) -> FlatOffset needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, Broken } {
     let wanted = if flats[0].labels.offset.is_some() { flats[0].labels.offset } else { setup.offset }
     if !request.wants.darks && (request.wants.dark_flats || request.wants.bias) {
         notes.push("no darks given; subtracting the master ${if request.wants.bias { "bias" } else { "dark-flat" }} from the lights too")
@@ -263,13 +233,13 @@ priv fn below_flats(request: Request, setup: Setup, darks: Vec<DarkGroup>, flats
 
 pub struct Library {
     pub darks: Vec<DarkGroup>
-    pub flats: Vec<Shot>
-    pub offsets: Vec<Shot>
+    pub flats: Vec<bfits_core.shot.Shot>
+    pub offsets: Vec<bfits_core.shot.Shot>
     pub offset: Offset
     pub notes: Vec<str>
 }
 
-pub fn library(request: Request, light: Shot) -> Library needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, Broken } {
+pub fn library(request: Request, light: bfits_core.shot.Shot) -> Library needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, Broken } {
     let setup = Setup.of(light)
     let notes: Vec<str> = []
     let darks: Vec<DarkGroup> = if request.wants.darks { dark_groups(open_all(request.darks, .Darks, setup, request.reading.outlined())?, request.temperature_tolerance) } else { [] }
@@ -286,13 +256,13 @@ pub fn library(request: Request, light: Shot) -> Library needs { std.sys.Fs, std
     Library { darks: night.darks.clone(), flats: night.flats.clone(), offsets: night.offsets.clone(), offset: night.offset, notes }
 }
 
-pub fn same_setup(a: Shot, b: Shot) -> bool { Setup.of(a) == Setup.of(b) }
+pub fn same_setup(a: bfits_core.shot.Shot, b: bfits_core.shot.Shot) -> bool { Setup.of(a) == Setup.of(b) }
 
-pub fn same_format(a: Shot, b: Shot) -> bool { a.header.stored == b.header.stored }
+pub fn same_format(a: bfits_core.shot.Shot, b: bfits_core.shot.Shot) -> bool { a.header.stored == b.header.stored }
 
-priv fn may_share_format(a: Shot, b: Shot) -> bool { same_format(a, b) || !(a.is_seen && b.is_seen) && a.header.sample_bytes() == b.header.sample_bytes() }
+priv fn may_share_format(a: bfits_core.shot.Shot, b: bfits_core.shot.Shot) -> bool { same_format(a, b) || !(a.is_seen && b.is_seen) && a.header.sample_bytes() == b.header.sample_bytes() }
 
-priv fn format_name(stored: bfits.fits.Stored) -> str {
+priv fn format_name(stored: bfits_core.fits.Stored) -> str {
     match stored {
         .Integers => "16-bit integers",
         .Floats => "32-bit floats in camera counts",
@@ -300,7 +270,7 @@ priv fn format_name(stored: bfits.fits.Stored) -> str {
     }
 }
 
-priv fn leave_out_other_formats(mut lights: Vec<Light>, standard: Shot, mut notes: Vec<str>) {
+priv fn leave_out_other_formats(mut lights: Vec<Light>, standard: bfits_core.shot.Shot, mut notes: Vec<str>) {
     let count: u64 = 0
     for light in mut lights {
         let differs = if light.shot is .Some(shot) { !may_share_format(shot, standard) } else { false }
@@ -316,52 +286,20 @@ priv fn nothing(role: Role, wanted: str) -> bfits.paths.Refusal {
     bfits.paths.Refusal { reason: "${role.option()}: no frame there $wanted" }
 }
 
-pub struct Look {
-    pub shot: Option<Shot>
-    pub kind: Option<bfits.labels.Kind>
-    pub problem: str
-    pub fault: Exclusion = Exclusion.Unreadable
-    pub is_refused: bool = false
-    pub unpacked: Vec<u8> = []
-}
-
-priv fn look(path: str, role: Role, reading: bfits.source.Reading) -> Look needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn look(path: str, role: Role, reading: bfits_core.source.Reading) -> bfits_core.shot.Look needs { std.sys.Fs, std.tasks.Tasks } {
     try { look_inside(path, role, reading)? } catch {
-        std.sys.IoError { kind, .. } => Look { shot: .None, kind: .None, problem: "cannot read: $kind" }
-        std.os.Errno { code } => Look { shot: .None, kind: .None, problem: "system error $code" }
+        std.sys.IoError { kind, .. } => bfits_core.shot.Look { shot: .None, kind: .None, problem: "cannot read: $kind" }
+        std.os.Errno { code } => bfits_core.shot.Look { shot: .None, kind: .None, problem: "system error $code" }
     }
 }
 
-priv fn look_inside(path: str, role: Role, reading: bfits.source.Reading) -> Look needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
+priv fn look_inside(path: str, role: Role, reading: bfits_core.source.Reading) -> bfits_core.shot.Look needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
     defer std.ReadMap.close(move map)?
-    look_as(role, path, map.view_of(), reading, false)
+    bfits_core.shot.look_as(role.purpose(), path, map.view_of(), reading, false)
 }
 
-pub fn look_at(path: str, file: [u8], reading: bfits.source.Reading) -> Look needs { std.tasks.Tasks } { look_as(.Lights, path, file, reading, true) }
-
-priv fn look_as(role: Role, path: str, file: [u8], reading: bfits.source.Reading, keeps_pixels: bool) -> Look needs { std.tasks.Tasks } {
-    let kind: Option<bfits.labels.Kind> = .None
-    try {
-        let picture = bfits.source.picture(file, reading.ask)?
-        kind = .Some(bfits.labels.kind(picture.head)?)
-        let purpose = if role == .Lights || role == .Reference { bfits.source.Purpose.Light } else { bfits.source.Purpose.Calibration }
-        let body = if keeps_pixels { bfits.source.body(file, picture, purpose, reading.threads)? } else { bfits.source.Body { header: bfits.source.seen(file, picture, purpose, reading)?, unpacked: [] } }
-        let labels = bfits.labels.read(picture.head)?
-        let shot = Shot { path: path.clone(), name: bfits.paths.file_name(path), header: body.header, labels, packing: bfits.source.packing(file, picture, reading.ask), notes: picture.notes.clone(), cards: picture.head.clone(), is_seen: keeps_pixels || !reading.is_outline || !body.header.needs_look() }
-        Look { shot: .Some(shot), kind, problem: "", unpacked: body.unpacked }
-    } catch { refusal => Look { shot: .None, kind, problem: refusal.message(), fault: fault_of(refusal), is_refused: true } }
-}
-
-priv fn fault_of(refusal: bfits.fits.Refusal) -> Exclusion {
-    match refusal {
-        .NegativePixels => .NegativePixels,
-        .BlankPixels | .NothingFinite => .BlankPixels,
-        _ => .Unreadable,
-    }
-}
-
-priv fn check_role(source: bfits.paths.Source, seen: Look, role: Role) -> bool fails { bfits.paths.Refusal } {
+priv fn check_role(source: bfits.paths.Source, seen: bfits_core.shot.Look, role: Role) -> bool fails { bfits.paths.Refusal } {
     let .Some(kind) = seen.kind else { return true }
     if role.fits(kind) { return true }
     if source.named {
@@ -370,32 +308,32 @@ priv fn check_role(source: bfits.paths.Source, seen: Look, role: Role) -> bool f
     false
 }
 
-priv fn open_lights(sources: Vec<bfits.paths.Source>, role: Role, reading: bfits.source.Reading) -> Vec<Light> needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal } {
+priv fn open_lights(sources: Vec<bfits.paths.Source>, role: Role, reading: bfits_core.source.Reading) -> Vec<Light> needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal } {
     let lights: Vec<Light> = []
     for source in sources {
         let seen = look(source.path, role, reading)
         if check_role(source, seen, role)? {
-            let excluded: Option<Exclusion> = if seen.shot.is_none() { .Some(seen.fault) } else { .None }
-            lights.push(Light { name: bfits.paths.file_name(source.path), shot: seen.shot.clone(), real: source.real.clone(), stacked: true, dark: .None, excluded, problem: seen.problem.clone(), is_refused: seen.is_refused })
+            let excluded: Option<bfits_core.shot.Exclusion> = if seen.shot.is_none() { .Some(seen.fault) } else { .None }
+            lights.push(Light { name: bfits_core.names.file_name(source.path), shot: seen.shot.clone(), real: source.real.clone(), stacked: true, dark: .None, excluded, problem: seen.problem.clone(), is_refused: seen.is_refused })
         }
     }
     if lights.is_empty() { fail nothing(role, "is a light frame") }
     lights
 }
 
-priv fn place_reference(mut lights: Vec<Light>, source: bfits.paths.Source, reading: bfits.source.Reading) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal } {
+priv fn place_reference(mut lights: Vec<Light>, source: bfits.paths.Source, reading: bfits_core.source.Reading) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal } {
     let seen = look(source.path, .Reference, reading)
     check_role(source, seen, .Reference)?
     if seen.shot.is_none() { fail bfits.paths.Refusal { reason: "--ref ${source.path}: ${seen.problem}" } }
     for i in 0..lights.len() {
         if lights[i].real == source.real { return i }
     }
-    lights.push(Light { name: bfits.paths.file_name(source.path), shot: seen.shot.clone(), real: source.real.clone(), stacked: false, dark: .None, excluded: .None })
+    lights.push(Light { name: bfits_core.names.file_name(source.path), shot: seen.shot.clone(), real: source.real.clone(), stacked: false, dark: .None, excluded: .None })
     lights.len() - 1
 }
 
-priv fn open_all(sources: Vec<bfits.paths.Source>, role: Role, setup: Setup, reading: bfits.source.Reading) -> Vec<Shot> needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, Broken } {
-    let shots: Vec<Shot> = []
+priv fn open_all(sources: Vec<bfits.paths.Source>, role: Role, setup: Setup, reading: bfits_core.source.Reading) -> Vec<bfits_core.shot.Shot> needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.paths.Refusal, Broken } {
+    let shots: Vec<bfits_core.shot.Shot> = []
     for source in sources {
         let seen = look(source.path, role, reading)
         if check_role(source, seen, role)? {
@@ -410,7 +348,7 @@ priv fn open_all(sources: Vec<bfits.paths.Source>, role: Role, setup: Setup, rea
 struct Setup {
     width: u64
     height: u64
-    sensor: bfits.fits.Sensor
+    sensor: bfits_core.fits.Sensor
     bottom_up: bool
     across_binning: Option<f64>
     down_binning: Option<f64>
@@ -418,7 +356,7 @@ struct Setup {
     offset: Option<f64>
 }
 
-priv fn Setup.of(shot: Shot) -> Setup {
+priv fn Setup.of(shot: bfits_core.shot.Shot) -> Setup {
     Setup {
         width: shot.header.width,
         height: shot.header.height,
@@ -436,11 +374,11 @@ priv fn Setup.is_served_by(light: Setup, frame: Setup) -> bool {
     light == Setup { offset: light.offset, ..frame }
 }
 
-priv fn common_shot(lights: Vec<Light>, reference: Option<u64>) -> Shot fails { bfits.paths.Refusal } {
+priv fn common_shot(lights: Vec<Light>, reference: Option<u64>) -> bfits_core.shot.Shot fails { bfits.paths.Refusal } {
     if reference is .Some(index) {
         if lights[index].shot is .Some(shot) { return shot.clone() }
     }
-    let kinds: Vec<Shot> = []
+    let kinds: Vec<bfits_core.shot.Shot> = []
     for light in lights {
         if light.shot is .Some(shot) {
             if !(kinds.any { kind => same_kind(kind, shot) }) { kinds.push(shot.clone()) }
@@ -455,9 +393,9 @@ priv fn common_shot(lights: Vec<Light>, reference: Option<u64>) -> Shot fails { 
     kinds[best].clone()
 }
 
-priv fn same_kind(a: Shot, b: Shot) -> bool { a.is_seen == b.is_seen && same_setup(a, b) && same_format(a, b) }
+priv fn same_kind(a: bfits_core.shot.Shot, b: bfits_core.shot.Shot) -> bool { a.is_seen == b.is_seen && same_setup(a, b) && same_format(a, b) }
 
-priv fn count_of_kind(lights: Vec<Light>, kind: Shot) -> u64 {
+priv fn count_of_kind(lights: Vec<Light>, kind: bfits_core.shot.Shot) -> u64 {
     let count: u64 = 0
     for light in lights {
         if light.shot is .Some(shot) {
@@ -539,8 +477,8 @@ priv fn Clash.rank(clash: Clash) -> u64 {
     }
 }
 
-priv fn by_offset(shots: Vec<Shot>) -> Vec<Vec<Shot>> {
-    let sets: Vec<Vec<Shot>> = []
+priv fn by_offset(shots: Vec<bfits_core.shot.Shot>) -> Vec<Vec<bfits_core.shot.Shot>> {
+    let sets: Vec<Vec<bfits_core.shot.Shot>> = []
     for shot in shots {
         let at: u64 = 0
         while at < sets.len() && sets[at][0].labels.offset != shot.labels.offset { at += 1 }
@@ -551,15 +489,15 @@ priv fn by_offset(shots: Vec<Shot>) -> Vec<Vec<Shot>> {
     sets
 }
 
-priv fn offset_name(offset: Option<f64>) -> str { if offset is .Some(x) { "with OFFSET ${bfits.report.number(x, 3)}" } else { "without OFFSET" } }
+priv fn offset_name(offset: Option<f64>) -> str { if offset is .Some(x) { "with OFFSET ${bfits_core.number.trimmed(x, 3)}" } else { "without OFFSET" } }
 
-priv fn note_offsets(what: str, count: u64, used: Vec<Shot>, mut notes: Vec<str>) {
+priv fn note_offsets(what: str, count: u64, used: Vec<bfits_core.shot.Shot>, mut notes: Vec<str>) {
     if count < 2 { return }
     let note = "the $what have $count OFFSET settings; using the ${used.len()} ${offset_name(used[0].labels.offset)}"
     if !notes.contains(note) { notes.push(note) }
 }
 
-priv fn of_one_offset(what: str, shots: Vec<Shot>, wanted: Option<f64>, mut notes: Vec<str>) -> Vec<Shot> {
+priv fn of_one_offset(what: str, shots: Vec<bfits_core.shot.Shot>, wanted: Option<f64>, mut notes: Vec<str>) -> Vec<bfits_core.shot.Shot> {
     let sets = by_offset(shots)
     let best: u64 = 0
     for i in 0..sets.len() {
@@ -577,7 +515,7 @@ priv fn note_dark_offsets(groups: Vec<DarkGroup>, chosen: u64, mut notes: Vec<st
     note_offsets("darks", ranks, groups[chosen].shots, mut notes)
 }
 
-pub fn dark_groups(shots: Vec<Shot>, tolerance: f64) -> Vec<DarkGroup> {
+pub fn dark_groups(shots: Vec<bfits_core.shot.Shot>, tolerance: f64) -> Vec<DarkGroup> {
     let groups: Vec<DarkGroup> = []
     for alike in by_exposure(shots) {
         let sets = by_offset(alike)
@@ -586,7 +524,7 @@ pub fn dark_groups(shots: Vec<Shot>, tolerance: f64) -> Vec<DarkGroup> {
     groups
 }
 
-priv fn add_by_temperature(mut groups: Vec<DarkGroup>, alike: Vec<Shot>, offset_rank: u64, tolerance: f64) {
+priv fn add_by_temperature(mut groups: Vec<DarkGroup>, alike: Vec<bfits_core.shot.Shot>, offset_rank: u64, tolerance: f64) {
     let order: Vec<u64> = [i for i in 0..alike.len()]
     order.sort_by { a, b => before(alike[a].labels.temperature, alike[b].labels.temperature).then(a.cmp(b)) }
     let from: u64 = 0
@@ -609,10 +547,10 @@ priv fn add_by_temperature(mut groups: Vec<DarkGroup>, alike: Vec<Shot>, offset_
 
 priv fn within(a: Option<f64>, b: Option<f64>, tolerance: f64) -> bool { apart(a, b) <= tolerance }
 
-priv fn by_exposure(shots: Vec<Shot>) -> Vec<Vec<Shot>> {
+priv fn by_exposure(shots: Vec<bfits_core.shot.Shot>) -> Vec<Vec<bfits_core.shot.Shot>> {
     let order: Vec<u64> = [i for i in 0..shots.len()]
     order.sort_by { a, b => before(shots[a].labels.exposure, shots[b].labels.exposure).then(a.cmp(b)) }
-    let sets: Vec<Vec<Shot>> = []
+    let sets: Vec<Vec<bfits_core.shot.Shot>> = []
     let from: u64 = 0
     while from < order.len() {
         let end = from
@@ -625,17 +563,17 @@ priv fn by_exposure(shots: Vec<Shot>) -> Vec<Vec<Shot>> {
     sets
 }
 
-priv fn is_uncooled(light: Shot, group: DarkGroup) -> bool {
+priv fn is_uncooled(light: bfits_core.shot.Shot, group: DarkGroup) -> bool {
     light.labels.set_point.is_none() && !(group.shots.any { shot => shot.labels.set_point.is_some() }) && (light.labels.temperature ?? FREEZING) > FREEZING && (group.temperature ?? FREEZING) > FREEZING
 }
 
 priv fn unlike(a: Option<f64>, b: Option<f64>, unknown: f64) -> f64 { if a.is_some() == b.is_some() { apart(a, b) } else { unknown } }
 
-pub fn matching_dark(groups: Vec<DarkGroup>, shot: Shot, tolerance: Tolerance) -> Option<u64> {
+pub fn matching_dark(groups: Vec<DarkGroup>, shot: bfits_core.shot.Shot, tolerance: Tolerance) -> Option<u64> {
     nearest_group(groups, Light.of(shot, .None), tolerance)
 }
 
-pub fn Light.of(shot: Shot, dark: Option<u64>) -> Light {
+pub fn Light.of(shot: bfits_core.shot.Shot, dark: Option<u64>) -> Light {
     Light { name: shot.name.clone(), shot: .Some(shot.clone()), real: shot.path.clone(), stacked: true, dark, excluded: .None }
 }
 
@@ -712,7 +650,7 @@ priv fn note_temperatures(lights: Vec<Light>, groups: Vec<DarkGroup>, tolerance:
         }
     }
     if unchecked { notes.push(UNCHECKED.clone()) }
-    if distant > 0 { notes.push("the camera seems to have no cooler; darks up to ${bfits.report.number(farthest, 1)} C away were used for $distant of the lights") }
+    if distant > 0 { notes.push("the camera seems to have no cooler; darks up to ${bfits_core.number.trimmed(farthest, 1)} C away were used for $distant of the lights") }
 }
 
 priv fn require_darks(lights: Vec<Light>, reference: Option<u64>) fails { bfits.paths.Refusal } {
@@ -722,11 +660,11 @@ priv fn require_darks(lights: Vec<Light>, reference: Option<u64>) fails { bfits.
     if !(lights.any { light => light.stacked && light.dark.is_some() }) { fail nothing(.Darks, "has the exposure, temperature, size and gain of any light") }
 }
 
-pub fn require_exposure(groups: Vec<DarkGroup>, light: Shot) fails { bfits.paths.Refusal } {
+pub fn require_exposure(groups: Vec<DarkGroup>, light: bfits_core.shot.Shot) fails { bfits.paths.Refusal } {
     if !(groups.any { group => same_exposure(group.exposure, light.labels.exposure) }) { fail nothing(.Darks, "has the light's exposure (${seconds(light.labels.exposure)}), size, gain, offset and binning") }
 }
 
-pub fn chosen_flats(shots: Vec<Shot>, wanted: Option<f64>, filter: Option<str>, ignore_filter: bool, mut notes: Vec<str>) -> Vec<Shot> fails { bfits.paths.Refusal } {
+pub fn chosen_flats(shots: Vec<bfits_core.shot.Shot>, wanted: Option<f64>, filter: Option<str>, ignore_filter: bool, mut notes: Vec<str>) -> Vec<bfits_core.shot.Shot> fails { bfits.paths.Refusal } {
     let sets = by_exposure([shot.clone() for shot in shots if ignore_filter || shot.labels.filter == filter])
     if sets.is_empty() { fail nothing(.Flats, if ignore_filter { "has the lights' size and gain" } else { "has the lights' filter, size and gain" }) }
     let best: u64 = 0
@@ -740,10 +678,10 @@ pub fn chosen_flats(shots: Vec<Shot>, wanted: Option<f64>, filter: Option<str>, 
 }
 
 pub fn seconds(exposure: Option<f64>) -> str {
-    if exposure is .Some(x) { "${bfits.report.number(x, 4)} s" } else { "an unknown exposure" }
+    if exposure is .Some(x) { "${bfits_core.number.trimmed(x, 4)} s" } else { "an unknown exposure" }
 }
 
-pub fn matching_dark_flats(shots: Vec<Shot>, flats: Vec<Shot>, wanted: Option<f64>, tolerance: f64, mut notes: Vec<str>) -> Vec<Shot> fails { bfits.paths.Refusal } {
+pub fn matching_dark_flats(shots: Vec<bfits_core.shot.Shot>, flats: Vec<bfits_core.shot.Shot>, wanted: Option<f64>, tolerance: f64, mut notes: Vec<str>) -> Vec<bfits_core.shot.Shot> fails { bfits.paths.Refusal } {
     let exposure = middle([flat.labels.exposure for flat in flats])
     let temperature = middle([flat.labels.temperature for flat in flats])
     let matching = [shot.clone() for shot in shots if same_exposure(shot.labels.exposure, exposure) && unlike(shot.labels.temperature, temperature, tolerance) <= tolerance]
@@ -753,9 +691,9 @@ pub fn matching_dark_flats(shots: Vec<Shot>, flats: Vec<Shot>, wanted: Option<f6
     of_one_offset("dark-flats", comparable, wanted, mut notes)
 }
 
-priv fn first_filled(favourites: Vec<Shot>, others: Vec<Shot>) -> Vec<Shot> { if favourites.is_empty() { others.clone() } else { favourites.clone() } }
+priv fn first_filled(favourites: Vec<bfits_core.shot.Shot>, others: Vec<bfits_core.shot.Shot>) -> Vec<bfits_core.shot.Shot> { if favourites.is_empty() { others.clone() } else { favourites.clone() } }
 
-priv fn stand_in(darks: Vec<DarkGroup>, flats: Vec<Shot>, wanted: Option<f64>, mut notes: Vec<str>) -> Offset {
+priv fn stand_in(darks: Vec<DarkGroup>, flats: Vec<bfits_core.shot.Shot>, wanted: Option<f64>, mut notes: Vec<str>) -> Offset {
     let temperature = middle([flat.labels.temperature for flat in flats])
     let best: Option<u64> = .None
     let nearest: Option<Fitness> = .None

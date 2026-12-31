@@ -20,13 +20,13 @@ const PACKED_ENDING: str = ".fz"
 const STANDARD_OUTPUT: str = "-"
 
 pub fn is_fits(path: str) -> bool {
-    let folded = bfits.fits.upper(path)
-    FITS_ENDINGS.any { ending => folded.ends_with(bfits.fits.upper(ending)) }
+    let folded = bfits_core.fits.upper(path)
+    FITS_ENDINGS.any { ending => folded.ends_with(bfits_core.fits.upper(ending)) }
 }
 
 pub fn is_frame(path: str) -> bool { is_fits(unpacked_name(path)) }
 
-priv fn unpacked_name(path: str) -> str { if bfits.fits.upper(path).ends_with(bfits.fits.upper(PACKED_ENDING)) { path[0..path.len() - PACKED_ENDING.len()].clone() } else { path.clone() } }
+priv fn unpacked_name(path: str) -> str { if bfits_core.fits.upper(path).ends_with(bfits_core.fits.upper(PACKED_ENDING)) { path[0..path.len() - PACKED_ENDING.len()].clone() } else { path.clone() } }
 
 struct Guard {
     trees: Vec<str>
@@ -134,7 +134,7 @@ priv fn Guard.protect_given(mut guard: Guard, input: str) needs { std.sys.Fs } f
 priv fn gather(input: str, mut guard: Guard, mut found: Vec<Found>) needs { std.sys.Fs } fails { Refusal } {
     if !is_folder(input)? {
         guard.protect(input)?
-        found.push(Found { input: input.clone(), name: file_name(input) })
+        found.push(Found { input: input.clone(), name: bfits_core.names.file_name(input) })
         return
     }
     guard.trees.push(canonical(input)?)
@@ -192,7 +192,7 @@ pub fn every_source(inputs: Vec<str>) -> Vec<Source> needs { std.sys.Fs } fails 
     let all: Vec<Source> = []
     for input in inputs {
         let named = !is_folder(input)?
-        let found: Vec<Found> = if named { [Found { input: input.clone(), name: file_name(input) }] } else { files_under(input)? }
+        let found: Vec<Found> = if named { [Found { input: input.clone(), name: bfits_core.names.file_name(input) }] } else { files_under(input)? }
         for one in found {
             all.push(Source { path: one.input.clone(), real: canonical(one.input)?, named })
         }
@@ -246,12 +246,12 @@ priv fn is_foreign(path: str) -> bool needs { std.sys.Fs } fails { Refusal } {
         let file = std.sys.Fs.open(path, .Read)?
         defer std.sys.Fs.close_quiet(move file)
         let bytes = std.bytes.Bytes.new()
-        std.sys.Fs.read_at(file, 0, bfits.fits_out.BLOCK, mut bytes)?
+        std.sys.Fs.read_at(file, 0, bfits_core.fits_out.BLOCK, mut bytes)?
         bytes
     } catch {
         std.sys.IoError { kind, .. } => fail Refusal { reason: "cannot read $path: $kind" }
     }
-    let program = try { bfits.fits.text(start.view_of(), "PROGRAM")? } catch { bfits.fits.Refusal.Invalid { .. } | bfits.fits.Refusal.Missing { .. } | bfits.fits.Refusal.NotFits | bfits.fits.Refusal.Truncated | bfits.fits.Refusal.Unsupported { .. } | bfits.fits.Refusal.NegativePixels | bfits.fits.Refusal.BlankPixels | bfits.fits.Refusal.NothingFinite | bfits.fits.Refusal.TooBright | bfits.fits.Refusal.Container { .. } => .None }
+    let program = try { bfits_core.fits.text(start.view_of(), "PROGRAM")? } catch { bfits_core.fits.Refusal.Invalid { .. } | bfits_core.fits.Refusal.Missing { .. } | bfits_core.fits.Refusal.NotFits | bfits_core.fits.Refusal.Truncated | bfits_core.fits.Refusal.Unsupported { .. } | bfits_core.fits.Refusal.NegativePixels | bfits_core.fits.Refusal.BlankPixels | bfits_core.fits.Refusal.NothingFinite | bfits_core.fits.Refusal.TooBright | bfits_core.fits.Refusal.Container { .. } => .None }
     !(program ?? "").starts_with("bfits ")
 }
 
@@ -265,7 +265,7 @@ priv fn ready_for(output: str) needs { std.sys.Fs } fails { Refusal } {
 }
 
 priv fn place_of(path: str) -> Place needs { std.sys.Fs } fails { Refusal } {
-    let standing = std.path.normalize(std.path.join(canonical(folder(path))?, file_name(path)))
+    let standing = std.path.normalize(std.path.join(canonical(folder(path))?, bfits_core.names.file_name(path)))
     let target = canonical(path)?
     let file = file_at(target)?
     Place { paths: [standing, target], file }
@@ -280,7 +280,7 @@ priv fn file_at(path: str) -> Option<FileKey> needs { std.sys.Fs } fails { Refus
 }
 
 priv fn canonical(written: str) -> str needs { std.sys.Fs } fails { Refusal } {
-    let path = without_trailing_slashes(written)
+    let path = bfits_core.names.without_trailing_slashes(written)
     try { std.sys.Fs.resolve(path)? } catch {
         std.sys.IoError { kind: .NotFound, .. } => through_missing(path)?
         std.sys.IoError { kind, .. } => fail Refusal { reason: "cannot resolve $path: $kind" }
@@ -307,25 +307,8 @@ priv fn link_target(path: str) -> Option<str> needs { std.sys.Fs } fails { std.s
 }
 
 priv fn folder(path: str) -> str {
-    let parent = std.path.parent(without_trailing_slashes(path)) ?? "."
+    let parent = std.path.parent(bfits_core.names.without_trailing_slashes(path)) ?? "."
     if parent.is_empty() { "." } else { parent }
-}
-
-pub fn file_name(path: str) -> str {
-    let plain = without_trailing_slashes(path)
-    let from: u64 = 0
-    for i in 0..plain.len() {
-        if plain.byte(i) == '/' { from = i + 1 }
-    }
-    let name: view str = plain[from..plain.len()]
-    name.to_owned()
-}
-
-priv fn without_trailing_slashes(path: str) -> str {
-    let end = path.len()
-    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
-    let kept: view str = path[0..end]
-    kept.to_owned()
 }
 
 priv fn is_under(path: str, tree: str) -> bool { path == tree || tree == "/" || path.starts_with("$tree/") }

@@ -1,0 +1,155 @@
+namespace bfits_core.warp_tests
+
+const RGGB: bfits_core.fits.Sensor = bfits_core.fits.Sensor.Bayer([.Red, .Green, .Green, .Blue])
+
+priv fn patch(left: u64, top: u64, width: u64, height: u64, level: |u64, u64| -> f64) -> bfits_core.cal.Patch {
+    let one = bfits_core.cal.Patch.new()
+    one.area = bfits_core.cal.Area { left, top, right: left + width, bottom: top + height }
+    let values: Vec<f32> = [level(left + i % width, top + i / width).to_f32() for i in 0..width * height]
+    one.values = values
+    one
+}
+
+priv fn slowly(values: Vec<f32>, width: u64, x: u64, y: u64, weights: [f64; 25]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..25 { sum += weights[i] / 8.0 * values[(y + i / 5 - 2) * width + x + i % 5 - 2].to_f64() }
+    sum
+}
+
+test "debayering uses the Malvar weights with a lower limit" {
+    let dice = std.rand.seeded(4)
+    let noise: Vec<f64> = [1000.0 + 50.0 * dice.normal() for _ in 0u64..1600]
+    let green: [f64; 25] = [0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, -1.0, 2.0, 4.0, 2.0, -1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0]
+    let beside: [f64; 25] = [0.0, 0.0, 0.5, 0.0, 0.0, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0, 4.0, 5.0, 4.0, -1.0, 0.0, -1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0]
+    let stacked: [f64; 25] = [0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0, 4.0, -1.0, 0.0, 0.5, 0.0, 5.0, 0.0, 0.5, 0.0, -1.0, 4.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0]
+    let opposite: [f64; 25] = [0.0, 0.0, -1.5, 0.0, 0.0, 0.0, 2.0, 0.0, 2.0, 0.0, -1.5, 0.0, 6.0, 0.0, -1.5, 0.0, 2.0, 0.0, 2.0, 0.0, 0.0, 0.0, -1.5, 0.0, 0.0]
+    for shift in 0u64..4 {
+        for width in [5u64, 11, 12, 13, 23, 33] {
+            let one = patch(shift % 2, shift / 2, width, 9) { x, y => noise[y * 40 + x] }
+            let colours = bfits_core.debayer.Colours.new()
+            colours.fill(one, RGGB)
+            let v = one.values
+            for y in 2u64..7 {
+                for x in 2..width - 2 {
+                    let at = y * width + x
+                    let across = std.f64.min(v[at - 1].to_f64(), v[at + 1].to_f64())
+                    let down = std.f64.min(v[at - width].to_f64(), v[at + width].to_f64())
+                    let corners = std.f64.min(std.f64.min(v[at - width - 1].to_f64(), v[at - width + 1].to_f64()), std.f64.min(v[at + width - 1].to_f64(), v[at + width + 1].to_f64()))
+                    let site = (y + shift / 2) % 2 * 2 + (x + shift % 2) % 2
+                    let side = std.f64.max(slowly(v, width, x, y, beside), across)
+                    let pile = std.f64.max(slowly(v, width, x, y, stacked), down)
+                    let far = std.f64.max(slowly(v, width, x, y, opposite), corners)
+                    let own = v[at].to_f64()
+                    let mixed = std.f64.max(slowly(v, width, x, y, green), std.f64.min(across, down))
+                    let want: [f64; 3] = match site {
+                        0 => [own, mixed, far],
+                        1 => [side, own, pile],
+                        2 => [pile, own, side],
+                        _ => [far, mixed, own],
+                    }
+                    for colour in 0..3 { assert (colours.planes[colour][at].to_f64() - want[colour]).abs() < 0.001 }
+                }
+            }
+        }
+    }
+}
+
+priv fn warped(map: bfits_core.align.Homography, sensor: bfits_core.fits.Sensor, tile: bfits_core.warp.Tile, level: |u64, u64| -> f64) -> Vec<Vec<f32>> {
+    let stacks: Vec<Vec<f32>> = [Vec.filled<f32>(tile.blocks() * 16, bfits_core.winsor.ABSENT) for _ in 0u64..(if sensor == .Mono { 1 } else { 3 })]
+    let .Some(area) = bfits_core.warp.source_area(map, tile, 200, 160) else { return stacks }
+    let one = patch(area.left, area.top, area.width(), area.height(), level)
+    let colours = bfits_core.debayer.Colours.new()
+    colours.fill(one, sensor)
+    let source = bfits_core.warp.Source { map: map.clone(), area, width: 200, height: 160, gain: [1.0; 3], add: [0.0; 3] }
+    bfits_core.warp.draw(colours, source, tile, bfits_core.warp.Slot { frame: 0, frames: 1 }, mut stacks)
+    stacks
+}
+
+priv fn turned(degrees: f64, right: f64, down: f64) -> bfits_core.align.Homography {
+    let angle = degrees * std.f64.PI / 180.0
+    bfits_core.align.Homography.new(200, 160, [angle.cos(), -angle.sin(), right / 100.0, angle.sin(), angle.cos(), down / 100.0, 0.0, 0.0])
+}
+
+test "a constant frame stays constant and only full kernels count" {
+    let whole = bfits_core.warp.Tile { left: 0, top: 0, right: 200, bottom: 160 }
+    for map in [turned(0.0, 0.0, 0.0), turned(0.4, 3.3, -2.2), turned(180.0, 5.5, 7.25), turned(90.0, 0.0, 0.0)] {
+        let stacks = warped(map, RGGB, whole) { _, _ => 1234.5 }
+        let seen: u64 = 0
+        for y in 0u64..160 {
+            for x in 0u64..200 {
+                let at = map.apply(x.to_f64(), y.to_f64())
+                let value = stacks[1][(y * whole.blocks_across() + x / 16) * 16 + x % 16]
+                let u = at.x.floor()
+                let v = at.y.floor()
+                let clear = (at.x - at.x.round()).abs() > 0.00001 && (at.y - at.y.round()).abs() > 0.00001
+                if clear { assert value.is_finite() == (u >= 3.0 && u <= 195.0 && v >= 3.0 && v <= 155.0) }
+                if value.is_finite() {
+                    seen += 1
+                    assert (value - 1234.5).abs() < 0.001
+                }
+            }
+        }
+        assert seen > 20000
+    }
+}
+
+test "the reference passes through unchanged at each pixel's own colour" {
+    let tile = bfits_core.warp.Tile { left: 32, top: 40, right: 64, bottom: 48 }
+    let stacks = warped(turned(0.0, 0.0, 0.0), RGGB, tile) { x, y => (x * 7 + y * 131).to_f64() }
+    for y in tile.top..tile.bottom {
+        for x in tile.left..tile.right {
+            let colour = y % 2 + x % 2
+            assert stacks[colour][((y - 40) * 2 + (x - 32) / 16) * 16 + x % 16] == (x * 7 + y * 131).to_f32()
+        }
+    }
+}
+
+test "a flipped slope is read back from the right place, whatever the tile" {
+    let map = turned(180.0, 12.25, -6.5)
+    let whole = bfits_core.warp.Tile { left: 0, top: 0, right: 200, bottom: 160 }
+    let all = warped(map, .Mono, whole) { x, y => 3.0 * x.to_f64() + 5.0 * y.to_f64() }
+    for tile in [bfits_core.warp.Tile { left: 48, top: 16, right: 112, bottom: 32 }, bfits_core.warp.Tile { left: 128, top: 63, right: 200, bottom: 71 }] {
+        let part = warped(map, .Mono, tile) { x, y => 3.0 * x.to_f64() + 5.0 * y.to_f64() }
+        for y in tile.top..tile.bottom {
+            for x in tile.left..tile.right {
+                let value = part[0][((y - tile.top) * tile.blocks_across() + (x - tile.left) / 16) * 16 + x % 16]
+                assert value == all[0][(y * whole.blocks_across() + x / 16) * 16 + x % 16]
+                if value.is_finite() {
+                    let at = map.apply(x.to_f64(), y.to_f64())
+                    assert (value.to_f64() - 3.0 * at.x - 5.0 * at.y).abs() < 0.01
+                }
+            }
+        }
+    }
+}
+
+test "a tile outside the frame draws nothing" {
+    assert bfits_core.warp.source_area(turned(0.0, 900.0, 0.0), bfits_core.warp.Tile { left: 0, top: 0, right: 64, bottom: 64 }, 200, 160).is_none()
+}
+
+test "no dark rings beside a saturated star and no bias on faint sky" {
+    let dice = std.rand.seeded(12)
+    let noise = Vec.filled<f64>(200 * 160, 0.0)
+    for i in 0..noise.len() { noise[i] = 17.0 + 10.0 * dice.normal() }
+    let whole = bfits_core.warp.Tile { left: 0, top: 0, right: 200, bottom: 160 }
+    let faint = warped(turned(0.2, 0.37, 0.61), RGGB, whole) { x, y => noise[y * 200 + x] }
+    for colour in 0..3 {
+        let sum: f64 = 0.0
+        let count: f64 = 0.0
+        for value in faint[colour] {
+            if value.is_finite() {
+                sum += value.to_f64()
+                count += 1.0
+            }
+        }
+        assert (sum / count - 17.0).abs() < 1.2
+    }
+    let star = warped(turned(0.2, 0.37, 0.61), RGGB, whole) { x, y =>
+        let dx = x.to_f64() - 100.0
+        let dy = y.to_f64() - 80.0
+        std.f64.min(17.0 + 400000.0 * (if (x + y) % 2 == 1 { 1.0 } else { 0.3 }) / std.f64.pow(1.0 + (dx * dx + dy * dy) / 6.0, 3.0), 65000.0)
+    }
+    for colour in 0..3 {
+        for value in star[colour] { assert value > 17.0 - 50.0 }
+    }
+}

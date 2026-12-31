@@ -90,7 +90,7 @@ pub fn rounded_if(x: Option<f64>, decimals: u64) -> Option<f64> { if x is .Some(
 
 pub fn percent(part: u64, whole: u64) -> f64 { if whole == 0 { 0.0 } else { rounded(100.0 * part.to_f64() / whole.to_f64(), 4) } }
 
-pub fn Frame.of(light: bfits.sets.Light, measured: Option<bfits.transforms.Measured>) -> Frame {
+pub fn Frame.of(light: bfits.sets.Light, measured: Option<bfits_core.register.Measured>) -> Frame {
     let frame = Frame {
         name: light.name.clone(),
         used: false,
@@ -150,7 +150,7 @@ pub fn Report.summary(report: Report) -> str {
     let total = report.stacked + report.excluded
     let lines = "stacked ${report.stacked} of $total lights on ${report.reference}"
     for group in report.calibration.darks {
-        let temperature: str = if group.temperature is .Some(t) { "${bfits.report.number(t, 1)} C" } else { "no temperature" }
+        let temperature: str = if group.temperature is .Some(t) { "${bfits_core.number.trimmed(t, 1)} C" } else { "no temperature" }
         lines = "$lines\ndarks: ${group.frames} at ${bfits.sets.seconds(group.exposure_seconds)}, $temperature"
     }
     if report.calibration.flats > 0 { lines = "$lines\nflats: ${report.calibration.flats} at ${bfits.sets.seconds(report.calibration.flat_exposure_seconds)}, offset from ${report.calibration.flat_offset} (${report.calibration.flat_offset_frames})" }
@@ -163,7 +163,7 @@ pub fn Report.summary(report: Report) -> str {
 
 pub struct Costs {
     pub plan: bfits.budget.Plan
-    pub work: bfits.strips.Work
+    pub work: bfits_core.strips.Work
     pub reused: u64
 }
 

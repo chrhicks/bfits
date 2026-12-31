@@ -1,19 +1,19 @@
 namespace bfits.options
 
-pub fn tone(bin: u64, black_sigmas: f64, target: f64) -> bfits.preview.Tone fails { cli.Usage } {
+pub fn tone(bin: u64, black_sigmas: f64, target: f64) -> bfits_core.preview.Tone fails { cli.Usage } {
     if bin < 1 || bin > 8 { fail cli.refuse("--bin must be 1 to 8") }
     not_negative("--black-sigmas", black_sigmas)?
     if !target.is_finite() || target <= 0.0 || target >= 1.0 { fail cli.refuse("--target must be above 0 and below 1") }
-    bfits.preview.Tone { bin, black_sigmas, target }
+    bfits_core.preview.Tone { bin, black_sigmas, target }
 }
 
-pub fn limits(snr: f64, shape_snr: f64, max_shaped: u64, saturation: u64, hot_fraction: f64) -> bfits.stars.Limits fails { cli.Usage } {
+pub fn limits(snr: f64, shape_snr: f64, max_shaped: u64, saturation: u64, hot_fraction: f64) -> bfits_core.stars.Limits fails { cli.Usage } {
     not_negative("--snr", snr)?
     not_negative("--shape-snr", shape_snr)?
     if saturation < 1 || saturation > 65535 { fail cli.refuse("--saturation must be 1 to 65535") }
     not_negative("--hot-fraction", hot_fraction)?
     if hot_fraction > 1.0 { fail cli.refuse("--hot-fraction must be 0 to 1") }
-    bfits.stars.Limits { snr, shape_snr, max_shaped, saturation: saturation.to_f64(), hot_fraction }
+    bfits_core.stars.Limits { snr, shape_snr, max_shaped, saturation: saturation.to_f64(), hot_fraction }
 }
 
 pub fn at_least_one(name: str, value: u64) -> u64 fails { cli.Usage } {

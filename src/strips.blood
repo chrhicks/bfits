@@ -1,82 +1,23 @@
 namespace bfits.strips
 
-pub const TILE_WIDTH: u64 = 256
-
-pub struct Frame {
+pub struct File {
     pub path: str
-    pub name: str
-    pub header: bfits.fits.Header
-    pub dark: Option<u64>
-    pub map: bfits.align.Homography
-    pub blend: bfits.normal.Blend
-    pub packing: Option<bfits.source.Packing> = .None
-}
-
-pub struct Plan {
-    pub frames: Vec<Frame>
-    pub header: bfits.fits.Header
-    pub limits: bfits.winsor.Limits
-    pub tile_rows: u64
-    pub threads: u64
-}
-
-pub struct Stack {
-    pub planes: Vec<bfits.plane.Plane>
-    pub uncovered: bfits.plane.Mask
-    pub tallies: Vec<bfits.winsor.Tally>
-    pub drawn: Vec<u64>
-    pub coverage: Vec<u64>
-    pub work: Work
-}
-
-@derive(Copy)
-pub struct Work {
-    pub calibrate: u64
-    pub debayer: u64
-    pub warp: u64
-    pub combine: u64
-}
-
-struct Strip {
-    values: Vec<Vec<f32>>
-    uncovered: bfits.plane.Mask
-    tallies: Vec<bfits.winsor.Tally>
-    drawn: Vec<u64>
-    coverage: Vec<u64>
-    work: Work
+    pub packing: Option<bfits_core.source.Packing> = .None
 }
 
 enum Part {
-    Done { strip: Strip }
+    Done { strip: bfits_core.strips.Strip }
     Failed { reason: str }
 }
 
-struct Bench {
-    patch: bfits.cal.Patch
-    colours: bfits.debayer.Colours
-    stacks: Vec<Vec<f32>>
-    clipper: bfits.winsor.Clipper
-    lanes: Vec<bfits.source.Lane>
-    scratch: bfits_fits.Scratch
-}
-
-pub fn run(plan: Plan, masters: bfits.cal.Masters) -> Stack needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.sets.Broken } {
-    let colours = bfits.cal.colours(plan.header.sensor)
-    let frames = plan.frames.len()
-    let weights: Vec<Vec<f32>> = [[frame.blend.weight[colour].to_f32() for frame in plan.frames] for colour in 0..colours]
-    let packed = [bfits.source.reopened(frame.path, frame.packing, true, plan.threads)? for frame in plan.frames]
-    let count = bfits.plane.part_count(plan.header.height)
+pub fn run(files: Vec<File>, plan: bfits_core.strips.Plan, masters: bfits_core.cal.Masters) -> bfits_core.strips.Stack needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.sets.Broken } {
+    let weights = plan.weights()
+    let packed = [bfits.source.reopened(file.path, file.packing, true, plan.threads)? for file in files]
+    let count = bfits_core.plane.part_count(plan.header.height)
     let parts = std.tasks.for_n_bounded(count, plan.threads) { index =>
-        try { one_strip(plan, packed, masters, weights, index)? } catch { std.os.Errno { code } => Part.Failed("system error $code") }
+        try { one_strip(files, plan, packed, masters, weights, index)? } catch { std.os.Errno { code } => Part.Failed("system error $code") }
     }
-    let stack = Stack {
-        planes: [bfits.plane.Plane { width: plan.header.width, height: plan.header.height, parts: [] } for _ in 0..colours],
-        uncovered: bfits.plane.Mask { words: (plan.header.width - 1) / 64 + 1, bits: [] },
-        tallies: [bfits.winsor.Tally.new(frames) for _ in 0..colours],
-        drawn: Vec.filled<u64>(frames, 0),
-        coverage: Vec.filled<u64>(frames + 1, 0),
-        work: Work { calibrate: 0, debayer: 0, warp: 0, combine: 0 },
-    }
+    let stack = bfits_core.strips.Stack.new(plan)
     for part in move parts {
         match move part {
             .Done { strip } => stack.take(move strip),
@@ -86,116 +27,30 @@ pub fn run(plan: Plan, masters: bfits.cal.Masters) -> Stack needs { std.sys.Fs, 
     stack
 }
 
-priv fn Stack.take(mut stack: Stack, move strip: Strip) {
-    let colour: u64 = 0
-    for values in move strip.values {
-        stack.planes[colour].parts.push(values)
-        stack.tallies[colour].add(strip.tallies[colour])
-        colour += 1
-    }
-    for word in strip.uncovered.bits { stack.uncovered.bits.push(word) }
-    for i in 0..stack.drawn.len() { stack.drawn[i] += strip.drawn[i] }
-    for i in 0..stack.coverage.len() { stack.coverage[i] += strip.coverage[i] }
-    stack.work.calibrate += strip.work.calibrate
-    stack.work.debayer += strip.work.debayer
-    stack.work.warp += strip.work.warp
-    stack.work.combine += strip.work.combine
-}
-
-priv fn one_strip(plan: Plan, packed: Vec<Option<bfits.source.Packed>>, masters: bfits.cal.Masters, weights: Vec<Vec<f32>>, index: u64) -> Part needs { std.sys.Fs } fails { std.os.Errno } {
+priv fn one_strip(files: Vec<File>, plan: bfits_core.strips.Plan, packed: Vec<Option<bfits_core.source.Packed>>, masters: bfits_core.cal.Masters, weights: Vec<Vec<f32>>, index: u64) -> Part needs { std.sys.Fs } fails { std.os.Errno } {
     let maps = Vec.new_linear<std.ReadMap>()
     defer bfits.cal.close_all(move maps)?
-    for frame in plan.frames {
-        try { maps.push_linear(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(frame.path))?) } catch {
-            std.sys.IoError { kind, .. } => return Part.Failed("cannot read ${frame.path}: $kind")
+    for file in files {
+        try { maps.push_linear(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(file.path))?) } catch {
+            std.sys.IoError { kind, .. } => return Part.Failed("cannot read ${file.path}: $kind")
         }
     }
-    for i in 0..plan.frames.len() {
+    for i in 0..files.len() {
         let header = plan.frames[i].header
-        if packed[i].is_none() && maps[i].view_of().len() < header.data_at + header.data_len { return Part.Failed("${plan.frames[i].path} was cut short while it was being stacked") }
+        if packed[i].is_none() && maps[i].view_of().len() < header.data_at + header.data_len { return Part.Failed("${files[i].path} was cut short while it was being stacked") }
     }
-    let width = plan.header.width
-    let rows = bfits.plane.part_rows(plan.header.height, index)
-    let frames = plan.frames.len()
-    let strip = Strip {
-        values: [Vec.filled<f32>(rows * width, 0.0) for _ in weights],
-        uncovered: bfits.plane.Mask.new(width, rows),
-        tallies: [bfits.winsor.Tally.new(frames) for _ in weights],
-        drawn: Vec.filled<u64>(frames, 0),
-        coverage: Vec.filled<u64>(frames + 1, 0),
-        work: Work { calibrate: 0, debayer: 0, warp: 0, combine: 0 },
-    }
-    let bench = Bench {
-        patch: bfits.cal.Patch.new(),
-        colours: bfits.debayer.Colours.new(),
-        stacks: [Vec.filled<f32>(TILE_WIDTH * plan.tile_rows * frames, bfits.winsor.ABSENT) for _ in weights],
-        clipper: bfits.winsor.Clipper.new(frames, plan.limits),
-        lanes: [bfits.source.Lane.new() for _ in plan.frames],
-        scratch: bfits_fits.Scratch.new(),
-    }
-    let first = index * bfits.plane.PART_ROWS
-    let top = first
-    while top < first + rows {
-        let left: u64 = 0
-        while left < width {
-            let tile = bfits.warp.Tile { left, top, right: std.num.min(left + TILE_WIDTH, width), bottom: std.num.min(top + plan.tile_rows, first + rows) }
-            for stack in mut bench.stacks { clear(mut stack) }
-            for i in 0..frames {
-                strip.drawn[i] += try { bench.draw(plan.frames[i], maps[i].view_of(), packed[i], masters, tile, bfits.warp.Slot { frame: i, frames }, mut strip.work)? } catch {
-                    bfits_fits.Fault { reason } => return Part.Failed("cannot read ${plan.frames[i].path}: $reason")
+    let lanes = [bfits_core.source.Lane.new() for _ in files]
+    let scratch = bfits_fits.Scratch.new()
+    try {
+        Part.Done(bfits_core.strips.Strip.of(plan, weights, index) { i, area, mut patch =>
+            let frame = plan.frames[i]
+            if packed[i] is .Some(source) {
+                try { patch.load_packed(maps[i].view_of(), source, mut lanes[i], mut scratch, frame.header, masters, frame.dark, area)? } catch {
+                    bfits_fits.Fault { reason } => fail bfits.sets.Broken { reason: "cannot read ${files[i].path}: $reason" }
                 }
+            } else {
+                patch.load(maps[i].view_of(), frame.header, masters, frame.dark, area)
             }
-            let since = std.perf.now_ns()
-            strip.combine(mut bench, weights, tile, first)
-            strip.work.combine += std.perf.now_ns() - since
-            left += TILE_WIDTH
-        }
-        top += plan.tile_rows
-    }
-    Part.Done(move strip)
-}
-
-priv fn Bench.draw(mut bench: Bench, frame: Frame, file: [u8], packed: Option<bfits.source.Packed>, masters: bfits.cal.Masters, tile: bfits.warp.Tile, slot: bfits.warp.Slot, mut work: Work) -> u64 fails { bfits_fits.Fault } {
-    let .Some(area) = bfits.warp.source_area(frame.map, tile, frame.header.width, frame.header.height) else { return 0 }
-    let start = std.perf.now_ns()
-    if packed is .Some(source) { bench.patch.load_packed(file, source, mut bench.lanes[slot.frame], mut bench.scratch, frame.header, masters, frame.dark, area)? } else { bench.patch.load(file, frame.header, masters, frame.dark, area) }
-    let calibrated = std.perf.now_ns()
-    bench.colours.fill(bench.patch, frame.header.sensor)
-    let coloured = std.perf.now_ns()
-    let source = bfits.warp.Source { map: frame.map.clone(), area, width: frame.header.width, height: frame.header.height, gain: narrow(frame.blend.gain), add: narrow(frame.blend.add) }
-    let drawn = bfits.warp.draw(bench.colours, source, tile, slot, mut bench.stacks)
-    if bench.patch.has_unknown() {
-        let veil = bfits.warp.Veil.over(bench.patch.gaps, area, if frame.header.sensor == .Mono { 0 } else { bfits.debayer.REACH })
-        drawn -= veil.draw(frame.map, tile, slot, bfits.warp.Span { first: 0, end: bench.stacks.len() }, mut bench.stacks)
-    }
-    work.calibrate += calibrated - start
-    work.debayer += coloured - calibrated
-    work.warp += std.perf.now_ns() - coloured
-    drawn
-}
-
-priv fn clear(mut stack: [f32]) { std.slice.fill(mut stack, bfits.winsor.ABSENT) }
-
-priv fn narrow(values: [f64; 3]) -> [f32; 3] { [values[0].to_f32(), values[1].to_f32(), values[2].to_f32()] }
-
-priv fn Strip.combine(mut strip: Strip, mut bench: Bench, weights: Vec<Vec<f32>>, tile: bfits.warp.Tile, first: u64) {
-    let size = weights[0].len() * bfits.winsor.LANES
-    let width = strip.values[0].len() / (strip.uncovered.bits.len() / strip.uncovered.words)
-    for block in 0..tile.blocks() {
-        let x = tile.left + block % tile.blocks_across() * bfits.winsor.LANES
-        let y = tile.top - first + block / tile.blocks_across()
-        let here = std.num.min(bfits.winsor.LANES, tile.right - x)
-        let least: [u32; 16] = [0xffffffff; 16]
-        for colour in 0..weights.len() {
-            let combined = bench.clipper.combine(bench.stacks[colour][block * size..(block + 1) * size], weights[colour], mut strip.tallies[colour])
-            for lane in 0..here {
-                strip.values[colour][y * width + x + lane] = combined.values[lane]
-                least[lane] = std.num.min(least[lane], combined.present[lane])
-            }
-        }
-        for lane in 0..here {
-            strip.coverage[least[lane].to_u64()] += 1
-            if least[lane] == 0 { strip.uncovered.set(x + lane, y) }
-        }
-    }
+        }?)
+    } catch { bfits.sets.Broken { reason, .. } => Part.Failed(reason) }
 }

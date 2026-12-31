@@ -1,77 +1,27 @@
 namespace bfits.cal
 
-const SMALLEST_SIGMA: f64 = 1.0
-const DARKEST_FLAT: f64 = 0.05
-const WINDOW: u64 = 5
-const WINDOW_REACH: u64 = 2
-const WINDOW_CELLS: u64 = 25
-const FIRST_KEPT: u64 = 14
-const SMALLEST_SIDE: u64 = 16
-const WIDE: u64 = 8
-const TILE: u64 = 64
-pub const REPAIR_REACH: u64 = 2
-
-@derive(Copy)
-pub struct Rules {
-    pub limits: bfits.winsor.Limits
-    pub hot_sigma: f64
-    pub threads: u64
-}
-
-pub struct Masters {
-    pub darks: Vec<bfits.plane.Plane>
-    pub relief: Option<bfits.plane.Plane>
-    pub flagged: Vec<bfits.plane.Mask>
-    pub offset: Option<bfits.plane.Plane> = .None
-}
-
-pub fn colours(sensor: bfits.fits.Sensor) -> u64 { bfits.sweep.channels(sensor) }
-
-pub fn sites_of(sensor: bfits.fits.Sensor, colour: u64) -> u64 {
-    match sensor {
-        .Mono => bfits.plane.EVERY_SITE,
-        .Bayer(_) => {
-            let found: u64 = 0
-            for site in 0..4 {
-                if colour_at(sensor, site) == colour { found = found | 1 << site }
-            }
-            found
-        }
-    }
-}
-
-pub fn colour_at(sensor: bfits.fits.Sensor, site: u64) -> u64 {
-    match sensor {
-        .Mono => 0,
-        .Bayer(sites) => match sites[site] { .Red => 0, .Green => 1, .Blue => 2 },
-    }
-}
-
-pub fn build(night: bfits.sets.Night, rules: Rules) -> Masters needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.sets.Broken } {
-    let darks: Vec<bfits.plane.Plane> = []
-    for group in night.darks { darks.push(average(group.shots, rules)?) }
-    let flagged = [hot_pixels(dark, night.header.sensor, rules) for dark in darks]
-    let masters = Masters { darks, relief: .None, flagged }
+pub fn build(night: bfits.sets.Night, rules: bfits_core.cal.Rules) -> bfits_core.cal.Masters needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.sets.Broken } {
+    let sensor = night.header.sensor
+    let masters = bfits_core.cal.uncalibrated()
+    for group in night.darks { masters.darks.push(average(group.shots, rules)?) }
+    masters.flagged = [bfits_core.cal.hot_pixels(dark, sensor, rules) for dark in masters.darks]
     if night.flats.is_empty() { return masters }
     let flat = match night.offset {
-        .None => flat_field(night.flats, .None, night.header, rules)?,
-        .DarkGroup(index) => flat_field(night.flats, .Some(masters.darks[index]), night.header, rules)?,
+        .None => flat_field(night.flats, .None, sensor, rules)?,
+        .DarkGroup(index) => flat_field(night.flats, .Some(masters.darks[index]), sensor, rules)?,
         .DarkFlats | .Bias => {
             let offset = average(night.offsets, rules)?
-            let flat = flat_field(night.flats, .Some(offset), night.header, rules)?
+            let flat = flat_field(night.flats, .Some(offset), sensor, rules)?
             if night.darks.is_empty() { masters.offset = .Some(offset) }
             flat
         }
     }
-    if masters.flagged.is_empty() { masters.flagged.push(bfits.plane.Mask.new(night.header.width, night.header.height)) }
-    for mask in mut masters.flagged { mask.add(flat.dead) }
-    masters.relief = .Some(flat.relief)
+    masters.take_flat(move flat)
     masters
 }
 
-priv fn average(shots: Vec<bfits.sets.Shot>, rules: Rules) -> bfits.plane.Plane needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.sets.Broken } {
-    let unscaled: Vec<[f32; 4]> = [[1.0; 4] for _ in shots]
-    combine(shots, .None, unscaled, rules)?
+priv fn average(shots: Vec<bfits_core.shot.Shot>, rules: bfits_core.cal.Rules) -> bfits_core.plane.Plane needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.sets.Broken } {
+    combine(shots, .None, bfits_core.cal.unscaled(shots.len()), rules)?
 }
 
 enum Part {
@@ -79,7 +29,7 @@ enum Part {
     Failed { reason: str }
 }
 
-priv fn gathered(move parts: Vec<Part>, width: u64, height: u64) -> bfits.plane.Plane fails { bfits.sets.Broken } {
+priv fn gathered(move parts: Vec<Part>, width: u64, height: u64) -> bfits_core.plane.Plane fails { bfits.sets.Broken } {
     let kept: Vec<Vec<f32>> = []
     for part in move parts {
         match move part {
@@ -87,20 +37,20 @@ priv fn gathered(move parts: Vec<Part>, width: u64, height: u64) -> bfits.plane.
             .Failed { reason } => fail bfits.sets.Broken { reason },
         }
     }
-    bfits.plane.Plane { width, height, parts: kept }
+    bfits_core.plane.Plane { width, height, parts: kept }
 }
 
-priv fn combine(shots: Vec<bfits.sets.Shot>, offset: Option<view bfits.plane.Plane>, scales: Vec<[f32; 4]>, rules: Rules) -> bfits.plane.Plane needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.sets.Broken } {
+priv fn combine(shots: Vec<bfits_core.shot.Shot>, offset: Option<view bfits_core.plane.Plane>, scales: Vec<[f32; 4]>, rules: bfits_core.cal.Rules) -> bfits_core.plane.Plane needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.sets.Broken } {
     let header = shots[0].header
     let packed = [bfits.source.reopened(shot.path, shot.packing, false, rules.threads)? for shot in shots]
-    let count = bfits.plane.part_count(header.height)
+    let count = bfits_core.plane.part_count(header.height)
     let parts = std.tasks.for_n_bounded(count, rules.threads) { index =>
         try { combine_part(shots, packed, offset, scales, rules.limits, index)? } catch { std.os.Errno { code } => Part.Failed("system error $code") }
     }
     gathered(move parts, header.width, header.height)?
 }
 
-priv fn combine_part(shots: Vec<bfits.sets.Shot>, packed: Vec<Option<bfits.source.Packed>>, offset: Option<view bfits.plane.Plane>, scales: Vec<[f32; 4]>, limits: bfits.winsor.Limits, index: u64) -> Part needs { std.sys.Fs } fails { std.os.Errno } {
+priv fn combine_part(shots: Vec<bfits_core.shot.Shot>, packed: Vec<Option<bfits_core.source.Packed>>, offset: Option<view bfits_core.plane.Plane>, scales: Vec<[f32; 4]>, limits: bfits_core.winsor.Limits, index: u64) -> Part needs { std.sys.Fs } fails { std.os.Errno } {
     let maps = Vec.new_linear<std.ReadMap>()
     defer close_all(move maps)?
     for shot in shots {
@@ -108,41 +58,23 @@ priv fn combine_part(shots: Vec<bfits.sets.Shot>, packed: Vec<Option<bfits.sourc
             std.sys.IoError { kind, .. } => return Part.Failed("cannot read ${shot.path}: $kind")
         }
     }
-    let width = shots[0].header.width
-    let rows = bfits.plane.part_rows(shots[0].header.height, index)
+    let header = shots[0].header
+    let width = header.width
+    let rows = bfits_core.cal.Rows { width, first: index * bfits_core.plane.PART_ROWS, count: bfits_core.plane.part_rows(header.height, index) }
     let raw = Vec.filled<u16>(width, 0)
-    let lanes = [bfits.source.Lane.new() for _ in shots]
+    let lanes = [bfits_core.source.Lane.new() for _ in shots]
     let scratch = bfits_fits.Scratch.new()
-    let lines = Vec.filled<f32>(shots.len() * width, 0.0)
-    let samples = Vec.filled<f32>(shots.len() * bfits.winsor.LANES, 0.0)
-    let weights = Vec.filled<f32>(shots.len(), 1.0)
-    let clipper = bfits.winsor.Clipper.new(shots.len(), limits)
-    let tally = bfits.winsor.Tally.new(shots.len())
-    let values = Vec.filled<f32>(rows * width, 0.0)
-    for row in 0..rows {
-        let y = index * bfits.plane.PART_ROWS + row
-        for i in 0..shots.len() {
-            let line = lines.slice_mut(i * width, (i + 1) * width)
+    try {
+        Part.Done(bfits_core.cal.combine_rows(rows, offset, scales, limits) { i, y, mut line =>
             if packed[i] is .Some(source) {
-                try { decode(lanes[i].row(maps[i].view_of(), source, 0, width, y, mut scratch)?, shots[i].header, mut raw, mut line) } catch {
-                    bfits_fits.Fault { reason } => return Part.Failed("cannot read ${shots[i].path}: $reason")
+                try { bfits_core.cal.decode(lanes[i].row(maps[i].view_of(), source, 0, width, y, mut scratch)?, shots[i].header, mut raw, mut line) } catch {
+                    bfits_fits.Fault { reason } => fail bfits.sets.Broken { reason: "cannot read ${shots[i].path}: $reason" }
                 }
             } else {
-                decode(row_bytes(maps[i].view_of(), shots[i].header, 0, width, y), shots[i].header, mut raw, mut line)
+                bfits_core.cal.decode(bfits_core.cal.row_bytes(maps[i].view_of(), shots[i].header, 0, width, y), shots[i].header, mut raw, mut line)
             }
-            if offset is .Some(plane) { take_away(plane.row(y), mut line) }
-            rescale(scales[i], y, mut line)
-        }
-        let x: u64 = 0
-        while x < width {
-            let here = std.num.min(bfits.winsor.LANES, width - x)
-            take_block(lines, width, x, here, mut samples)
-            let combined = clipper.combine(samples, weights, mut tally)
-            for lane in 0..here { values[row * width + x + lane] = combined.values[lane] }
-            x += here
-        }
-    }
-    Part.Done(values)
+        }?)
+    } catch { bfits.sets.Broken { reason, .. } => Part.Failed(reason) }
 }
 
 pub fn close_all(move maps: Vec<std.ReadMap>) fails { std.os.Errno } {
@@ -153,441 +85,13 @@ pub fn close_all(move maps: Vec<std.ReadMap>) fails { std.os.Errno } {
     if trouble is .Some(errno) { fail errno }
 }
 
-pub fn row_bytes(file: [u8], header: bfits.fits.Header, from: u64, end: u64, y: u64) -> [u8] from { file } {
-    let size = header.sample_bytes()
-    let at = header.data_at + y * header.width * size
-    file[at + from * size..at + end * size]
-}
-
-pub fn decode(bytes: [u8], header: bfits.fits.Header, mut raw: [u16], mut line: [f32]) {
-    match header.stored {
-        .Integers => {
-            bfits.kernel.decode_row(bytes, header.samples, mut raw)
-            widen(raw, mut line)
-        }
-        .Floats => floats(bytes, 1.0, mut line),
-        .NormalisedFloats => floats(bytes, bfits.fits.FULL_SCALE, mut line),
-    }
-}
-
-priv fn floats(bytes: [u8], unit: f32, mut line: [f32]) {
-    for x in 0..line.len() { line[x] = std.f32.from_bits(bfits.fits.float_bits(bytes, x)) * unit }
-}
-
-@overflow(wrap)
-priv fn rescale(scales: [f32; 4], y: u64, mut line: [f32]) {
-    let even = scales[y % 2 * 2]
-    let odd = scales[y % 2 * 2 + 1]
-    for x in 0..line.len() { line[x] = line[x] * (if x & 1 == 0 { even } else { odd }) }
-}
-
-@overflow(wrap)
-priv fn take_block(lines: [f32], width: u64, x: u64, here: u64, mut samples: [f32]) {
-    let frames = samples.len() / bfits.winsor.LANES
-    for i in 0..frames {
-        for lane in 0..here { samples[i * bfits.winsor.LANES + lane] = lines[i * width + x + lane] }
-        for lane in here..bfits.winsor.LANES { samples[i * bfits.winsor.LANES + lane] = bfits.winsor.ABSENT }
-    }
-}
-
-priv fn hot_pixels(dark: bfits.plane.Plane, sensor: bfits.fits.Sensor, rules: Rules) -> bfits.plane.Mask needs { std.tasks.Tasks } {
-    if std.num.min(dark.width, dark.height) < SMALLEST_SIDE { return outside(dark, usual_range(dark, sensor, rules), rules.threads) }
-    let raised = above_neighbours(dark, if sensor == .Mono { 1 } else { 2 }, rules.threads)
-    let mask = outside(raised, usual_range(raised, sensor, rules), rules.threads)
-    keep_beyond_local_noise(mut mask, raised, rules)
-    mask
-}
-
-priv fn usual_range(plane: bfits.plane.Plane, sensor: bfits.fits.Sensor, rules: Rules) -> [Range; 4] needs { std.tasks.Tasks } {
-    let usual: [Range; 4] = [Range { low: 0.0, high: 0.0 }; 4]
-    for site in 0..4 {
-        let level = plane.level(bfits.plane.nothing_hidden(), if sensor == .Mono { bfits.plane.EVERY_SITE } else { 1 << site }, rules.threads)
-        let reach = rules.hot_sigma * std.f64.max(level.sigma, SMALLEST_SIGMA)
-        usual[site] = Range { low: (level.median - reach).to_f32(), high: (level.median + reach).to_f32() }
-    }
-    usual
-}
-
-priv fn keep_beyond_local_noise(mut mask: bfits.plane.Mask, raised: bfits.plane.Plane, rules: Rules) needs { std.tasks.Tasks } {
-    let words = mask.words
-    let rows_per_piece = bfits.sweep.share(raised.parts.len(), rules.threads) * TILE
-    std.tasks.par_for_chunks_mut(mut mask.bits, rows_per_piece * words) { index, mut piece =>
-        let sizes = Vec.filled<f32>(TILE * TILE, 0.0)
-        let rows = piece.len() / words
-        let top: u64 = 0
-        while top < rows {
-            let end = std.num.min(top + TILE, rows)
-            for word in 0..words {
-                let marked: u64 = 0
-                for row in top..end { marked = marked | piece[row * words + word] }
-                if marked != 0 {
-                    let left = word * TILE
-                    let right = std.num.min(left + TILE, raised.width)
-                    let reach = (rules.hot_sigma * bfits.levels.SIGMA_PER_MAD).to_f32() * local_spread(raised, left, index * rows_per_piece + top, mut sizes)
-                    for row in top..end {
-                        let values = raised.row(index * rows_per_piece + row)
-                        for x in left..right {
-                            if values[x].abs() <= reach { piece[row * words + word] = piece[row * words + word] & ~(1 << (x - left)) }
-                        }
-                    }
-                }
-            }
-            top = end
-        }
-    }
-}
-
-priv fn local_spread(raised: bfits.plane.Plane, left: u64, top: u64, mut sizes: [f32]) -> f32 {
-    let from_x = std.num.min(left, raised.width - std.num.min(raised.width, TILE))
-    let from_y = std.num.min(top, raised.height - std.num.min(raised.height, TILE))
-    let count: u64 = 0
-    for y in from_y..std.num.min(from_y + TILE, raised.height) {
-        for value in raised.row(y)[from_x..std.num.min(from_x + TILE, raised.width)] {
-            sizes[count] = value.abs()
-            count += 1
-        }
-    }
-    ranked(mut sizes[..count], count / 2)
-}
-
-priv fn ranked(mut values: [f32], rank: u64) -> f32 {
-    let from: u64 = 0
-    let end = values.len()
-    while end - from > 1 {
-        let pivot = values[rank]
-        let low = from
-        let high = end
-        while low < high {
-            while values[low] < pivot { low += 1 }
-            while values[high - 1] > pivot { high -= 1 }
-            if low < high {
-                let moved = values[low]
-                values[low] = values[high - 1]
-                values[high - 1] = moved
-                low += 1
-                high -= 1
-            }
-        }
-        if rank >= low { from = low } else if rank < high { end = high } else { return pivot }
-    }
-    values[rank]
-}
-
-priv fn above_neighbours(plane: bfits.plane.Plane, step: u64, threads: u64) -> bfits.plane.Plane needs { std.tasks.Tasks } {
-    let parts = std.tasks.for_n_bounded(plane.parts.len(), threads) { part =>
-        let rows = bfits.plane.part_rows(plane.height, part)
-        let values = Vec.filled<f32>(rows * plane.width, 0.0)
-        let near = Vec.filled<f32>(plane.width, 0.0)
-        let far = Vec.filled<f32>(plane.width, 0.0)
-        for row in 0..rows {
-            let y = part * bfits.plane.PART_ROWS + row
-            let centre = Centre.of(y, plane.height, step)
-            medians(plane, centre.at, step, mut near)
-            if centre.beyond > 0.0 {
-                medians(plane, centre.inward, step, mut far)
-                for x in 0..plane.width { near[x] = extended(near[x], far[x], centre.beyond) }
-            }
-            let own = plane.row(y)
-            for x in 0..plane.width { values[row * plane.width + x] = own[x] - near[x] }
-        }
-        values
-    }
-    bfits.plane.Plane { width: plane.width, height: plane.height, parts }
-}
-
-@derive(Copy)
-struct Centre { at: u64, inward: u64, beyond: f32 }
-
-priv fn Centre.of(place: u64, side: u64, step: u64) -> Centre {
-    let reach = WINDOW_REACH * step
-    let at = place
-    while at < reach { at += step }
-    while at + reach >= side { at -= step }
-    let steps = (std.num.max(at, place) - std.num.min(at, place)) / step
-    Centre { at, inward: if at > place { at + reach } else { at - std.num.min(at, reach) }, beyond: steps.to_f32() / WINDOW_REACH.to_f32() }
-}
-
-@inline
-priv fn extended(near: f32, far: f32, beyond: f32) -> f32 { near + beyond * (near - far) }
-
-priv fn medians(plane: bfits.plane.Plane, y: u64, step: u64, mut found: [f32]) {
-    let reach = WINDOW_REACH * step
-    let end = plane.width - reach
-    let x = reach
-    while x < end {
-        let at = std.num.min(x, end - WIDE)
-        std.simd.f32x8.store_slice(window_median(plane, at - reach, y - reach, step), mut found, at)
-        x = at + WIDE
-    }
-    for edge in 0..reach {
-        for place in [edge, plane.width - 1 - edge] {
-            let centre = Centre.of(place, plane.width, step)
-            found[place] = extended(found[centre.at], found[centre.inward], centre.beyond)
-        }
-    }
-}
-
-priv fn window_median(plane: bfits.plane.Plane, left: u64, top: u64, step: u64) -> simd<f32, 8> {
-    let cells: [simd<f32, 8>; 25] = [std.simd.f32x8.splat(0.0); 25]
-    for down in 0..WINDOW {
-        let row = plane.row(top + down * step)
-        for across in 0..WINDOW { cells[down * WINDOW + across] = std.simd.f32x8.load_slice(row, left + across * step) }
-    }
-    let kept = FIRST_KEPT
-    let next = FIRST_KEPT
-    while true {
-        for i in 1..kept { order(mut cells, 0, i) }
-        for i in 1..kept - 1 { order(mut cells, i, kept - 1) }
-        if next == WINDOW_CELLS { return cells[1] }
-        cells[0] = cells[next]
-        next += 1
-        kept -= 1
-    }
-    cells[1]
-}
-
-@inline
-priv fn order(mut cells: [simd<f32, 8>; 25], low: u64, high: u64) {
-    let a = cells[low]
-    let b = cells[high]
-    cells[low] = std.simd.f32x8.min(a, b)
-    cells[high] = std.simd.f32x8.max(a, b)
-}
-
-@derive(Copy)
-struct Range { low: f32, high: f32 }
-
-priv fn outside(plane: bfits.plane.Plane, usual: [Range; 4], threads: u64) -> bfits.plane.Mask needs { std.tasks.Tasks } {
-    let mask = bfits.plane.Mask.new(plane.width, plane.height)
-    let words = mask.words
-    let rows_per_piece = bfits.sweep.share(plane.height, threads)
-    std.tasks.par_for_chunks_mut(mut mask.bits, rows_per_piece * words) { index, mut piece =>
-        for row in 0..piece.len() / words {
-            let y = index * rows_per_piece + row
-            let values = plane.row(y)
-            for x in 0..plane.width {
-                let range = usual[y % 2 * 2 + x % 2]
-                if !(values[x] >= range.low && values[x] <= range.high) { piece[row * words + x / 64] = piece[row * words + x / 64] | 1 << (x % 64) }
-            }
-        }
-    }
-    mask
-}
-
-struct Flat {
-    relief: bfits.plane.Plane
-    dead: bfits.plane.Mask
-}
-
-priv fn flat_field(shots: Vec<bfits.sets.Shot>, offset: Option<view bfits.plane.Plane>, header: bfits.fits.Header, rules: Rules) -> Flat needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.sets.Broken } {
+priv fn flat_field(shots: Vec<bfits_core.shot.Shot>, offset: Option<view bfits_core.plane.Plane>, sensor: bfits_core.fits.Sensor, rules: bfits_core.cal.Rules) -> bfits_core.cal.Flat needs { std.sys.Fs, std.tasks.Tasks } fails { bfits.sets.Broken } {
     let scales: Vec<[f32; 4]> = []
     for shot in shots {
-        let levels = colour_medians(combine([shot.clone()], offset, [[1.0; 4]], rules)?, header.sensor, rules.threads)
-        for colour in 0..colours(header.sensor) {
-            if !(levels[colour] > 0.0) { fail bfits.sets.Broken { reason: "flat ${shot.name} is no brighter than its offset" } }
+        let .Some(scale) = bfits_core.cal.flat_scale(combine([shot.clone()], offset, bfits_core.cal.unscaled(1), rules)?, sensor, rules.threads) else {
+            fail bfits.sets.Broken { reason: "flat ${shot.name} is no brighter than its offset" }
         }
-        scales.push(per_site(levels, header.sensor))
+        scales.push(scale)
     }
-    let field = combine(shots, offset, scales, rules)?
-    let medians = colour_medians(field, header.sensor, rules.threads)
-    let usual: [Range; 4] = [Range { low: 0.0, high: std.f32.MAX }; 4]
-    for site in 0..4 { usual[site].low = (DARKEST_FLAT * medians[colour_at(header.sensor, site)]).to_f32() }
-    let dead = outside(field, usual, rules.threads)
-    let turn = per_site(medians, header.sensor)
-    let per_piece = bfits.sweep.share(field.parts.len(), rules.threads)
-    std.tasks.par_for_chunks_mut(mut field.parts, per_piece) { index, mut piece =>
-        for k in 0..piece.len() {
-            let top = (index * per_piece + k) * bfits.plane.PART_ROWS
-            for i in 0..piece[k].len() {
-                let site = (top + i / header.width) % 2 * 2 + i % header.width % 2
-                let value = piece[k][i]
-                piece[k][i] = if value >= usual[site].low && value.is_finite() { 1.0 / (value * turn[site]) } else { 1.0 }
-            }
-        }
-    }
-    Flat { relief: field, dead }
-}
-
-priv fn colour_medians(plane: bfits.plane.Plane, sensor: bfits.fits.Sensor, threads: u64) -> [f64; 3] needs { std.tasks.Tasks } {
-    let medians: [f64; 3] = [1.0; 3]
-    for colour in 0..colours(sensor) {
-        medians[colour] = plane.median(bfits.plane.nothing_hidden(), bfits.plane.Pick { sites: sites_of(sensor, colour), about: .None }, threads) ?? 0.0
-    }
-    medians
-}
-
-priv fn per_site(levels: [f64; 3], sensor: bfits.fits.Sensor) -> [f32; 4] {
-    let turned: [f32; 4] = [1.0; 4]
-    for site in 0..4 { turned[site] = (1.0 / levels[colour_at(sensor, site)]).to_f32() }
-    turned
-}
-
-@derive(Copy, Eq)
-pub struct Area { pub left: u64, pub top: u64, pub right: u64, pub bottom: u64 }
-
-pub fn Area.width(area: Area) -> u64 { area.right - area.left }
-pub fn Area.height(area: Area) -> u64 { area.bottom - area.top }
-
-pub fn Area.widened(area: Area, by: u64, width: u64, height: u64) -> Area {
-    Area {
-        left: area.left - std.num.min(area.left, by),
-        top: area.top - std.num.min(area.top, by),
-        right: std.num.min(area.right + by, width),
-        bottom: std.num.min(area.bottom + by, height),
-    }
-}
-
-pub struct Patch {
-    pub area: Area
-    pub values: Vec<f32>
-    pub gaps: Vec<u8>
-    priv raw: Vec<u16>
-}
-
-pub const KNOWN: u8 = 0
-pub const UNKNOWN: u8 = 1
-const MENDED: u8 = 2
-
-pub fn Patch.new() -> Patch { Patch { area: Area { left: 0, top: 0, right: 0, bottom: 0 }, values: [], gaps: [], raw: [] } }
-
-pub fn Patch.load(mut patch: Patch, file: [u8], header: bfits.fits.Header, masters: Masters, dark: Option<u64>, area: Area) {
-    patch.begin(header, area)
-    for y in area.top..area.bottom { patch.take(row_bytes(file, header, area.left, area.right, y), header, masters, dark, y) }
-    patch.finish(header, masters, dark)
-}
-
-pub fn Patch.load_packed(mut patch: Patch, file: [u8], packed: bfits.source.Packed, mut lane: bfits.source.Lane, mut scratch: bfits_fits.Scratch, header: bfits.fits.Header, masters: Masters, dark: Option<u64>, area: Area) fails { bfits_fits.Fault } {
-    patch.begin(header, area)
-    for y in area.top..area.bottom { patch.take(lane.row(file, packed, area.left, area.right, y, mut scratch)?, header, masters, dark, y) }
-    patch.finish(header, masters, dark)
-}
-
-priv fn Patch.begin(mut patch: Patch, header: bfits.fits.Header, area: Area) {
-    let width = area.width()
-    patch.area = area
-    if patch.values.len() < width * area.height() { patch.values = Vec.filled<f32>(width * area.height(), 0.0) }
-    if patch.raw.len() < width { patch.raw = Vec.filled<u16>(width, 0) }
-    patch.gaps.clear()
-    if header.has_missing { patch.gaps = Vec.filled<u8>(width * area.height(), KNOWN) }
-}
-
-@inline
-priv fn Patch.take(mut patch: Patch, bytes: [u8], header: bfits.fits.Header, masters: Masters, dark: Option<u64>, y: u64) {
-    let area = patch.area
-    let width = area.width()
-    let from = (y - area.top) * width
-    let line = patch.values.slice_mut(from, from + width)
-    decode(bytes, header, mut patch.raw[..width], mut line)
-    if header.has_missing { set_aside(mut line, mut patch.gaps[from..from + width]) }
-    if dark is .Some(index) {
-        take_away(masters.darks[index].row(y)[area.left..area.right], mut line)
-    } else if masters.offset is .Some(offset) {
-        take_away(offset.row(y)[area.left..area.right], mut line)
-    }
-    if masters.relief is .Some(relief) { multiply(relief.row(y)[area.left..area.right], mut line) }
-}
-
-priv fn Patch.finish(mut patch: Patch, header: bfits.fits.Header, masters: Masters, dark: Option<u64>) {
-    let step: u64 = if header.sensor == .Mono { 1 } else { 2 }
-    if header.has_missing {
-        if masters.flagged.is_empty() { patch.bridge(bfits.plane.nothing_hidden(), step) } else { patch.bridge(masters.flagged[dark ?? 0], step) }
-    }
-    if !masters.flagged.is_empty() { patch.repair(masters.flagged[dark ?? 0], header, step) }
-}
-
-priv fn set_aside(mut line: [f32], mut gaps: [u8]) {
-    for x in 0..line.len() {
-        if !line[x].is_finite() {
-            line[x] = 0.0
-            gaps[x] = UNKNOWN
-        }
-    }
-}
-
-priv fn Patch.bridge(mut patch: Patch, flagged: bfits.plane.Mask, step: u64) {
-    let width = patch.area.width()
-    let height = patch.area.height()
-    for i in 0..width * height {
-        if patch.gaps[i] != UNKNOWN { continue }
-        let x = i % width
-        let y = i / width
-        let sum: f32 = 0.0
-        let count: f32 = 0.0
-        if x >= step && x + step < width && patch.is_sound(flagged, i - step) && patch.is_sound(flagged, i + step) {
-            sum += patch.values[i - step] + patch.values[i + step]
-            count += 2.0
-        }
-        if y >= step && y + step < height && patch.is_sound(flagged, i - step * width) && patch.is_sound(flagged, i + step * width) {
-            sum += patch.values[i - step * width] + patch.values[i + step * width]
-            count += 2.0
-        }
-        if count > 0.0 {
-            patch.values[i] = sum / count
-            patch.gaps[i] = MENDED
-        }
-    }
-}
-
-priv fn Patch.is_sound(patch: Patch, flagged: bfits.plane.Mask, i: u64) -> bool {
-    if patch.gaps[i] != KNOWN { return false }
-    flagged.bits.is_empty() || !flagged.has(patch.area.left + i % patch.area.width(), patch.area.top + i / patch.area.width())
-}
-
-priv fn Patch.is_unknown(patch: Patch, i: u64) -> bool { !patch.gaps.is_empty() && patch.gaps[i] == UNKNOWN }
-
-pub fn Patch.has_unknown(patch: Patch) -> bool { patch.gaps.any { gap => gap == UNKNOWN } }
-
-@overflow(wrap)
-priv fn widen(raw: [u16], mut line: [f32]) { for x in 0..line.len() { line[x] = raw[x].to_f32() } }
-
-@overflow(wrap)
-priv fn take_away(dark: [f32], mut line: [f32]) { for x in 0..line.len() { line[x] = line[x] - dark[x] } }
-
-@overflow(wrap)
-priv fn multiply(relief: [f32], mut line: [f32]) { for x in 0..line.len() { line[x] = line[x] * relief[x] } }
-
-priv fn Patch.repair(mut patch: Patch, flagged: bfits.plane.Mask, header: bfits.fits.Header, step: u64) {
-    let area = patch.area
-    for y in area.top..area.bottom {
-        for word in area.left / 64..(area.right - 1) / 64 + 1 {
-            let bits = flagged.bits[y * flagged.words + word]
-            while bits != 0 {
-                let x = word * 64 + bits.trailing_zeros()
-                bits = bits & (bits - 1)
-                if x >= area.left && x < area.right { patch.mend(flagged, header, step, x, y) }
-            }
-        }
-    }
-}
-
-@derive(Copy)
-struct Spot { x: u64, y: u64 }
-
-priv fn Patch.mend(mut patch: Patch, flagged: bfits.plane.Mask, header: bfits.fits.Header, step: u64, x: u64, y: u64) {
-    let area = patch.area
-    let own = (y - area.top) * area.width() + x - area.left
-    if !patch.gaps.is_empty() && patch.gaps[own] != KNOWN { return }
-    let near: [f32; 4] = [0.0; 4]
-    let count: u64 = 0
-    let around: [Option<Spot>; 4] = [
-        if x >= step { .Some(Spot { x: x - step, y }) } else { .None },
-        if x + step < header.width { .Some(Spot { x: x + step, y }) } else { .None },
-        if y >= step { .Some(Spot { x, y: y - step }) } else { .None },
-        if y + step < header.height { .Some(Spot { x, y: y + step }) } else { .None },
-    ]
-    for place in around {
-        if place is .Some(spot) {
-            let inside = spot.x >= area.left && spot.x < area.right && spot.y >= area.top && spot.y < area.bottom
-            if inside && !flagged.has(spot.x, spot.y) && !patch.is_unknown((spot.y - area.top) * area.width() + spot.x - area.left) {
-                near[count] = patch.values[(spot.y - area.top) * area.width() + spot.x - area.left]
-                count += 1
-            }
-        }
-    }
-    if count == 0 {
-        if !patch.gaps.is_empty() { patch.gaps[own] = UNKNOWN }
-        return
-    }
-    std.slice.sort_f32(mut near[..count])
-    patch.values[own] = (near[(count - 1) / 2] + near[count / 2]) / 2.0
+    bfits_core.cal.flat_of(combine(shots, offset, scales, rules)?, sensor, rules.threads)
 }

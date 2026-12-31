@@ -1,0 +1,215 @@
+namespace bfits_core.picture
+
+const SKY_ROOM: f64 = 5.0
+pub const FULL_SCALE: f64 = 65535.0
+const PREVIEW_CELL: u64 = 4
+pub const BLACK_SIGMAS: f64 = 2.8
+pub const TARGET: f64 = 0.25
+
+@derive(Copy, Eq)
+pub enum Range { Fixed, Minmax }
+
+pub struct Finish {
+    pub sky: Vec<f64>
+    pub noise: Vec<f64>
+    pub shift: Vec<f64>
+    pub scale: f64
+    pub pedestal: f64
+    pub clamped_low: Vec<u64>
+    pub clamped_high: Vec<u64>
+}
+
+pub fn finish(mut planes: Vec<bfits_core.plane.Plane>, uncovered: bfits_core.plane.Mask, range: Range, rgb_equal: bool, threads: u64) -> Finish needs { std.tasks.Tasks } {
+    let levels = [plane.level(uncovered, bfits_core.plane.EVERY_SITE, threads) for plane in planes]
+    let done = Finish {
+        sky: [level.median for level in levels],
+        noise: [level.sigma for level in levels],
+        shift: [0.0 for _ in planes],
+        scale: FULL_SCALE,
+        pedestal: 0.0,
+        clamped_low: [0 for _ in planes],
+        clamped_high: [0 for _ in planes],
+    }
+    if rgb_equal && planes.len() == 3 {
+        let level = done.sky[1]
+        for colour in 0..3 {
+            done.shift[colour] = level - done.sky[colour]
+            done.sky[colour] = level
+        }
+    }
+    match range {
+        .Fixed => { done.pedestal = room_below(done.sky, done.noise) }
+        .Minmax => {
+            let ends = extremes(planes, uncovered, done.shift, threads)
+            done.pedestal = -ends.low
+            done.scale = if ends.high > ends.low { ends.high - ends.low } else { 1.0 }
+        }
+    }
+    for colour in 0..planes.len() {
+        let clamped = rescale(mut planes[colour], uncovered, done.shift[colour] + done.pedestal, done.scale, threads)
+        done.clamped_low[colour] = clamped.low
+        done.clamped_high[colour] = clamped.high
+    }
+    done
+}
+
+pub fn room_below(sky: Vec<f64>, noise: Vec<f64>) -> f64 {
+    let lowest = std.f64.INFINITY
+    let widest: f64 = 0.0
+    for level in sky { lowest = std.f64.min(lowest, level) }
+    for sigma in noise { widest = std.f64.max(widest, sigma) }
+    std.f64.max(0.0, SKY_ROOM * widest - lowest)
+}
+
+@derive(Copy)
+struct Ends { low: f64, high: f64 }
+
+priv fn extremes(planes: Vec<bfits_core.plane.Plane>, uncovered: bfits_core.plane.Mask, shift: Vec<f64>, threads: u64) -> Ends needs { std.tasks.Tasks } {
+    let ends = Ends { low: std.f64.INFINITY, high: -std.f64.INFINITY }
+    for colour in 0..planes.len() {
+        let plane = planes[colour]
+        let found = std.tasks.for_n_bounded(plane.parts.len(), threads) { part =>
+            let here = Ends { low: std.f64.INFINITY, high: -std.f64.INFINITY }
+            for y in part * bfits_core.plane.PART_ROWS..part * bfits_core.plane.PART_ROWS + bfits_core.plane.part_rows(plane.height, part) {
+                let row = plane.row(y)
+                for x in 0..plane.width {
+                    if !uncovered.has(x, y) {
+                        here.low = std.f64.min(here.low, row[x].to_f64())
+                        here.high = std.f64.max(here.high, row[x].to_f64())
+                    }
+                }
+            }
+            here
+        }
+        for one in found {
+            ends.low = std.f64.min(ends.low, one.low + shift[colour])
+            ends.high = std.f64.max(ends.high, one.high + shift[colour])
+        }
+    }
+    if ends.high >= ends.low { ends } else { Ends { low: 0.0, high: 0.0 } }
+}
+
+@derive(Copy)
+struct Clamped { low: u64, high: u64 }
+
+priv fn rescale(mut plane: bfits_core.plane.Plane, uncovered: bfits_core.plane.Mask, add: f64, scale: f64, threads: u64) -> Clamped needs { std.tasks.Tasks } {
+    let width = plane.width
+    let counts = std.sync.Mutex.new(Clamped { low: 0, high: 0 })
+    let per_piece = bfits_core.sweep.share(plane.parts.len(), threads)
+    std.tasks.par_for_chunks_mut(mut plane.parts, per_piece) { index, mut piece =>
+        let low: u64 = 0
+        let high: u64 = 0
+        for k in 0..piece.len() {
+            let top = (index * per_piece + k) * bfits_core.plane.PART_ROWS
+            for i in 0..piece[k].len() {
+                if uncovered.has(i % width, top + i / width) {
+                    piece[k][i] = 0.0
+                } else {
+                    let value = (piece[k][i].to_f64() + add) / scale
+                    if value < 0.0 { low += 1 }
+                    if value > 1.0 { high += 1 }
+                    piece[k][i] = std.f64.clamp(value, 0.0, 1.0).to_f32()
+                }
+            }
+        }
+        note(counts, Clamped { low, high })
+    }
+    std.sync.Mutex.into_inner(move counts)
+}
+
+priv fn note(counts: std.sync.Mutex<Clamped>, more: Clamped) {
+    counts.with { mut all =>
+        all.low += more.low
+        all.high += more.high
+    }
+}
+
+struct Small {
+    plane: bfits_core.plane.Plane
+    empty: bfits_core.plane.Mask
+}
+
+pub fn preview(planes: Vec<bfits_core.plane.Plane>, uncovered: bfits_core.plane.Mask, bottom_up: bool, threads: u64) -> image.Image needs { std.tasks.Tasks } {
+    let small = [shrunk(plane, uncovered, threads) for plane in planes]
+    let across = small[0].plane.width
+    let down = small[0].plane.height
+    let curves = [Curve.of(one.plane.level(one.empty, bfits_core.plane.EVERY_SITE, threads)) for one in small]
+    let pixels = Vec.filled<u8>(across * down * 4, 255)
+    let rows_per_piece = bfits_core.sweep.share(down, threads)
+    std.tasks.par_for_chunks_mut(mut pixels, rows_per_piece * across * 4) { index, mut piece =>
+        for i in 0..piece.len() / (across * 4) {
+            let shown = index * rows_per_piece + i
+            let y = if bottom_up { down - 1 - shown } else { shown }
+            for part in 0..3 {
+                let channel = part % small.len()
+                let row = small[channel].plane.row(y)
+                for x in 0..across { piece[(i * across + x) * 4 + part] = curves[channel].at(row[x].to_f64()) }
+            }
+        }
+    }
+    image.Image { w: across.to_u32(), h: down.to_u32(), pixels }
+}
+
+priv fn shrunk(plane: bfits_core.plane.Plane, uncovered: bfits_core.plane.Mask, threads: u64) -> Small needs { std.tasks.Tasks } {
+    let across = std.num.max(plane.width / PREVIEW_CELL, 1u64)
+    let down = std.num.max(plane.height / PREVIEW_CELL, 1u64)
+    let parts = std.tasks.for_n_bounded(bfits_core.plane.part_count(down), threads) { part =>
+        let values: Vec<f32> = []
+        for row in 0..bfits_core.plane.part_rows(down, part) {
+            for x in 0..across { values.push(cell_mean(plane, uncovered, x * PREVIEW_CELL, (part * bfits_core.plane.PART_ROWS + row) * PREVIEW_CELL)) }
+        }
+        values
+    }
+    let small = Small { plane: bfits_core.plane.Plane { width: across, height: down, parts }, empty: bfits_core.plane.Mask.new(across, down) }
+    for y in 0..down {
+        for x in 0..across {
+            if small.plane.row(y)[x] < 0.0 { small.empty.set(x, y) }
+        }
+    }
+    small
+}
+
+const NOTHING_THERE: f32 = -1.0
+
+priv fn cell_mean(plane: bfits_core.plane.Plane, uncovered: bfits_core.plane.Mask, left: u64, top: u64) -> f32 {
+    let sum: f64 = 0.0
+    let count: f64 = 0.0
+    for y in top..std.num.min(top + PREVIEW_CELL, plane.height) {
+        let row = plane.row(y)
+        for x in left..std.num.min(left + PREVIEW_CELL, plane.width) {
+            if !uncovered.has(x, y) {
+                sum += row[x].to_f64()
+                count += 1.0
+            }
+        }
+    }
+    if count > 0.0 { (sum / count).to_f32() } else { NOTHING_THERE }
+}
+
+@derive(Copy)
+pub struct Curve { black: f64, middle: f64 }
+
+pub fn Curve.of(level: bfits_core.plane.Level) -> Curve { Curve.toned(level, BLACK_SIGMAS, TARGET) }
+
+pub fn Curve.toned(level: bfits_core.plane.Level, black_sigmas: f64, target: f64) -> Curve {
+    let black = std.f64.max(0.0, level.median - black_sigmas * level.sigma)
+    if black >= 1.0 { return Curve { black, middle: 0.0 } }
+    Curve { black, middle: bfits_core.levels.midtones((level.median - black) / (1.0 - black), target) }
+}
+
+pub fn Curve.at(curve: Curve, value: f64) -> u8 {
+    if value <= curve.black { return 0 }
+    if curve.middle <= 0.0 { return 255 }
+    let x = std.f64.min((value - curve.black) / (1.0 - curve.black), 1.0)
+    (bfits_core.levels.midtones(x, curve.middle) * 255.0 + 0.5).floor().to_u8()
+}
+
+pub fn Curve.across(curve: Curve, value: simd<f64, 4>) -> simd<f64, 4> {
+    let zero = std.simd.f64x4.splat(0.0)
+    let bright = if curve.middle <= 0.0 { std.simd.f64x4.splat(255.0) } else {
+        let x = std.simd.f64x4.min((value - std.simd.f64x4.splat(curve.black)) / std.simd.f64x4.splat(1.0 - curve.black), std.simd.f64x4.splat(1.0))
+        let middle = curve.middle
+        std.simd.f64x4.splat(middle - 1.0) * x / (std.simd.f64x4.splat(2.0 * middle - 1.0) * x - std.simd.f64x4.splat(middle)) * std.simd.f64x4.splat(255.0) + std.simd.f64x4.splat(0.5)
+    }
+    std.simd.f64x4.select(value > std.simd.f64x4.splat(curve.black), bright, zero)
+}

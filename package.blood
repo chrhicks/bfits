@@ -10,6 +10,7 @@ Package {
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
         Dep { name: "bfits_fits", source: .Path { path: "packages/bfits-fits" } }
+        Dep { name: "bfits_core", source: .Path { path: "packages/bfits-core" } }
         Dep { name: "bfits_bg", source: .Path { path: "packages/bfits-bg" } }
         Dep { name: "bfits_solve", source: .Path { path: "packages/bfits-solve" } }
         Dep { name: "bfits_spcc", source: .Path { path: "packages/bfits-spcc" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

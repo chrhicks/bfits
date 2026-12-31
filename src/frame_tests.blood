@@ -2,10 +2,10 @@ namespace bfits.frame
 
 const SKY: [f64; 4] = [800.0, 900.0, 900.0, 700.0]
 
-fn limits() -> bfits.stars.Limits { bfits.stars.Limits { snr: 20.0, shape_snr: 25.0, max_shaped: 300, saturation: 60000.0, hot_fraction: 0.4 } }
+fn limits() -> bfits_core.stars.Limits { bfits_core.stars.Limits { snr: 20.0, shape_snr: 25.0, max_shaped: 300, saturation: 60000.0, hot_fraction: 0.4 } }
 
 fn job(threads: u64, bin: Option<u64>) -> Job {
-    let preview: Option<bfits.preview.Tone> = if bin is .Some(size) { .Some(bfits.preview.Tone { bin: size, black_sigmas: 2.8, target: 0.25 }) } else { .None }
+    let preview: Option<bfits_core.preview.Tone> = if bin is .Some(size) { .Some(bfits_core.preview.Tone { bin: size, black_sigmas: 2.8, target: 0.25 }) } else { .None }
     Job { stats: true, stars: .Some(limits()), preview, threads }
 }
 
@@ -118,7 +118,7 @@ test "hot pixels are not stars" {
     }
 }
 
-fn found_with(file: [u8], limits: bfits.stars.Limits) -> u64 needs { std.tasks.Tasks } fails { Failure } {
+fn found_with(file: [u8], limits: bfits_core.stars.Limits) -> u64 needs { std.tasks.Tasks } fails { Failure } {
     let Product { stats, .. } = process(file, Job { stats: true, stars: .Some(limits), preview: .None, threads: 4 }, bfits.timing.Watch.start())?
     if stats is .Some(found) { count(found) } else { 999 }
 }
@@ -128,7 +128,7 @@ test "sharp stars are kept, unless another --hot-fraction is asked for" {
         for sigma in [0.45f64, 0.5, 0.55, 0.6] {
             let file = field(sigma, sigma).camera_file()
             assert count(stats(file)?) == 16
-            assert found_with(file, bfits.stars.Limits { hot_fraction: 0.3, ..limits() })? < 16
+            assert found_with(file, bfits_core.stars.Limits { hot_fraction: 0.3, ..limits() })? < 16
         }
     }
 }
@@ -191,7 +191,7 @@ test "a camera that clips at 12 or 14 bits has saturated stars" {
             for level in mut scene.levels { level = std.f64.min(level, top) }
             let file = scene.camera_file()
             assert count(stats(file)?) == 8
-            assert found_with(file, bfits.stars.Limits { saturation: 59999.0, ..limits() })? == 16
+            assert found_with(file, bfits_core.stars.Limits { saturation: 59999.0, ..limits() })? == 16
         }
         let clipped_elsewhere = bfits.scene.Scene.sky(512, 512, [200.0; 4], 4.0, 8)
         for i in 0..16u64 { clipped_elsewhere.add(bfits.scene.round_blob(spot(i).x, spot(i).y, 1.5, 40000.0)) }
@@ -351,11 +351,11 @@ fn slow_preview(raw: Vec<u16>, width: u64, height: u64, bin: u64, colours: [u64;
         let median = slow_middle(plane.clone(), 0)
         let mad = slow_middle(slow_away(plane, median), 0)
         let black = std.f64.max(0.0, median.to_f64() - 2.8 * 1.4826 * mad.to_f64())
-        let middle = bfits.levels.midtones((median.to_f64() - black) / (65535.0 - black), 0.25)
+        let middle = bfits_core.levels.midtones((median.to_f64() - black) / (65535.0 - black), 0.25)
         for i in 0..plane.len() {
             let x = std.f64.clamp((plane[i].to_f64() - black) / (65535.0 - black), 0.0, 1.0)
             let row = if bottom_up { down - 1 - i / across } else { i / across }
-            pixels[(row * across + i % across) * 4 + part] = (bfits.levels.midtones(x, middle) * 255.0 + 0.5).floor().to_u8()
+            pixels[(row * across + i % across) * 4 + part] = (bfits_core.levels.midtones(x, middle) * 255.0 + 0.5).floor().to_u8()
         }
     }
     pixels
@@ -424,12 +424,12 @@ test "only lights are searched for stars" {
 }
 
 test "axis ratios need two positive axes" {
-    assert bfits.stars.axis_ratio(4.0, 1.0, 0.0) == .Some(2.0)
-    assert bfits.stars.axis_ratio(1.0, 4.0, 0.0) == .Some(2.0)
-    assert bfits.stars.axis_ratio(2.5, 2.5, 1.5) == .Some(2.0)
-    assert bfits.stars.axis_ratio(1.0, 1.0, 1.0) == .None
-    assert bfits.stars.axis_ratio(1.0, -0.1, 0.0) == .None
-    assert bfits.stars.axis_ratio(-1.0, -1.0, 0.0) == .None
+    assert bfits_core.stars.axis_ratio(4.0, 1.0, 0.0) == .Some(2.0)
+    assert bfits_core.stars.axis_ratio(1.0, 4.0, 0.0) == .Some(2.0)
+    assert bfits_core.stars.axis_ratio(2.5, 2.5, 1.5) == .Some(2.0)
+    assert bfits_core.stars.axis_ratio(1.0, 1.0, 1.0) == .None
+    assert bfits_core.stars.axis_ratio(1.0, -0.1, 0.0) == .None
+    assert bfits_core.stars.axis_ratio(-1.0, -1.0, 0.0) == .None
 }
 
 test "a background slope is followed" {

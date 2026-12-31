@@ -1,0 +1,420 @@
+namespace bfits_core.warp
+
+const GROUP: u64 = 8
+const LIFT: f64 = 16.0
+const OVERSHOOT: f32 = 0.3
+const KERNEL_BEFORE: f64 = 1.0
+const KERNEL_AFTER: f64 = 2.0
+const ROUNDING: f64 = 1.0
+
+@derive(Copy)
+pub struct Tile {
+    pub left: u64
+    pub top: u64
+    pub right: u64
+    pub bottom: u64
+}
+
+pub fn Tile.blocks_across(tile: Tile) -> u64 { (tile.right - tile.left - 1) / bfits_core.winsor.LANES + 1 }
+pub fn Tile.blocks(tile: Tile) -> u64 { tile.blocks_across() * (tile.bottom - tile.top) }
+
+pub fn source_area(map: bfits_core.align.Homography, tile: Tile, width: u64, height: u64) -> Option<bfits_core.cal.Area> {
+    let x0 = tile.left.to_f64()
+    let y0 = tile.top.to_f64()
+    let x1 = (tile.right - 1).to_f64()
+    let y1 = (tile.bottom - 1).to_f64()
+    let least = map.apply(x0, y0)
+    let most = least
+    for corner in [map.apply(x1, y0), map.apply(x0, y1), map.apply(x1, y1)] {
+        least = bfits_core.align.Point { x: std.f64.min(least.x, corner.x), y: std.f64.min(least.y, corner.y) }
+        most = bfits_core.align.Point { x: std.f64.max(most.x, corner.x), y: std.f64.max(most.y, corner.y) }
+    }
+    let margin = bfits_core.debayer.REACH.to_f64() + bfits_core.cal.REPAIR_REACH.to_f64() + ROUNDING
+    let area = bfits_core.cal.Area {
+        left: held(least.x.floor() - KERNEL_BEFORE - margin, width),
+        top: held(least.y.floor() - KERNEL_BEFORE - margin, height),
+        right: held(most.x.floor() + KERNEL_AFTER + margin + 1.0, width),
+        bottom: held(most.y.floor() + KERNEL_AFTER + margin + 1.0, height),
+    }
+    if area.right <= area.left || area.bottom <= area.top { .None } else { .Some(area) }
+}
+
+priv fn held(at: f64, most: u64) -> u64 { std.f64.clamp(at, 0.0, most.to_f64()).to_u64() }
+
+@derive(Copy)
+pub struct Slot { pub frame: u64, pub frames: u64 }
+
+pub struct Source {
+    pub map: bfits_core.align.Homography
+    pub area: bfits_core.cal.Area
+    pub width: u64
+    pub height: u64
+    pub gain: [f32; 3]
+    pub add: [f32; 3]
+}
+
+@derive(Copy)
+struct Track {
+    whole: i64
+    from: f32
+    step: f32
+}
+
+priv fn Track.new(start: f64, end: f64) -> Track {
+    let whole = start.floor() - LIFT
+    Track { whole: whole.to_i64(), from: (start - whole).to_f32(), step: ((end - start) / GROUP.to_f64()).to_f32() }
+}
+
+@derive(Copy)
+struct Place { at: i64, part: f32 }
+
+@inline
+@overflow(wrap)
+priv fn Track.place(track: Track, lane: u64) -> Place {
+    let away = track.from + track.step * lane.to_f32()
+    let whole = away.to_i32()
+    Place { at: track.whole + whole.to_i64(), part: away - whole.to_f32() }
+}
+
+@derive(Copy, Eq)
+pub enum Kernel { Cubic, Linear }
+
+@derive(Copy)
+pub struct Span { pub first: u64, pub end: u64 }
+
+pub fn draw(colours: bfits_core.debayer.Colours, source: Source, tile: Tile, slot: Slot, mut stacks: Vec<Vec<f32>>) -> u64 {
+    let drawn: u64 = 0
+    for y in tile.top..tile.bottom {
+        let x = tile.left
+        while x < tile.right {
+            let block = (y - tile.top) * tile.blocks_across() + (x - tile.left) / bfits_core.winsor.LANES
+            let at = (block * slot.frames + slot.frame) * bfits_core.winsor.LANES + (x - tile.left) % bfits_core.winsor.LANES
+            drawn += draw_group(colours, source, .Cubic, Span { first: 0, end: stacks.len() }, x, y, std.num.min(GROUP, tile.right - x), at, mut stacks)
+            x += GROUP
+        }
+    }
+    drawn
+}
+
+pub fn draw_rows(colours: bfits_core.debayer.Colours, source: Source, tile: Tile, kernel: Kernel, span: Span, mut stacks: Vec<Vec<f32>>) -> u64 {
+    let drawn: u64 = 0
+    let stride = tile.blocks_across() * bfits_core.winsor.LANES
+    for y in tile.top..tile.bottom {
+        let x = tile.left
+        let start = source.map.apply(x.to_f64(), y.to_f64())
+        while x < tile.right {
+            let end = source.map.apply((x + GROUP).to_f64(), y.to_f64())
+            let at = (y - tile.top) * stride + x - tile.left
+            let lanes = std.num.min(GROUP, tile.right - x)
+            if !(outside(start.x, end.x, source.width) || outside(start.y, end.y, source.height)) {
+                let level = Level.of(Track.new(start.x, end.x), Track.new(start.y, end.y), source, colours.stride)
+                if lanes == GROUP && level.whole {
+                    drawn += GROUP
+                    if kernel == .Cubic { paint_cubic(colours, source, level, span, at, mut stacks) } else { paint_linear(colours, source, level, span, at, mut stacks) }
+                } else {
+                    drawn += draw_group(colours, source, kernel, span, x, y, lanes, at, mut stacks)
+                }
+            }
+            start = end
+            x += GROUP
+        }
+    }
+    drawn
+}
+
+const LANE_NUMBERS: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+const EVERY_LANE: u32 = 255
+
+struct Level {
+    at: u64
+    across: simd<f32, 8>
+    down: simd<f32, 8>
+    backward: bool
+    whole: bool
+}
+
+@inline
+@overflow(wrap)
+priv fn Level.of(across: Track, down: Track, source: Source, stride: u64) -> Level {
+    let lanes = std.simd.f32x8.from_array(LANE_NUMBERS)
+    let u = std.simd.f32x8.splat(across.from) + std.simd.f32x8.splat(across.step) * lanes
+    let v = std.simd.f32x8.splat(down.from) + std.simd.f32x8.splat(down.step) * lanes
+    let columns = std.simd.i32x8.to_f32(std.simd.f32x8.to_i32(u))
+    let rows = std.simd.i32x8.to_f32(std.simd.f32x8.to_i32(v))
+    let column = std.simd.f32x8.lane(columns, 0)
+    let row = std.simd.f32x8.lane(rows, 0)
+    let level = std.simd.boolx8.bitmask(rows == std.simd.f32x8.splat(row)) == EVERY_LANE
+    let forward = std.simd.boolx8.bitmask(columns - std.simd.f32x8.splat(column) == lanes) == EVERY_LANE
+    let backward = std.simd.boolx8.bitmask(std.simd.f32x8.splat(column) - columns == lanes) == EVERY_LANE
+    let left = across.whole + column.to_i64() - (if backward { GROUP.to_i64() - 1 } else { 0 })
+    let top = down.whole + row.to_i64()
+    let inside = left >= 3 && left + GROUP.to_i64() - 1 <= source.width.to_i64() - 5 && top >= 3 && top <= source.height.to_i64() - 5
+    if !(level && (forward || backward) && inside) { return Level { at: 0, across: u, down: v, backward, whole: false } }
+    let right = u - columns
+    let below = v - rows
+    Level {
+        at: (top.to_u64() - 1 - source.area.top) * stride + left.to_u64() - 1 - source.area.left,
+        across: if backward { reversed(right) } else { right },
+        down: if backward { reversed(below) } else { below },
+        backward,
+        whole: true,
+    }
+}
+
+@overflow(wrap)
+priv fn paint_cubic(colours: bfits_core.debayer.Colours, source: Source, level: Level, span: Span, at: u64, mut stacks: Vec<Vec<f32>>) {
+    let wide = weights(level.across)
+    let tall = weights(level.down)
+    for colour in span.first..span.end {
+        let value = Samples.load(colours.planes[colour].view_of(), level.at, colours.stride).at(wide, tall)
+        store(value * std.simd.f32x8.splat(source.gain[colour]) + std.simd.f32x8.splat(source.add[colour]), level.backward, mut stacks[colour], at)
+    }
+}
+
+@overflow(wrap)
+priv fn paint_linear(colours: bfits_core.debayer.Colours, source: Source, level: Level, span: Span, at: u64, mut stacks: Vec<Vec<f32>>) {
+    let upper = level.at + colours.stride + 1
+    let lower = upper + colours.stride
+    for colour in span.first..span.end {
+        let plane = colours.planes[colour].view_of()
+        let value = mixed(
+            std.simd.f32x8.load_slice(plane, upper),
+            std.simd.f32x8.load_slice(plane, upper + 1),
+            std.simd.f32x8.load_slice(plane, lower),
+            std.simd.f32x8.load_slice(plane, lower + 1),
+            level.across,
+            level.down,
+        )
+        store(value * std.simd.f32x8.splat(source.gain[colour]) + std.simd.f32x8.splat(source.add[colour]), level.backward, mut stacks[colour], at)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn mixed(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>, right: simd<f32, 8>, down: simd<f32, 8>) -> simd<f32, 8> {
+    let above = std.simd.f32x8.fma(b - a, right, a)
+    let below = std.simd.f32x8.fma(d - c, right, c)
+    std.simd.f32x8.fma(below - above, down, above)
+}
+
+@inline
+@overflow(wrap)
+priv fn store(value: simd<f32, 8>, backward: bool, mut stack: [f32], at: u64) {
+    let sound = std.simd.f32x8.abs(value) <= std.simd.f32x8.splat(std.f32.MAX)
+    let kept = std.simd.f32x8.select(sound, value, std.simd.f32x8.splat(bfits_core.winsor.ABSENT))
+    std.simd.f32x8.store_slice(if backward { reversed(kept) } else { kept }, mut stack, at)
+}
+
+struct Group {
+    at: [u64; 8]
+    across: [f32; 8]
+    down: [f32; 8]
+    valid: [bool; 8]
+}
+
+@derive(Copy, Eq)
+enum Run { Forward, Backward, Scattered }
+
+@overflow(wrap)
+priv fn draw_group(colours: bfits_core.debayer.Colours, source: Source, kernel: Kernel, span: Span, x: u64, y: u64, lanes: u64, at: u64, mut stacks: Vec<Vec<f32>>) -> u64 {
+    let start = source.map.apply(x.to_f64(), y.to_f64())
+    let end = source.map.apply((x + GROUP).to_f64(), y.to_f64())
+    if outside(start.x, end.x, source.width) || outside(start.y, end.y, source.height) { return 0 }
+    let group = Group { at: [0; 8], across: [0.0; 8], down: [0.0; 8], valid: [false; 8] }
+    let drawn = group.place(Track.new(start.x, end.x), Track.new(start.y, end.y), source, colours.stride, lanes)
+    if drawn == 0 { return 0 }
+    let run = if drawn == GROUP { group.run() } else { Run.Scattered }
+    if run == .Backward { group.turn() }
+    let right = std.simd.f32x8.from_array(group.across)
+    let down = std.simd.f32x8.from_array(group.down)
+    let wide = weights(right)
+    let tall = weights(down)
+    let valid = std.simd.boolx8.from_array(group.valid)
+    for colour in span.first..span.end {
+        let plane = colours.planes[colour].view_of()
+        let samples = if run == .Scattered { Samples.gather(plane, group.at, colours.stride) } else { Samples.load(plane, group.at[0], colours.stride) }
+        let mixed = if kernel == .Cubic { samples.at(wide, tall) } else { samples.between(right, down) }
+        let value = mixed * std.simd.f32x8.splat(source.gain[colour]) + std.simd.f32x8.splat(source.add[colour])
+        let sound = valid & (std.simd.f32x8.abs(value) <= std.simd.f32x8.splat(std.f32.MAX))
+        let kept = std.simd.f32x8.select(sound, value, std.simd.f32x8.splat(bfits_core.winsor.ABSENT))
+        std.simd.f32x8.store_slice(if run == .Backward { reversed(kept) } else { kept }, mut stacks[colour], at)
+    }
+    drawn
+}
+
+@overflow(wrap)
+priv fn Group.place(mut group: Group, across: Track, down: Track, source: Source, stride: u64, lanes: u64) -> u64 {
+    let last_across = source.width.to_i64() - 5
+    let last_down = source.height.to_i64() - 5
+    let drawn: u64 = 0
+    let somewhere: u64 = 0
+    for lane in 0..lanes {
+        let u = across.place(lane)
+        let v = down.place(lane)
+        group.across[lane] = u.part
+        group.down[lane] = v.part
+        if u.at >= 3 && u.at <= last_across && v.at >= 3 && v.at <= last_down {
+            group.valid[lane] = true
+            group.at[lane] = (v.at.to_u64() - 1 - source.area.top) * stride + u.at.to_u64() - 1 - source.area.left
+            somewhere = group.at[lane]
+            drawn += 1
+        }
+    }
+    for lane in 0..GROUP {
+        if !group.valid[lane] { group.at[lane] = somewhere }
+    }
+    drawn
+}
+
+@overflow(wrap)
+priv fn Group.run(group: Group) -> Run {
+    let forward = true
+    let backward = true
+    for lane in 1..GROUP {
+        forward = forward && group.at[lane] == group.at[0] + lane
+        backward = backward && group.at[lane] + lane == group.at[0]
+    }
+    if forward { .Forward } else if backward { .Backward } else { .Scattered }
+}
+
+priv fn Group.turn(mut group: Group) {
+    let was = group
+    for lane in 0..GROUP {
+        group.at[lane] = was.at[GROUP - 1 - lane]
+        group.across[lane] = was.across[GROUP - 1 - lane]
+        group.down[lane] = was.down[GROUP - 1 - lane]
+    }
+}
+
+@inline
+priv fn reversed(values: simd<f32, 8>) -> simd<f32, 8> {
+    let all = std.simd.f32x8.to_array(values)
+    std.simd.f32x8.from_array([all[7], all[6], all[5], all[4], all[3], all[2], all[1], all[0]])
+}
+
+priv fn outside(start: f64, end: f64, side: u64) -> bool {
+    let low = std.f64.min(start, end)
+    let high = std.f64.max(start, end)
+    !(high >= 2.0 && low <= side.to_f64())
+}
+
+struct Weights { a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8> }
+
+@inline
+@overflow(wrap)
+priv fn weights(t: simd<f32, 8>) -> Weights {
+    let one = std.simd.f32x8.splat(1.0)
+    let half = std.simd.f32x8.splat(0.5)
+    let steep = std.simd.f32x8.splat(1.5)
+    Weights {
+        a: t * (t * (one - half * t) - half),
+        b: one + t * t * (steep * t - std.simd.f32x8.splat(2.5)),
+        c: t * (half + t * (std.simd.f32x8.splat(2.0) - steep * t)),
+        d: t * t * (half * t - half),
+    }
+}
+
+struct Line { a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8> }
+
+struct Samples { a: Line, b: Line, c: Line, d: Line }
+
+@inline
+@overflow(wrap)
+priv fn Samples.load(plane: [f32], at: u64, stride: u64) -> Samples {
+    Samples { a: Line.load(plane, at), b: Line.load(plane, at + stride), c: Line.load(plane, at + 2 * stride), d: Line.load(plane, at + 3 * stride) }
+}
+
+@inline
+@overflow(wrap)
+priv fn Line.load(plane: [f32], at: u64) -> Line {
+    Line { a: std.simd.f32x8.load_slice(plane, at), b: std.simd.f32x8.load_slice(plane, at + 1), c: std.simd.f32x8.load_slice(plane, at + 2), d: std.simd.f32x8.load_slice(plane, at + 3) }
+}
+
+@overflow(wrap)
+priv fn Samples.gather(plane: [f32], at: [u64; 8], stride: u64) -> Samples {
+    Samples { a: Line.gather(plane, at, 0), b: Line.gather(plane, at, stride), c: Line.gather(plane, at, 2 * stride), d: Line.gather(plane, at, 3 * stride) }
+}
+
+@inline
+@overflow(wrap)
+priv fn Line.gather(plane: [f32], at: [u64; 8], more: u64) -> Line {
+    Line { a: picked(plane, at, more), b: picked(plane, at, more + 1), c: picked(plane, at, more + 2), d: picked(plane, at, more + 3) }
+}
+
+@inline
+@overflow(wrap)
+priv fn picked(plane: [f32], at: [u64; 8], more: u64) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([plane[at[0] + more], plane[at[1] + more], plane[at[2] + more], plane[at[3] + more], plane[at[4] + more], plane[at[5] + more], plane[at[6] + more], plane[at[7] + more]])
+}
+
+@inline
+@overflow(wrap)
+priv fn Line.across(line: Line, w: Weights) -> simd<f32, 8> {
+    std.simd.f32x8.fma(line.d, w.d, std.simd.f32x8.fma(line.c, w.c, std.simd.f32x8.fma(line.b, w.b, line.a * w.a)))
+}
+
+@inline
+@overflow(wrap)
+priv fn Samples.at(s: Samples, wide: Weights, tall: Weights) -> simd<f32, 8> {
+    let value = std.simd.f32x8.fma(s.d.across(wide), tall.d, std.simd.f32x8.fma(s.c.across(wide), tall.c, std.simd.f32x8.fma(s.b.across(wide), tall.b, s.a.across(wide) * tall.a)))
+    let low = std.simd.f32x8.min(std.simd.f32x8.min(s.b.b, s.b.c), std.simd.f32x8.min(s.c.b, s.c.c))
+    let high = std.simd.f32x8.max(std.simd.f32x8.max(s.b.b, s.b.c), std.simd.f32x8.max(s.c.b, s.c.c))
+    let room = std.simd.f32x8.splat(OVERSHOOT) * (high - low)
+    std.simd.f32x8.min(std.simd.f32x8.max(value, low - room), high + room)
+}
+
+@inline
+@overflow(wrap)
+priv fn Samples.between(s: Samples, right: simd<f32, 8>, down: simd<f32, 8>) -> simd<f32, 8> { mixed(s.b.b, s.b.c, s.c.b, s.c.c, right, down) }
+
+pub struct Veil {
+    priv area: bfits_core.cal.Area
+    priv covers: Vec<u8>
+}
+
+pub fn Veil.over(gaps: [u8], area: bfits_core.cal.Area, reach: u64) -> Veil {
+    let width = area.width()
+    let height = area.height()
+    let before = reach + KERNEL_AFTER.to_u64() + ROUNDING.to_u64()
+    let after = reach + KERNEL_BEFORE.to_u64() + ROUNDING.to_u64()
+    let wide = Vec.filled<u8>(width * height, 0)
+    let covers = Vec.filled<u8>(width * height, 0)
+    for y in 0..height {
+        let any = false
+        for x in 0..width {
+            if gaps[y * width + x] == bfits_core.cal.UNKNOWN {
+                std.slice.fill(mut wide[y * width + x - std.num.min(x, before)..y * width + std.num.min(x + after + 1, width)], 1)
+                any = true
+            }
+        }
+        if any {
+            for row in y - std.num.min(y, before)..std.num.min(y + after + 1, height) { join(wide[y * width..(y + 1) * width], mut covers[row * width..(row + 1) * width]) }
+        }
+    }
+    Veil { area, covers }
+}
+
+@overflow(wrap)
+priv fn join(more: [u8], mut all: [u8]) { for x in 0..all.len() { all[x] = all[x] | more[x] } }
+
+priv fn Veil.hides(veil: Veil, at: bfits_core.align.Point) -> bool {
+    let x = at.x.floor()
+    let y = at.y.floor()
+    if !(x >= veil.area.left.to_f64() && x < veil.area.right.to_f64() && y >= veil.area.top.to_f64() && y < veil.area.bottom.to_f64()) { return false }
+    veil.covers[(y.to_u64() - veil.area.top) * veil.area.width() + x.to_u64() - veil.area.left] != 0
+}
+
+pub fn Veil.draw(veil: Veil, map: bfits_core.align.Homography, tile: Tile, slot: Slot, span: Span, mut stacks: Vec<Vec<f32>>) -> u64 {
+    let hidden: u64 = 0
+    for y in tile.top..tile.bottom {
+        for x in tile.left..tile.right {
+            if veil.hides(map.apply(x.to_f64(), y.to_f64())) {
+                let block = (y - tile.top) * tile.blocks_across() + (x - tile.left) / bfits_core.winsor.LANES
+                let at = (block * slot.frames + slot.frame) * bfits_core.winsor.LANES + (x - tile.left) % bfits_core.winsor.LANES
+                if stacks[span.first][at] != bfits_core.winsor.ABSENT { hidden += 1 }
+                for colour in span.first..span.end { stacks[colour][at] = bfits_core.winsor.ABSENT }
+            }
+        }
+    }
+    hidden
+}

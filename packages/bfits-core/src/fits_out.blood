@@ -1,0 +1,119 @@
+namespace bfits_core.fits_out
+
+pub const BLOCK: u64 = 2880
+const CARD: u64 = 80
+const VALUE_END: u64 = 30
+const LONGEST_TEXT: u64 = 68
+const SHORTEST_TEXT: u64 = 8
+const RAW_FRAME_CARDS: [str; 10] = ["BAYERPAT", "COLORTYP", "XBAYROFF", "YBAYROFF", "DATASEC", "TRIMSEC", "BIASSEC", "BUNIT", "DATAMIN", "DATAMAX"]
+const STACK_CARDS: [str; 4] = ["STACKCNT", "LIVETIME", "ADUSCALE", "PEDESTAL"]
+
+pub struct Facts {
+    pub width: u64
+    pub height: u64
+    pub planes: u64
+    pub stacked: u64
+    pub exposure: Option<f64>
+    pub live: Option<f64>
+    pub across_binning: Option<f64>
+    pub down_binning: Option<f64>
+    pub pixel_sizes: Vec<bfits_core.labels.PixelSize>
+    pub source: Vec<u8>
+    pub excluded: Vec<str>
+    pub scale: f64
+    pub pedestal: f64
+}
+
+struct Cards { bytes: Vec<u8> }
+
+priv fn Cards.push(mut cards: Cards, text: str) {
+    for byte in std.bytes.of_str(text) { cards.bytes.push(byte) }
+    cards.pad(CARD)
+}
+
+priv fn Cards.pad(mut cards: Cards, size: u64) { while cards.bytes.len() % size != 0 { cards.bytes.push(' ') } }
+
+priv fn blanks(size: u64, text: str) -> str { " ".repeat(size - std.num.min(size, text.len())) }
+
+priv fn Cards.plain(mut cards: Cards, name: str, value: str) {
+    cards.push("$name${blanks(8, name)}= ${blanks(VALUE_END - 10, value)}$value")
+}
+
+priv fn Cards.number(mut cards: Cards, name: str, value: f64) { cards.plain(name, "$value".replace("e", "E")) }
+
+priv fn Cards.number_if(mut cards: Cards, name: str, value: Option<f64>) {
+    if value is .Some(x) { cards.number(name, x) }
+}
+
+priv fn Cards.whole_if(mut cards: Cards, name: str, value: Option<f64>) {
+    if value is .Some(x) { cards.plain(name, bfits_core.number.trimmed(x, 3)) }
+}
+
+priv fn Cards.text(mut cards: Cards, name: str, value: str) {
+    let kept: Vec<u8> = []
+    for byte in std.bytes.of_str(value) {
+        let cost: u64 = if byte == '\'' { 2 } else { 1 }
+        if kept.len() + cost > LONGEST_TEXT { break }
+        if byte >= ' ' && byte <= '~' {
+            kept.push(byte)
+            if cost == 2 { kept.push(byte) }
+        }
+    }
+    for _ in kept.len()..std.num.max(kept.len(), SHORTEST_TEXT) { kept.push(' ') }
+    for byte in std.bytes.of_str("$name${blanks(8, name)}= '") { cards.bytes.push(byte) }
+    for byte in kept { cards.bytes.push(byte) }
+    cards.bytes.push('\'')
+    cards.pad(CARD)
+}
+
+priv fn is_left_out(name: str) -> bool {
+    let is_old_position = bfits_fits.is_position_card(name) && !bfits_fits.is_sky_frame_card(name)
+    is_old_position || RAW_FRAME_CARDS.any({ one => one == name }) || STACK_CARDS.any({ one => one == name })
+}
+
+priv fn Cards.kept(mut cards: Cards, source: [u8], excluded: [str]) {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(cards.bytes)
+    bfits_fits.push_kept_cards(source, excluded, mut out) { name => is_left_out(name) }
+    cards.bytes = std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn header_from(program: str, facts: Facts) -> Vec<u8> {
+    let cards = Cards { bytes: [] }
+    cards.plain("SIMPLE", "T")
+    cards.plain("BITPIX", "-32")
+    cards.plain("NAXIS", if facts.planes == 1 { "2" } else { "3" })
+    cards.plain("NAXIS1", "${facts.width}")
+    cards.plain("NAXIS2", "${facts.height}")
+    if facts.planes > 1 { cards.plain("NAXIS3", "${facts.planes}") }
+    cards.plain("EXTEND", "T")
+    cards.number("BZERO", 0.0)
+    cards.number("BSCALE", 1.0)
+    cards.text("ROWORDER", "TOP-DOWN")
+    cards.text("PROGRAM", program)
+    cards.plain("STACKCNT", "${facts.stacked}")
+    cards.number_if("LIVETIME", facts.live)
+    cards.number("ADUSCALE", facts.scale)
+    cards.number("PEDESTAL", facts.pedestal)
+    if !facts.excluded.contains("EXPTIME") { cards.number_if("EXPTIME", facts.exposure) }
+    if !facts.excluded.contains("XBINNING") { cards.whole_if("XBINNING", facts.across_binning) }
+    if !facts.excluded.contains("YBINNING") { cards.whole_if("YBINNING", facts.down_binning) }
+    for size in facts.pixel_sizes {
+        if !facts.excluded.contains(size.name) { cards.number(size.name, size.value) }
+    }
+    cards.kept(facts.source, facts.excluded)
+    cards.push("END")
+    cards.pad(BLOCK)
+    cards.bytes
+}
+
+@overflow(wrap)
+pub fn big_endian(values: [f32], mut bytes: [u8]) {
+    for i in 0..values.len() {
+        let bits = values[i].to_bits()
+        bytes[4 * i] = (bits >> 24).to_u8()
+        bytes[4 * i + 1] = (bits >> 16 & 255).to_u8()
+        bytes[4 * i + 2] = (bits >> 8 & 255).to_u8()
+        bytes[4 * i + 3] = (bits & 255).to_u8()
+    }
+}

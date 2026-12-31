@@ -1,0 +1,9 @@
+namespace bfits_core.number
+
+pub fn trimmed(x: f64, decimals: u8) -> str {
+    let scale: f64 = 1.0
+    for _ in 0..decimals { scale *= 10.0 }
+    let out: str = ""
+    std.text.push_f64_trimmed(mut out, (x * scale + 0.5).floor() / scale, decimals)
+    out
+}

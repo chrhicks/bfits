@@ -3,18 +3,18 @@ namespace bfits.cal_tests
 const WIDTH: u64 = 100
 const HEIGHT: u64 = 150
 
-priv fn rules(threads: u64) -> bfits.cal.Rules {
-    bfits.cal.Rules { limits: bfits.winsor.Limits { low: 3.0, high: 3.0 }, hot_sigma: 10.0, threads }
+priv fn rules(threads: u64) -> bfits_core.cal.Rules {
+    bfits_core.cal.Rules { limits: bfits_core.winsor.Limits { low: 3.0, high: 3.0 }, hot_sigma: 10.0, threads }
 }
 
-priv fn calibrated(night: bfits.sets.Night, masters: bfits.cal.Masters, area: bfits.cal.Area) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn calibrated(night: bfits.sets.Night, masters: bfits_core.cal.Masters, area: bfits_core.cal.Area) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Some(shot) = night.lights[0].shot else { return [] }
-    let patch = bfits.cal.Patch.new()
+    let patch = bfits_core.cal.Patch.new()
     patch.load(std.sys.Fs.read(shot.path)?, shot.header, masters, night.lights[0].dark, area)
     patch.values[..area.width() * area.height()].to_vec()
 }
 
-priv fn whole() -> bfits.cal.Area { bfits.cal.Area { left: 0, top: 0, right: WIDTH, bottom: HEIGHT } }
+priv fn whole() -> bfits_core.cal.Area { bfits_core.cal.Area { left: 0, top: 0, right: WIDTH, bottom: HEIGHT } }
 
 priv fn vignette(i: u64) -> f64 {
     let x = (i % WIDTH).to_f64() / 50.0 - 1.0
@@ -40,7 +40,7 @@ test "hot, cold and dead pixels are repaired, in corners, pairs and on patch sea
         for spot in bad { assert masters.flagged[0].has(spot.0, spot.1) }
         let all = calibrated(night, masters, whole())?
         for value in all { assert (value - 200.0).abs() < 14.0 }
-        let part = bfits.cal.Area { left: 38, top: 61, right: 47, bottom: 70 }
+        let part = bfits_core.cal.Area { left: 38, top: 61, right: 47, bottom: 70 }
         let some = calibrated(night, masters, part)?
         for y in 63..68 {
             for x in 40..45 { assert some[(y - 61) * 9 + x - 38] == all[y * WIDTH + x] }

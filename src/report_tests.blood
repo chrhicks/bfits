@@ -1,21 +1,21 @@
 namespace bfits.report
 
 test "numbers" {
-    assert number(40.03, 1) == "40"
-    assert number(10.35, 1) == "10.4"
-    assert number(0.0, 1) == "0"
-    assert number(2.605, 1) == "2.6"
-    assert number(1.93889, 3) == "1.939"
-    assert number(12.999, 2) == "13"
-    assert number(1234567.6, 0) == "1234568"
+    assert bfits_core.number.trimmed(40.03, 1) == "40"
+    assert bfits_core.number.trimmed(10.35, 1) == "10.4"
+    assert bfits_core.number.trimmed(0.0, 1) == "0"
+    assert bfits_core.number.trimmed(2.605, 1) == "2.6"
+    assert bfits_core.number.trimmed(1.93889, 3) == "1.939"
+    assert bfits_core.number.trimmed(12.999, 2) == "13"
+    assert bfits_core.number.trimmed(1234567.6, 0) == "1234568"
 }
 
-fn star(snr: f64, x: f64, hfd: f64, elongation: Option<f64>) -> bfits.stars.Star { bfits.stars.Star { snr, x, y: 3.0, flux: 1000.4, hfd, elongation } }
+fn star(snr: f64, x: f64, hfd: f64, elongation: Option<f64>) -> bfits_core.stars.Star { bfits_core.stars.Star { snr, x, y: 3.0, flux: 1000.4, hfd, elongation } }
 
-fn stats(more: Vec<bfits.stars.Star>, most: u64) -> Stats {
-    let stars = bfits.stars.Star.SoA.new()
+fn stats(more: Vec<bfits_core.stars.Star>, most: u64) -> Stats {
+    let stars = bfits_core.stars.Star.SoA.new()
     for one in more { stars.push(one) }
-    Stats { catalogue: .Some(bfits.stars.catalogue(move stars, most)), arcsec_per_pixel: .Some(1.93889), sky: 867, noise: 40.03 }
+    Stats { catalogue: .Some(bfits_core.stars.catalogue(move stars, most)), arcsec_per_pixel: .Some(1.93889), sky: 867, noise: 40.03 }
 }
 
 test "a measured frame" {

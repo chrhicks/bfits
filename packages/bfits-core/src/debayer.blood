@@ -1,0 +1,117 @@
+namespace bfits_core.debayer
+
+pub const REACH: u64 = 2
+const LANES: u64 = 8
+
+pub struct Colours {
+    pub planes: Vec<Vec<f32>>
+    pub stride: u64
+}
+
+pub fn Colours.new() -> Colours { Colours { planes: [[], [], []], stride: 0 } }
+
+@derive(Copy)
+struct Row {
+    own: u64
+    other: u64
+    green_first: bool
+}
+
+priv fn Row.of(sites: [bfits_core.fits.Channel; 4], y: u64) -> Row {
+    let left = sites[y % 2 * 2]
+    let right = sites[y % 2 * 2 + 1]
+    let own = if left == .Green { right } else { left }
+    Row { own: if own == .Red { 0 } else { 2 }, other: if own == .Red { 2 } else { 0 }, green_first: left == .Green }
+}
+
+pub fn Colours.fill(mut colours: Colours, patch: bfits_core.cal.Patch, sensor: bfits_core.fits.Sensor) {
+    let width = patch.area.width()
+    let height = patch.area.height()
+    colours.stride = width
+    match sensor {
+        .Mono => {
+            if colours.planes[0].len() < width * height { colours.planes[0] = Vec.filled<f32>(width * height, 0.0) }
+            for i in 0..width * height { colours.planes[0][i] = patch.values[i] }
+        }
+        .Bayer(sites) => {
+            for plane in mut colours.planes {
+                if plane.len() < width * height { plane = Vec.filled<f32>(width * height, 0.0) }
+            }
+            if width <= 2 * REACH || height <= 2 * REACH { return }
+            for y in REACH..height - REACH { colours.fill_row(patch, Row.of(sites, patch.area.top + y), y) }
+        }
+    }
+}
+
+priv fn Colours.fill_row(mut colours: Colours, patch: bfits_core.cal.Patch, row: Row, y: u64) {
+    let width = colours.stride
+    let x = REACH
+    while x + LANES + REACH <= width {
+        let found = estimate(patch.values, y * width + x, width, row.green_first == ((patch.area.left + x) % 2 == 0))
+        std.simd.f32x8.store_slice(found.own, mut colours.planes[row.own], y * width + x)
+        std.simd.f32x8.store_slice(found.green, mut colours.planes[1], y * width + x)
+        std.simd.f32x8.store_slice(found.other, mut colours.planes[row.other], y * width + x)
+        x += LANES
+    }
+    if x + REACH >= width { return }
+    let edge: [f32; 80] = [0.0; 80]
+    let left = width - REACH - x
+    for i in 0..5 {
+        let from = (y + i - REACH) * width + x - REACH
+        for k in 0..left + 2 * REACH { edge[i * 16 + k] = patch.values[from + k] }
+    }
+    let found = estimate(edge, REACH * 16 + REACH, 16, row.green_first == ((patch.area.left + x) % 2 == 0))
+    for k in 0..left {
+        colours.planes[row.own][y * width + x + k] = std.simd.f32x8.lane(found.own, k)
+        colours.planes[1][y * width + x + k] = std.simd.f32x8.lane(found.green, k)
+        colours.planes[row.other][y * width + x + k] = std.simd.f32x8.lane(found.other, k)
+    }
+}
+
+struct Estimate {
+    own: simd<f32, 8>
+    green: simd<f32, 8>
+    other: simd<f32, 8>
+}
+
+@inline
+@overflow(wrap)
+priv fn estimate(values: [f32], at: u64, stride: u64, green_first: bool) -> Estimate {
+    let above = at - stride
+    let below = at + stride
+    let here = std.simd.f32x8.load_slice(values, at)
+    let north = std.simd.f32x8.load_slice(values, above)
+    let south = std.simd.f32x8.load_slice(values, below)
+    let west = std.simd.f32x8.load_slice(values, at - 1)
+    let east = std.simd.f32x8.load_slice(values, at + 1)
+    let north_west = std.simd.f32x8.load_slice(values, above - 1)
+    let north_east = std.simd.f32x8.load_slice(values, above + 1)
+    let south_west = std.simd.f32x8.load_slice(values, below - 1)
+    let south_east = std.simd.f32x8.load_slice(values, below + 1)
+    let far_down = std.simd.f32x8.load_slice(values, above - stride) + std.simd.f32x8.load_slice(values, below + stride)
+    let far_across = std.simd.f32x8.load_slice(values, at - 2) + std.simd.f32x8.load_slice(values, at + 2)
+    let diagonal = north_west + north_east + (south_west + south_east)
+    let across = west + east
+    let down = north + south
+    let eighth = std.simd.f32x8.splat(0.125)
+    let half = std.simd.f32x8.splat(0.5)
+    let four = std.simd.f32x8.splat(4.0)
+    let five = std.simd.f32x8.splat(5.0)
+    let least_across = std.simd.f32x8.min(west, east)
+    let least_down = std.simd.f32x8.min(north, south)
+    let least_diagonal = std.simd.f32x8.min(std.simd.f32x8.min(north_west, north_east), std.simd.f32x8.min(south_west, south_east))
+    let green = (here * four + (across + down) * std.simd.f32x8.splat(2.0) - (far_across + far_down)) * eighth
+    let beside = (here * five + across * four - diagonal - far_across + far_down * half) * eighth
+    let stacked = (here * five + down * four - diagonal - far_down + far_across * half) * eighth
+    let opposite = (here * std.simd.f32x8.splat(6.0) + diagonal * std.simd.f32x8.splat(2.0) - (far_across + far_down) * std.simd.f32x8.splat(1.5)) * eighth
+    let is_green = if green_first {
+        std.simd.boolx8.from_array([true, false, true, false, true, false, true, false])
+    } else {
+        std.simd.boolx8.from_array([false, true, false, true, false, true, false, true])
+    }
+    Estimate {
+        own: std.simd.f32x8.select(is_green, std.simd.f32x8.max(beside, least_across), here),
+        green: std.simd.f32x8.select(is_green, here, std.simd.f32x8.max(green, std.simd.f32x8.min(least_across, least_down))),
+        other: std.simd.f32x8.select(is_green, std.simd.f32x8.max(stacked, least_down), std.simd.f32x8.max(opposite, least_diagonal)),
+    }
+}

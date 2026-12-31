@@ -1,0 +1,64 @@
+namespace bfits_core.shot
+
+@derive(Copy, Eq)
+pub enum Exclusion { Unreadable, NegativePixels, BlankPixels, DifferentSetup, DifferentPixelFormat, DifferentTarget, DifferentFilter, NoMatchingDark, FewStars, NoMatch, FewPairs, BadShape, HighRms }
+
+pub fn Exclusion.text(why: Exclusion) -> str {
+    match why {
+        .Unreadable => "unreadable",
+        .NegativePixels => "negative-pixels",
+        .BlankPixels => "blank-pixels",
+        .DifferentSetup => "different-setup",
+        .DifferentPixelFormat => "different-pixel-format",
+        .DifferentTarget => "different-target",
+        .DifferentFilter => "different-filter",
+        .NoMatchingDark => "no-matching-dark",
+        .FewStars => "few-stars",
+        .NoMatch => "no-match",
+        .FewPairs => "few-pairs",
+        .BadShape => "bad-shape",
+        .HighRms => "high-rms",
+    }
+}
+
+pub struct Shot {
+    pub path: str
+    pub name: str
+    pub header: bfits_core.fits.Header
+    pub labels: bfits_core.labels.Labels
+    pub packing: Option<bfits_core.source.Packing> = .None
+    pub notes: Vec<str> = []
+    pub cards: Vec<u8> = []
+    pub is_seen: bool = true
+}
+
+pub struct Look {
+    pub shot: Option<Shot>
+    pub kind: Option<bfits_core.labels.Kind>
+    pub problem: str
+    pub fault: Exclusion = Exclusion.Unreadable
+    pub is_refused: bool = false
+    pub unpacked: Vec<u8> = []
+}
+
+pub fn look_at(path: str, file: [u8], reading: bfits_core.source.Reading) -> Look needs { std.tasks.Tasks } { look_as(.Light, path, file, reading, true) }
+
+pub fn look_as(purpose: bfits_core.source.Purpose, path: str, file: [u8], reading: bfits_core.source.Reading, keeps_pixels: bool) -> Look needs { std.tasks.Tasks } {
+    let kind: Option<bfits_core.labels.Kind> = .None
+    try {
+        let picture = bfits_core.source.picture(file, reading.ask)?
+        kind = .Some(bfits_core.labels.kind(picture.head)?)
+        let body = if keeps_pixels { bfits_core.source.body(file, picture, purpose, reading.threads)? } else { bfits_core.source.Body { header: bfits_core.source.seen(file, picture, purpose, reading)?, unpacked: [] } }
+        let labels = bfits_core.labels.read(picture.head)?
+        let shot = Shot { path: path.clone(), name: bfits_core.names.file_name(path), header: body.header, labels, packing: bfits_core.source.packing(file, picture, reading.ask), notes: picture.notes.clone(), cards: picture.head.clone(), is_seen: keeps_pixels || !reading.is_outline || !body.header.needs_look() }
+        Look { shot: .Some(shot), kind, problem: "", unpacked: body.unpacked }
+    } catch { refusal => Look { shot: .None, kind, problem: refusal.message(), fault: fault_of(refusal), is_refused: true } }
+}
+
+priv fn fault_of(refusal: bfits_core.fits.Refusal) -> Exclusion {
+    match refusal {
+        .NegativePixels => .NegativePixels,
+        .BlankPixels | .NothingFinite => .BlankPixels,
+        _ => .Unreadable,
+    }
+}

@@ -1,0 +1,240 @@
+namespace bfits_core.live_accum
+
+const ACROSS: u64 = 256
+const GROUP: u64 = 8
+
+pub struct Strip {
+    pub sums: Vec<Vec<f32>>
+    pub weight: Vec<f32>
+}
+
+pub struct Canvas {
+    pub width: u64
+    pub height: u64
+    pub strips: Vec<Strip>
+}
+
+pub struct Frame {
+    pub header: bfits_core.fits.Header
+    pub dark: Option<u64>
+    pub map: bfits_core.align.Homography
+    pub kernel: bfits_core.warp.Kernel
+    pub gain: f64
+    pub sky: [f64; 3]
+    pub weight: f64
+}
+
+struct Scratch {
+    patch: bfits_core.cal.Patch
+    colours: bfits_core.debayer.Colours
+    samples: Vec<Vec<f32>>
+    veil: Option<bfits_core.warp.Veil>
+}
+
+struct Layer {
+    map: bfits_core.align.Homography
+    span: bfits_core.warp.Span
+}
+
+pub fn Canvas.new(width: u64, height: u64, colours: u64) -> Canvas {
+    Canvas { width, height, strips: [Strip.new(width * bfits_core.plane.part_rows(height, part), colours) for part in 0..bfits_core.plane.part_count(height)] }
+}
+
+priv fn Strip.new(pixels: u64, colours: u64) -> Strip {
+    Strip { sums: [Vec.filled<f32>(pixels, 0.0) for _ in 0..colours], weight: Vec.filled<f32>(pixels, 0.0) }
+}
+
+pub fn Canvas.colours(canvas: Canvas) -> u64 { if canvas.strips.is_empty() { 0 } else { canvas.strips[0].sums.len() } }
+
+pub fn Canvas.bytes(canvas: Canvas) -> u64 { canvas.width * canvas.height * (canvas.colours() + 1) * 4 }
+
+@inline
+pub fn Canvas.sums(canvas: Canvas, colour: u64, y: u64) -> [f32] from { canvas } {
+    let at = y % bfits_core.plane.PART_ROWS * canvas.width
+    canvas.strips[y / bfits_core.plane.PART_ROWS].sums[colour].view_of()[at..at + canvas.width]
+}
+
+@inline
+pub fn Canvas.weights(canvas: Canvas, y: u64) -> [f32] from { canvas } {
+    let at = y % bfits_core.plane.PART_ROWS * canvas.width
+    canvas.strips[y / bfits_core.plane.PART_ROWS].weight.view_of()[at..at + canvas.width]
+}
+
+pub fn Canvas.clear(mut canvas: Canvas, threads: u64) needs { std.tasks.Tasks } {
+    if canvas.strips.is_empty() { return }
+    let per_piece = bfits_core.sweep.share(canvas.strips.len(), threads)
+    std.tasks.par_for_chunks_mut(mut canvas.strips, per_piece) { _, mut piece =>
+        for strip in mut piece {
+            for sum in mut strip.sums { std.slice.fill(mut sum, 0.0) }
+            std.slice.fill(mut strip.weight, 0.0)
+        }
+    }
+}
+
+pub fn Canvas.add(mut canvas: Canvas, file: [u8], masters: bfits_core.cal.Masters, frame: Frame, bin: u64, threads: u64) needs { std.tasks.Tasks } {
+    let width = canvas.width
+    let height = canvas.height
+    let layers = layers(frame, bin)
+    let middle = binned_map(frame.map, bin, 0.0, 0.0)
+    let per_piece = bfits_core.sweep.share(canvas.strips.len(), threads)
+    std.tasks.par_for_chunks_mut(mut canvas.strips, per_piece) { index, mut piece =>
+        let scratch = Scratch {
+            patch: bfits_core.cal.Patch.new(),
+            colours: bfits_core.debayer.Colours.new(),
+            samples: [Vec.filled<f32>(ACROSS * bfits_core.plane.PART_ROWS, bfits_core.winsor.ABSENT) for _ in 0..bfits_core.cal.colours(frame.header.sensor)],
+            veil: .None,
+        }
+        for k in 0..piece.len() {
+            let top = (index * per_piece + k) * bfits_core.plane.PART_ROWS
+            let rows = piece[k].weight.len() / width
+            let left: u64 = 0
+            while left < width {
+                let tile = bfits_core.warp.Tile { left, top, right: std.num.min(left + ACROSS, width), bottom: top + rows }
+                if bfits_core.warp.source_area(middle, tile, width, height) is .Some(area) {
+                    scratch.take(file, masters, frame, bin, area)
+                    scratch.warp(frame, layers, area, tile, width, height)
+                    for row in 0..rows { piece[k].fold(scratch.samples, frame.weight.to_f32(), row * padded(tile), row * width + left, tile.right - left) }
+                }
+                left += ACROSS
+            }
+        }
+    }
+}
+
+pub fn padded(tile: bfits_core.warp.Tile) -> u64 { tile.blocks_across() * bfits_core.winsor.LANES }
+
+priv fn layers(frame: Frame, bin: u64) -> Vec<Layer> {
+    let colours = bfits_core.cal.colours(frame.header.sensor)
+    if bin == 1 { return [Layer { map: frame.map.clone(), span: bfits_core.warp.Span { first: 0, end: colours } }] }
+    [layer(frame, bin, colour) for colour in 0..colours]
+}
+
+priv fn layer(frame: Frame, bin: u64, colour: u64) -> Layer {
+    let right: f64 = 0.0
+    let down: f64 = 0.0
+    let count: f64 = 0.0
+    if frame.header.sensor != .Mono {
+        for site in 0u64..4 {
+            if bfits_core.cal.colour_at(frame.header.sensor, site) == colour {
+                right += (site % 2).to_f64() - 0.5
+                down += (site / 2).to_f64() - 0.5
+                count += 1.0
+            }
+        }
+        right /= count
+        down /= count
+    }
+    Layer { map: binned_map(frame.map, bin, right, down), span: bfits_core.warp.Span { first: colour, end: colour + 1 } }
+}
+
+pub fn binned_map(map: bfits_core.align.Homography, bin: u64, right: f64, down: f64) -> bfits_core.align.Homography {
+    let scale = bin.to_f64()
+    let centre = (scale - 1.0) / 2.0
+    let x = right / map.scale
+    let y = down / map.scale
+    let h = map.h
+    bfits_core.align.Homography {
+        h: [h[0] - x * h[6], h[1] - x * h[7], h[2] - x, h[3] - y * h[6], h[4] - y * h[7], h[5] - y, h[6], h[7]],
+        centre_x: (map.centre_x - centre) / scale,
+        centre_y: (map.centre_y - centre) / scale,
+        scale: map.scale / scale,
+    }
+}
+
+priv fn Scratch.take(mut scratch: Scratch, file: [u8], masters: bfits_core.cal.Masters, frame: Frame, bin: u64, area: bfits_core.cal.Area) {
+    if bin == 1 {
+        scratch.patch.load(file, frame.header, masters, frame.dark, area)
+        scratch.colours.fill(scratch.patch, frame.header.sensor)
+        scratch.veil = if scratch.patch.has_unknown() { .Some(bfits_core.warp.Veil.over(scratch.patch.gaps, area, if frame.header.sensor == .Mono { 0 } else { bfits_core.debayer.REACH })) } else { .None }
+        return
+    }
+    let raw = bfits_core.cal.Area { left: area.left * bin, top: area.top * bin, right: area.right * bin, bottom: area.bottom * bin }
+    scratch.patch.load(file, frame.header, masters, frame.dark, raw.widened(bfits_core.cal.REPAIR_REACH, frame.header.width, frame.header.height))
+    gather_cells(scratch.patch, frame.header.sensor, bin, area, mut scratch.colours)
+    scratch.veil = if scratch.patch.has_unknown() { .Some(bfits_core.warp.Veil.over(unknown_cells(scratch.patch, bin, area), area, 0)) } else { .None }
+}
+
+priv fn unknown_cells(patch: bfits_core.cal.Patch, bin: u64, area: bfits_core.cal.Area) -> Vec<u8> {
+    let cells = Vec.filled<u8>(area.width() * area.height(), bfits_core.cal.KNOWN)
+    for y in area.top * bin..area.bottom * bin {
+        for x in area.left * bin..area.right * bin {
+            if patch.gaps[(y - patch.area.top) * patch.area.width() + x - patch.area.left] == bfits_core.cal.UNKNOWN { cells[(y / bin - area.top) * area.width() + x / bin - area.left] = bfits_core.cal.UNKNOWN }
+        }
+    }
+    cells
+}
+
+@overflow(wrap)
+pub fn gather_cells(patch: bfits_core.cal.Patch, sensor: bfits_core.fits.Sensor, bin: u64, area: bfits_core.cal.Area, mut colours: bfits_core.debayer.Colours) {
+    let across = area.width()
+    let pixels = across * area.height()
+    let stride = patch.area.width()
+    colours.stride = across
+    for colour in 0..bfits_core.cal.colours(sensor) {
+        if colours.planes[colour].len() < pixels { colours.planes[colour] = Vec.filled<f32>(pixels, 0.0) }
+        std.slice.fill(mut colours.planes[colour][..pixels], 0.0)
+        let sites = bfits_core.cal.sites_of(sensor, colour)
+        let share = 4.0f32 / (bin * bin * sites.popcount()).to_f32()
+        for y in area.top * bin..area.bottom * bin {
+            let from = (y - patch.area.top) * stride + area.left * bin - patch.area.left
+            let to = (y / bin - area.top) * across
+            for column in 0u64..2 {
+                if sites >> (y % 2 * 2 + column) & 1 == 1 {
+                    let x = column
+                    while x < bin {
+                        add_column(patch.values[from..from + across * bin], bin, x, share, mut colours.planes[colour][to..to + across])
+                        x += 2
+                    }
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn add_column(values: [f32], bin: u64, from: u64, share: f32, mut cells: [f32]) {
+    for x in 0..cells.len() { cells[x] += values[x * bin + from] * share }
+}
+
+priv fn Scratch.warp(mut scratch: Scratch, frame: Frame, layers: Vec<Layer>, area: bfits_core.cal.Area, tile: bfits_core.warp.Tile, width: u64, height: u64) {
+    let gain = frame.gain.to_f32()
+    let lift: [f32; 3] = [(-frame.sky[0] * frame.gain).to_f32(), (-frame.sky[1] * frame.gain).to_f32(), (-frame.sky[2] * frame.gain).to_f32()]
+    for one in mut scratch.samples { std.slice.fill(mut one, bfits_core.winsor.ABSENT) }
+    for layer in layers {
+        let source = bfits_core.warp.Source { map: layer.map.clone(), area, width, height, gain: [gain; 3], add: lift }
+        bfits_core.warp.draw_rows(scratch.colours, source, tile, frame.kernel, layer.span, mut scratch.samples)
+        if scratch.veil is .Some(veil) { let _ = veil.draw(layer.map, tile, bfits_core.warp.Slot { frame: 0, frames: 1 }, layer.span, mut scratch.samples) }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn finite(x: simd<f32, 8>) -> simd<bool, 8> { std.simd.f32x8.abs(x) <= std.simd.f32x8.splat(std.f32.MAX) }
+
+@overflow(wrap)
+pub fn Strip.fold(mut strip: Strip, samples: Vec<Vec<f32>>, weight: f32, from: u64, to: u64, count: u64) {
+    let colours = strip.sums.len()
+    let heavy = std.simd.f32x8.splat(weight)
+    let none = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + GROUP <= count {
+        let sound = finite(std.simd.f32x8.load_slice(samples[0], from + i))
+        for colour in 1..colours { sound = sound & finite(std.simd.f32x8.load_slice(samples[colour], from + i)) }
+        let more = std.simd.f32x8.select(sound, heavy, none)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(strip.weight, to + i) + more, mut strip.weight, to + i)
+        for colour in 0..colours {
+            let value = std.simd.f32x8.select(sound, std.simd.f32x8.load_slice(samples[colour], from + i), none)
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(strip.sums[colour], to + i) + value * more, mut strip.sums[colour], to + i)
+        }
+        i += GROUP
+    }
+    while i < count {
+        let sound = true
+        for colour in 0..colours { sound = sound && samples[colour][from + i].is_finite() }
+        if sound {
+            strip.weight[to + i] = strip.weight[to + i] + weight
+            for colour in 0..colours { strip.sums[colour][to + i] = strip.sums[colour][to + i] + samples[colour][from + i] * weight }
+        }
+        i += 1
+    }
+}

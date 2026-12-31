@@ -1,0 +1,53 @@
+namespace bfits_core.live_frame
+
+const FEWEST_FIRST_STARS: u64 = 10
+
+pub struct Lead {
+    pub shot: bfits_core.shot.Shot
+    pub stars: Vec<bfits_core.pose.Star>
+    pub shapes: bfits_core.pose.Shapes
+    pub levels: bfits_core.normal.Levels
+}
+
+pub struct Blend {
+    pub gain: f64
+    pub gain_measured: bool
+    pub weight: f64
+    pub levels: bfits_core.normal.Levels
+    pub colours: u64
+}
+
+pub fn align(lead: Option<Lead>, stars: Vec<bfits_core.pose.Star>, tiles: Vec<bfits_core.normal.Tile>, header: bfits_core.fits.Header, max_rms: f64, threads: u64, mut measured: bfits_core.register.Measured) -> Option<bfits_core.shot.Exclusion> needs { std.tasks.Tasks } {
+    let identity = bfits_core.align.Homography.identity(header.width, header.height)
+    let .Some(first) = lead else {
+        if stars.len() < FEWEST_FIRST_STARS { return .Some(.FewStars) }
+        measured.pairs = stars.len()
+        measured.found = .Some(bfits_core.register.Found { map: identity.clone(), rms: 0.0, star_gain: .Some(1.0), levels: bfits_core.normal.levels(tiles, identity, header.width, header.height) })
+        return .None
+    }
+    let vote = bfits_core.pose.vote_in_parallel(first.shapes, bfits_core.pose.Shapes.of(stars), identity.centre_x, identity.centre_y, threads)
+    measured.votes = vote.votes
+    match bfits_core.align.refine(first.stars, stars, vote, header.width, header.height) {
+        .Failed { why } => .Some(why),
+        .Aligned { alignment } => {
+            measured.pairs = alignment.pairs.len()
+            measured.found = .Some(bfits_core.register.Found {
+                map: alignment.map.clone(),
+                rms: alignment.rms,
+                star_gain: bfits_core.normal.star_gain(alignment.pairs),
+                levels: bfits_core.normal.levels(tiles, alignment.map, header.width, header.height),
+            })
+            if alignment.rms <= max_rms { .None } else { .Some(.HighRms) }
+        }
+    }
+}
+
+pub fn blend(reference: bfits_core.normal.Levels, found: bfits_core.register.Found, colours: u64) -> Blend {
+    let gain = found.star_gain ?? 1.0
+    let weight: f64 = 0.0
+    for colour in 0..colours {
+        let ratio = reference.noise[colour] / (gain * found.levels.noise[colour])
+        weight += ratio * ratio / colours.to_f64()
+    }
+    Blend { gain, gain_measured: found.star_gain.is_some(), weight, levels: found.levels, colours }
+}
