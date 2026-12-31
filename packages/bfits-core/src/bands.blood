@@ -1,8 +1,11 @@
 namespace bfits_core.bands
 
-const PROGRAM: u64 = 16777216
-const HISTOGRAMS: u64 = 786432
-const RETAINED_SHARE: u64 = 8
+@derive(Copy)
+pub struct Allowance {
+    pub program_bytes: u64 = 16777216
+    pub histogram_bytes: u64 = 786432
+    pub retained_divisor: u64 = 8
+}
 
 pub struct Fault { pub reason: str }
 
@@ -94,34 +97,33 @@ pub struct Choice {
     pub window_rows: u64
 }
 
-pub fn choose(plan: bfits_core.strips.Plan, held: Held, limit: u64) -> Choice fails { TooLittle } {
+pub fn choose(plan: bfits_core.strips.Plan, held: Held, allowance: Allowance, limit: u64) -> Choice fails { TooLittle } {
     let grid = Grid { width: plan.header.width, height: plan.header.height, across: plan.header.width, rows: bfits_core.plane.PART_ROWS }
     let least = std.u64.MAX
     loop {
-        if fixed_bytes(plan, held, grid) <= limit {
-            let choice = measured(plan, held, grid)
+        if fixed_bytes(plan, held, allowance, grid) < least {
+            let choice = measured(plan, held, allowance, grid)
             if choice.bytes <= limit { return choice }
             least = std.num.min(least, choice.bytes)
         }
-        let .Some(next) = narrower(grid) else { break }
+        let .Some(next) = narrower(grid) else { fail TooLittle { bytes: least } }
         grid = next
     }
-    fail TooLittle { bytes: if least == std.u64.MAX { fixed_bytes(plan, held, grid) } else { least } }
 }
 
-priv fn with_retained(bytes: u64) -> u64 { bytes + bytes / RETAINED_SHARE }
+priv fn Allowance.with_retained(allowance: Allowance, bytes: u64) -> u64 { bytes + bytes / allowance.retained_divisor }
 
-priv fn fixed_bytes(plan: bfits_core.strips.Plan, held: Held, grid: Grid) -> u64 {
+priv fn fixed_bytes(plan: bfits_core.strips.Plan, held: Held, allowance: Allowance, grid: Grid) -> u64 {
     let header = plan.header
     let colours = bfits_core.cal.colours(header.sensor)
     let plane = header.width * header.height * 4
     let mask = ((header.width - 1) / 64 + 1) * header.height * 8
     let slots = grid.tiles() * bfits_core.strips.TILE_WIDTH * grid.rows * colours * 4 * plan.frames.len()
     let read_out = bfits_core.plane.PART_ROWS * header.width * 4
-    with_retained(PROGRAM + held.planes * plane + held.masks * mask + colours * plane + mask + slots + bfits_core.winsor.Clipper.bytes(plan.frames.len()) + HISTOGRAMS + read_out)
+    allowance.with_retained(allowance.program_bytes + held.planes * plane + held.masks * mask + colours * plane + mask + slots + bfits_core.winsor.Clipper.bytes(plan.frames.len()) + allowance.histogram_bytes + read_out)
 }
 
-priv fn measured(plan: bfits_core.strips.Plan, held: Held, grid: Grid) -> Choice {
+priv fn measured(plan: bfits_core.strips.Plan, held: Held, allowance: Allowance, grid: Grid) -> Choice {
     let colours = bfits_core.cal.colours(plan.header.sensor)
     let window: u64 = 0
     let window_rows: u64 = 0
@@ -138,7 +140,7 @@ priv fn measured(plan: bfits_core.strips.Plan, held: Held, grid: Grid) -> Choice
         }
     }
     let patch = pixels * (4 * (1 + colours) + 1)
-    Choice { grid, bytes: fixed_bytes(plan, held, grid) + with_retained(window + patch), window_rows }
+    Choice { grid, bytes: fixed_bytes(plan, held, allowance, grid) + allowance.with_retained(window + patch), window_rows }
 }
 
 pub struct Table {

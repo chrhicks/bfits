@@ -112,12 +112,39 @@ test "a long stack of turned frames gets narrower bands before it goes over its 
     let held = bfits_core.bands.Held { planes: 2, masks: 1 }
     let last = bfits_core.plane.PART_ROWS * 6248
     for limit in [4096u64, 3072, 1536, 1024, 768] {
-        let choice = bfits_core.bands.choose(plan, held, limit * MEBIBYTE)?
+        let choice = bfits_core.bands.choose(plan, held, bfits_core.bands.Allowance {}, limit * MEBIBYTE)?
         assert choice.bytes <= limit * MEBIBYTE
         let area = std.num.min(choice.grid.across, 6248) * choice.grid.rows
         assert area <= last
         last = area
     }
     assert last < bfits_core.plane.PART_ROWS * 6248
-    assert (try bfits_core.bands.choose(plan, held, 256 * MEBIBYTE)) is .Err(_)
+    assert (try bfits_core.bands.choose(plan, held, bfits_core.bands.Allowance {}, 256 * MEBIBYTE)) is .Err(_)
+}
+
+test "the memory a refusal asks for is enough, and one byte less is not" {
+    let shape = header(1536, 1024, .Bayer([.Red, .Green, .Green, .Blue]))
+    let blend = bfits_core.normal.Blend { gain: [1.0; 3], add: [0.0; 3], weight: [1.0; 3] }
+    let limits = bfits_core.winsor.Limits { low: 3.0, high: 3.0 }
+    let held = bfits_core.bands.Held { planes: 0, masks: 0 }
+    for degrees in [0.0f64, 15.0, 90.0] {
+        for count in [2u64, 30] {
+            let frames = [bfits_core.strips.Frame { header: shape, dark: .None, map: turned(1536, 1024, if i == 0 { 0.0 } else { degrees }, 0.0, 0.0), blend: blend.clone() } for i in 0..count]
+            let plan = bfits_core.strips.Plan { frames, header: shape, limits, tile_rows: 64, threads: 1 }
+            for allowance in [bfits_core.bands.Allowance {}, bfits_core.bands.Allowance { program_bytes: 0, histogram_bytes: 0, retained_divisor: 2 }] {
+                for refused in [0u64, 16 * MEBIBYTE] {
+                    let .Err(needed) = (try bfits_core.bands.choose(plan, held, allowance, refused)) else {
+                        assert false
+                        return
+                    }
+                    assert bfits_core.bands.choose(plan, held, allowance, needed.bytes)?.bytes == needed.bytes
+                    let .Err(again) = (try bfits_core.bands.choose(plan, held, allowance, needed.bytes - 1)) else {
+                        assert false
+                        return
+                    }
+                    assert again.bytes == needed.bytes
+                }
+            }
+        }
+    }
 }

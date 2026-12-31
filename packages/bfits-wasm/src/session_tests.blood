@@ -29,13 +29,19 @@ priv fn noisy(level: f64, noise: f64, seed: u64) -> Vec<f64> {
     [level + noise * dice.normal() for _ in 0..WIDTH * HEIGHT]
 }
 
-priv fn sky(x: f64, y: f64, seed: u64) -> Vec<f64> {
+priv fn sky(x: f64, y: f64, seed: u64) -> Vec<f64> { turned_sky(0.0, x, y, seed) }
+
+priv fn turned_sky(degrees: f64, x: f64, y: f64, seed: u64) -> Vec<f64> {
+    let angle = degrees * std.f64.PI / 180.0
     let levels = noisy(700.0, 8.0, seed)
     let dice = std.rand.seeded(3)
     for _ in 0..90 {
-        let at_x = 20.0 + dice.unit() * 600.0 + x
-        let at_y = 20.0 + dice.unit() * 440.0 + y
+        let from_x = dice.unit() * 600.0 - 300.0
+        let from_y = dice.unit() * 440.0 - 220.0
+        let at_x = 320.0 + from_x * angle.cos() - from_y * angle.sin() + x
+        let at_y = 240.0 + from_x * angle.sin() + from_y * angle.cos() + y
         let height = 1500.0 + dice.unit() * 9000.0
+        if at_x < 0.0 || at_y < 0.0 { continue }
         for i in 0u64..225 {
             let px = at_x.to_u64() + i % 15
             let py = at_y.to_u64() + i / 15
@@ -159,6 +165,45 @@ test "a stack session refuses steps out of order and says what is wrong" {
     }
 }
 
+priv fn advertised(reason: str) -> Option<u64> {
+    let words = reason.split(" ")
+    for i in 1..words.len() { if words[i] == "MiB," { return .Some(std.num.parse_u64(words[i - 1]) ?? 0) } }
+    .None
+}
+
+test "a calibrated stack refused for memory is accepted at the memory it asks for" {
+    provide { std.tasks.PoolTasks } {
+        let straight = [file("Light Frame", sky(0.0, 0.0, 50)), file("Light Frame", sky(1.7, -1.3, 51))]
+        let rotated = [file("Light Frame", sky(0.0, 0.0, 50)), file("Light Frame", turned_sky(15.0, 0.0, 0.0, 51))]
+        for files in [straight, rotated] {
+            let small = bfits_wasm.stack.open(given("{\"maxMebibytes\":1}"))?
+            calibrate(mut small.bench)?
+            for one in files { small.add(one, 0)? }
+            let .Err(refusal) = (try small.align(0)) else {
+                assert false
+                return
+            }
+            let .Some(needed) = advertised(refusal.reason) else {
+                assert false
+                return
+            }
+            let tighter = bfits_wasm.stack.open(given("{\"maxMebibytes\":${needed - 1}}"))?
+            calibrate(mut tighter.bench)?
+            for one in files { tighter.add(one, 0)? }
+            assert (try tighter.align(0)) is .Err(_)
+            let retried = bfits_wasm.stack.open(given("{\"maxMebibytes\":$needed}"))?
+            calibrate(mut retried.bench)?
+            for one in files { retried.add(one, 0)? }
+            retried.align(0)?
+            let .Some(plan) = retried.plan else {
+                assert false
+                return
+            }
+            assert plan.frames.len() == 2
+        }
+    }
+}
+
 test "a live session adds lights, and its picture and pixels can be read" {
     provide { std.tasks.PoolTasks } {
         for bin in [1u64, 2, 4] {
@@ -171,6 +216,7 @@ test "a live session adds lights, and its picture and pixels can be read" {
             let across = WIDTH / bin
             let plane = Vec.filled<f32>(across * (HEIGHT / bin), 0.0)
             assert session.pixels(1, 0, mut plane)? == HEIGHT / bin
+            assert (try session.pixels(3, 0, mut plane)) is .Err(_)
             std.slice.sort_f32(mut plane)
             assert (plane[plane.len() / 2].to_f64() * 65535.0 - 500.0).abs() < 6.0
             let png = session.picture(given("{\"bin\":4}"))?

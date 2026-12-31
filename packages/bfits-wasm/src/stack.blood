@@ -247,8 +247,8 @@ pub fn Session.align(mut session: Session, reference: i32) -> Vec<u8> fails { bf
         tile_rows: bfits_core.plane.PART_ROWS,
         threads: 1,
     }
-    let choice = bfits_core.bands.choose(plan, bfits_core.bands.held(session.bench.masters), session.choices.most_bytes) catch {
-        bfits_core.bands.TooLittle { bytes } => fail refused("this stack needs ${bytes / MEBIBYTE + 1} MiB, and maxMebibytes is ${session.choices.most_bytes / MEBIBYTE}")
+    let choice = bfits_core.bands.choose(plan, bfits_core.bands.held(session.bench.masters), bfits_core.bands.Allowance {}, session.choices.most_bytes) catch {
+        bfits_core.bands.TooLittle { bytes } => fail refused("this stack needs ${(bytes + MEBIBYTE - 1) / MEBIBYTE} MiB, and maxMebibytes is ${session.choices.most_bytes / MEBIBYTE}")
     }
     session.scans = []
     session.table = .Some(bfits_core.bands.Table.new(plan, choice.grid))

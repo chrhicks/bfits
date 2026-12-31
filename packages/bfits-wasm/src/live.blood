@@ -186,10 +186,11 @@ priv fn Session.ground(session: Session) -> bfits_core.live_render.Ground fails 
 }
 
 pub fn Session.pixels(session: Session, colour: u64, first: u64, mut out: [f32]) -> u64 fails { bfits_wasm.reply.Refused } {
-    let lift = session.ground()?.lift(colour)
+    let ground = session.ground()?
     let width = session.canvas.width
     let rows = out.len() / width
     if colour >= session.canvas.colours() || out.len() % width != 0 || first + rows > session.canvas.height { fail refused("the rows or the colour are outside the picture") }
+    let lift = ground.lift(colour)
     for row in 0..rows { bfits_core.live_render.normalise(session.canvas.sums(colour, first + row), session.canvas.weights(first + row), lift, mut out[row * width..(row + 1) * width]) }
     rows
 }
