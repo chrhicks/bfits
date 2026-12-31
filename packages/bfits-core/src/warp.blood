@@ -192,9 +192,9 @@ priv fn paint_linear(colours: bfits_core.debayer.Colours, source: Source, level:
 @inline
 @overflow(wrap)
 priv fn mixed(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>, right: simd<f32, 8>, down: simd<f32, 8>) -> simd<f32, 8> {
-    let above = std.simd.f32x8.fma(b - a, right, a)
-    let below = std.simd.f32x8.fma(d - c, right, c)
-    std.simd.f32x8.fma(below - above, down, above)
+    let above = (b - a) * right + a
+    let below = (d - c) * right + c
+    (below - above) * down + above
 }
 
 @inline
@@ -350,13 +350,13 @@ priv fn picked(plane: [f32], at: [u64; 8], more: u64) -> simd<f32, 8> {
 @inline
 @overflow(wrap)
 priv fn Line.across(line: Line, w: Weights) -> simd<f32, 8> {
-    std.simd.f32x8.fma(line.d, w.d, std.simd.f32x8.fma(line.c, w.c, std.simd.f32x8.fma(line.b, w.b, line.a * w.a)))
+    line.d * w.d + (line.c * w.c + (line.b * w.b + line.a * w.a))
 }
 
 @inline
 @overflow(wrap)
 priv fn Samples.at(s: Samples, wide: Weights, tall: Weights) -> simd<f32, 8> {
-    let value = std.simd.f32x8.fma(s.d.across(wide), tall.d, std.simd.f32x8.fma(s.c.across(wide), tall.c, std.simd.f32x8.fma(s.b.across(wide), tall.b, s.a.across(wide) * tall.a)))
+    let value = s.d.across(wide) * tall.d + (s.c.across(wide) * tall.c + (s.b.across(wide) * tall.b + s.a.across(wide) * tall.a))
     let low = std.simd.f32x8.min(std.simd.f32x8.min(s.b.b, s.b.c), std.simd.f32x8.min(s.c.b, s.c.c))
     let high = std.simd.f32x8.max(std.simd.f32x8.max(s.b.b, s.b.c), std.simd.f32x8.max(s.c.b, s.c.c))
     let room = std.simd.f32x8.splat(OVERSHOOT) * (high - low)

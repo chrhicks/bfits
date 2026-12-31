@@ -309,7 +309,7 @@ priv fn inner(sorted: [f32], offset: u64, rows: Rows, centre: simd<f32, 8>, reac
         let away = std.simd.f32x8.load_slice(sorted, i * LANES + offset) - centre
         let held = std.simd.f32x8.min(std.simd.f32x8.max(away, least), reach)
         sum = sum + held
-        squares = std.simd.f32x8.fma(held, held, squares)
+        squares = held * held + squares
     }
     Moments { sum, squares }
 }
@@ -327,7 +327,7 @@ priv fn outer(sorted: [f32], offset: u64, rows: Rows, from: simd<i32, 8>, end: s
         let away = std.simd.f32x8.load_slice(sorted, i * LANES + offset) - centre
         let held = std.simd.f32x8.select(kept, std.simd.f32x8.min(std.simd.f32x8.max(away, least), reach), zero)
         sum = sum + held
-        squares = std.simd.f32x8.fma(held, held, squares)
+        squares = held * held + squares
     }
     Moments { sum, squares }
 }
@@ -386,7 +386,7 @@ priv fn Half.average(half: Half, sorted: [f32], samples: [f32], weights: [f32], 
         }
         let kept = there & (x >= low) & (x <= high)
         let weight = std.simd.f32x8.select(kept, std.simd.f32x8.splat(weights[frame]), zero)
-        sum = std.simd.f32x8.fma(std.simd.f32x8.select(kept, x, centre) - centre, weight, sum)
+        sum = (std.simd.f32x8.select(kept, x, centre) - centre) * weight + sum
         total = total + weight
     }
     let weighed = total > zero

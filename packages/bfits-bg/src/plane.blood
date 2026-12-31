@@ -16,7 +16,7 @@ pub struct Plane {
     per_v: f64
 }
 
-pub fn Plane.at(plane: Plane, u: f64, v: f64) -> f64 { std.f64.fma(plane.per_u, u, std.f64.fma(plane.per_v, v, plane.at_centre)) }
+pub fn Plane.at(plane: Plane, u: f64, v: f64) -> f64 { plane.per_u * u + (plane.per_v * v + plane.at_centre) }
 
 @derive(Copy)
 pub struct Candidate {
