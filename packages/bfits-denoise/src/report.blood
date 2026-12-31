@@ -1,0 +1,98 @@
+namespace bfits_denoise
+
+pub const REPORT_SCHEMA_VERSION: u64 = 1
+const NANOSECONDS_PER_MILLISECOND: f64 = 1_000_000.0
+const MILLISECOND_DECIMALS: u8 = 3
+
+@derive(Copy)
+pub struct StageTimes {
+    open_ns: u64 = 0
+    noise_ns: u64 = 0
+    change_ns: u64 = 0
+    stars_ns: u64 = 0
+    render_ns: u64 = 0
+    write_ns: u64 = 0
+    total_ns: u64 = 0
+}
+
+pub struct Findings {
+    noise: Option<NoiseModel>
+    stars: Option<StarMap> = Option.None
+    tally: Tally = Tally {}
+}
+
+pub fn settings_text(amount: f64, config: Config) -> str { "denoise amount=${bfits_bg.number_text(amount)} method=${config.method.name()} stars=${config.star_care.name()}" }
+
+pub fn report_text(frame: bfits_bg.Frame, options: Denoise, config: Config, workers: u64, found: Findings, times: StageTimes) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("schemaVersion", REPORT_SCHEMA_VERSION)
+    w.field_str("program", bfits_bg.PROGRAM_NAME)
+    w.field_str("version", bfits_bg.PROGRAM_VERSION)
+    w.field_u64("width", frame.width)
+    w.field_u64("height", frame.height)
+    w.field_u64("planes", frame.planes)
+    w.field_u64("requestedThreads", options.threads)
+    w.field_u64("effectiveThreads", workers)
+    number_field(mut w, "amount", options.amount)?
+    w.field_str("method", config.method.name())
+    w.field_str("starCare", config.star_care.name())
+    if found.noise is .Some(noise) {
+        w.field_u64("skyTiles", noise.sky_tiles)
+        w.field_u64("skySamples", noise.sky_samples)
+        number_field(mut w, "lowestLocalNoise", noise.local.lowest())?
+        number_field(mut w, "highestLocalNoise", noise.local.highest())?
+        w.key("noise")
+        w.begin_array()
+        for plane in noise.planes {
+            w.begin_object()
+            number_field(mut w, "pixel", plane.pixel)?
+            number_field(mut w, "blurPixels", plane.blur)?
+            numbers_field(mut w, "measured", plane.measured)?
+            numbers_field(mut w, "predicted", plane.predicted)?
+            numbers_field(mut w, "used", plane.used)?
+            numbers_field(mut w, "luckyEnergy", plane.lucky)?
+            w.end_object()
+        }
+        w.end_array()
+    }
+    match found.stars {
+        .Some(map) => {
+            w.field_u64("stars", map.peaks.len())
+            number_field(mut w, "starWidthPixels", map.profile.width)?
+            w.field_u64("starsInShape", map.profile.stars)
+        },
+        .None => w.field_u64("stars", 0),
+    }
+    w.field_u64("negativeOutput", found.tally.negative)
+    w.field_u64("nonFiniteInput", found.tally.replaced)
+    w.field_u64("leftAtOverflow", found.tally.kept_as_is)
+    w.key("milliseconds")
+    w.begin_object()
+    for stage in [("open", times.open_ns), ("noise", times.noise_ns), ("stars", times.stars_ns), ("change", times.change_ns), ("render", times.render_ns), ("write", times.write_ns), ("total", times.total_ns)] {
+        let text = ""
+        std.text.push_f64_trimmed(mut text, stage.1.to_f64() / NANOSECONDS_PER_MILLISECOND, MILLISECOND_DECIMALS)
+        w.field_raw(stage.0, text)?
+    }
+    w.end_object()
+    match std.perf.peak_rss_bytes() {
+        .Some(bytes) => w.field_u64("peakResidentBytes", bytes),
+        .None => w.field_null("peakResidentBytes"),
+    }
+    w.end_object()
+    let text = std.json.Writer.finish(move w)
+    text.push("\n")
+    text
+}
+
+priv fn number_field(mut w: std.json.Writer, name: str, value: f64) fails { std.json.Bad } { w.field_raw(name, bfits_bg.number_text(value))? }
+
+priv fn numbers_field(mut w: std.json.Writer, name: str, values: [f64]) fails { std.json.Bad } {
+    let text = "["
+    for i in 0..values.len() {
+        if i > 0 { text.push(",") }
+        text.push(bfits_bg.number_text(values[i]))
+    }
+    text.push("]")
+    w.field_raw(name, text)?
+}

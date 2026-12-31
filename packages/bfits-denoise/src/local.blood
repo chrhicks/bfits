@@ -1,0 +1,140 @@
+namespace bfits_denoise
+
+pub struct LocalNoise {
+    side: u64
+    across: u64
+    down: u64
+    ratios: Vec<f64>
+}
+
+const LOCAL_REACH: u64 = 6
+const LIGHT_SCALE: u64 = 1
+
+pub fn even_noise(config: Config) -> LocalNoise { LocalNoise { side: config.local_tile_pixels, across: 1, down: 1, ratios: [1.0] } }
+
+pub fn measure_local_noise(file: [u8], frame: bfits_bg.Frame, planes: [PlaneNoise], config: Config, workers: u64) -> LocalNoise needs { std.tasks.Tasks } {
+    let side = config.local_tile_pixels
+    let across = std.num.max(frame.width / side, 1)
+    let down = std.num.max(frame.height / side, 1)
+    let rows = std.tasks.for_n_bounded(down, workers) { row => ratios_in_row(file, frame, planes, row, across, config) }
+    let seen: Vec<f64> = []
+    for row in rows { seen.append_copy(row) }
+    let steady = around_each(seen, across, down, config) { values => middle_of(values) }
+    LocalNoise { side, across, down, ratios: around_each(steady, across, down, config) { values => mean_of(values) } }
+}
+
+priv fn ratios_in_row(file: [u8], frame: bfits_bg.Frame, planes: [PlaneNoise], row: u64, across: u64, config: Config) -> Vec<f64> {
+    let side = config.local_tile_pixels
+    let patch = load_patch(file, frame, Area { x: 0, y: (row * side).to_i64(), width: across * side, height: side }.grown(LOCAL_REACH))
+    let shape = Shape { width: patch.area.width, height: patch.area.height }
+    let short = Config { scales: LIGHT_SCALE + 1, ..config.clone() }
+    let balance = balance_of(patch.valid, patch.is_whole, shape, short)
+    let light = details_of(patch.planes[0], shape, balance, short)
+    let fine: Vec<Vec<f32>> = []
+    let used: Vec<u64> = []
+    for plane in (if frame.planes == 1 { 0u64 } else { 1 })..frame.planes {
+        if !(planes[plane].used[0] > 0.0) { continue }
+        used.push(plane)
+        let details = details_of(patch.planes[plane], shape, balance, Config { scales: 1, ..config.clone() })
+        fine.append_move(move details)
+    }
+    let ratios: Vec<f64> = []
+    let tile = Shape { width: side, height: side }
+    for column in 0..across {
+        let is_star = star_places(cut_out(light[LIGHT_SCALE], shape, column * side, tile), side, config)
+        let is_valid = cut_out(patch.valid, shape, column * side, tile)
+        let sum: f64 = 0.0
+        for i in 0..used.len() {
+            let detail = cut_out(fine[i], shape, column * side, tile)
+            let kept: Vec<f32> = []
+            for at in 0..detail.len() { if !is_star[at] && is_valid[at] > 0.0 { kept.push(detail[at]) } }
+            if kept.len() < config.local_samples_least { continue }
+            let ratio = spread_about_zero(kept) / planes[used[i]].used[0]
+            sum += ratio * ratio / used.len().to_f64()
+        }
+        ratios.push(sum.sqrt())
+    }
+    ratios
+}
+
+priv fn cut_out(plane: [f32], shape: Shape, left: u64, tile: Shape) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(tile.pixels())
+    for y in 0..tile.height {
+        let start = (y + LOCAL_REACH) * shape.width + LOCAL_REACH + left
+        for x in start..start + tile.width { out.push(plane[x]) }
+    }
+    out
+}
+
+priv fn around_each(values: [f64], across: u64, down: u64, config: Config, settle: (Vec<f64>) -> f64) -> Vec<f64> {
+    let reach = config.local_smooth_tiles
+    let out: Vec<f64> = []
+    for y in 0..down {
+        for x in 0..across {
+            let near: Vec<f64> = []
+            for row in before(y, reach)..std.num.min(y + reach + 1, down) {
+                for column in before(x, reach)..std.num.min(x + reach + 1, across) {
+                    let value = values[row * across + column]
+                    if value > 0.0 { near.push(value) }
+                }
+            }
+            out.push(if near.is_empty() { 1.0 } else { settle(near) })
+        }
+    }
+    out
+}
+
+priv fn middle_of(values: Vec<f64>) -> f64 {
+    let sorted = values.clone()
+    sorted.sort_by { a, b => a.cmp(b) }
+    (sorted[sorted.len() / 2] + sorted[(sorted.len() - 1) / 2]) / 2.0
+}
+
+priv fn mean_of(values: Vec<f64>) -> f64 {
+    let sum: f64 = 0.0
+    for value in values { sum += value }
+    sum / values.len().to_f64()
+}
+
+@derive(Copy)
+struct Mix {
+    first: u64
+    second: u64
+    share: f64
+}
+
+priv fn mix_at(at: f64, side: u64, count: u64) -> Mix {
+    let place = std.f64.min(std.f64.max((at + 0.5) / side.to_f64() - 0.5, 0.0), (count - 1).to_f64())
+    let first = place.floor().to_u64()
+    Mix { first, second: std.num.min(first + 1, count - 1), share: place - first.to_f64() }
+}
+
+pub fn LocalNoise.at(local: LocalNoise, x: f64, y: f64) -> f64 { local.mixed(mix_at(x, local.side, local.across), mix_at(y, local.side, local.down)) }
+
+priv fn LocalNoise.mixed(local: LocalNoise, across: Mix, down: Mix) -> f64 {
+    let top = local.ratios[down.first * local.across + across.first] * (1.0 - across.share) + local.ratios[down.first * local.across + across.second] * across.share
+    let bottom = local.ratios[down.second * local.across + across.first] * (1.0 - across.share) + local.ratios[down.second * local.across + across.second] * across.share
+    top * (1.0 - down.share) + bottom * down.share
+}
+
+pub fn LocalNoise.calm_over(local: LocalNoise, area: Area) -> Vec<f32> {
+    let columns: Vec<Mix> = Vec.from_fn(area.width) { x => mix_at((area.x + x.to_i64()).to_f64(), local.side, local.across) }
+    let out: Vec<f32> = Vec.with_capacity(area.pixels())
+    for y in 0..area.height {
+        let down = mix_at((area.y + y.to_i64()).to_f64(), local.side, local.down)
+        for across in columns { out.push((1.0 / local.mixed(across, down)).to_f32()) }
+    }
+    out
+}
+
+pub fn LocalNoise.lowest(local: LocalNoise) -> f64 {
+    let low = std.f64.INFINITY
+    for ratio in local.ratios { low = std.f64.min(low, ratio) }
+    low
+}
+
+pub fn LocalNoise.highest(local: LocalNoise) -> f64 {
+    let high: f64 = 0.0
+    for ratio in local.ratios { high = std.f64.max(high, ratio) }
+    high
+}

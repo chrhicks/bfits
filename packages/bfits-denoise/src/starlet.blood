@@ -1,0 +1,158 @@
+namespace bfits_denoise
+
+@derive(Copy)
+pub struct Shape {
+    width: u64
+    height: u64
+}
+
+pub fn Shape.pixels(shape: Shape) -> u64 { shape.width * shape.height }
+
+pub struct Balance {
+    is_whole: bool
+    smooth: Vec<Vec<f32>>
+    energy: Vec<Vec<f32>>
+}
+
+pub fn balance_of(valid: [f32], is_whole: bool, shape: Shape, config: Config) -> Balance {
+    let smooth: Vec<Vec<f32>> = []
+    let energy: Vec<Vec<f32>> = []
+    if is_whole { return Balance { is_whole, smooth, energy } }
+    let rows: Vec<f32> = Vec.filled(shape.pixels(), 0.0)
+    for scale in 0..config.scales {
+        let seen: Vec<f32> = Vec.filled(shape.pixels(), 0.0)
+        spline_rows(valid, shape, scale_step(scale), mut rows)
+        spline_columns(rows, shape, scale_step(scale), mut seen)
+        invert(valid, mut seen)
+        smooth.push(seen)
+        let counted: Vec<f32> = Vec.filled(shape.pixels(), 0.0)
+        sum_rows(valid, shape, config.energy_spacing_pixels[scale], mut rows)
+        sum_columns(rows, shape, config.energy_spacing_pixels[scale], mut counted)
+        invert(valid, mut counted)
+        energy.push(counted)
+    }
+    Balance { is_whole, smooth, energy }
+}
+
+priv fn invert(valid: [f32], mut seen: [f32]) {
+    for i in 0..seen.len() { seen[i] = if valid[i] > 0.0 { 1.0 / seen[i] } else { 0.0 } }
+}
+
+priv fn scale_by(shares: [f32], mut values: [f32]) {
+    for i in 0..values.len() { values[i] = values[i] * shares[i] }
+}
+
+pub fn smooth_into(plane: [f32], shape: Shape, scale: u64, balance: Balance, mut rows: [f32], mut out: [f32]) {
+    spline_rows(plane, shape, scale_step(scale), mut rows)
+    spline_columns(rows, shape, scale_step(scale), mut out)
+    if !balance.is_whole { scale_by(balance.smooth[scale], mut out) }
+}
+
+pub fn energy_into(detail: [f32], shape: Shape, scale: u64, balance: Balance, config: Config, mut squares: [f32], mut rows: [f32], mut out: [f32]) {
+    let spacing = config.energy_spacing_pixels[scale]
+    square(detail, mut squares)
+    sum_rows(squares, shape, spacing, mut rows)
+    sum_columns(rows, shape, spacing, mut out)
+    if balance.is_whole {
+        let share: f32 = 1.0 / 25.0
+        for i in 0..out.len() { out[i] = out[i] * share }
+    } else { scale_by(balance.energy[scale], mut out) }
+}
+
+pub fn inside_of(plane: [f32], shape: Shape, inset: u64, inner: Shape) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(inner.pixels(), 0.0)
+    for y in 0..inner.height {
+        let start = (y + inset) * shape.width + inset
+        let _ = std.slice.copy_from(mut out[y * inner.width..(y + 1) * inner.width], plane[start..start + inner.width])
+    }
+    out
+}
+
+priv fn square(values: [f32], mut out: [f32]) {
+    for i in 0..out.len() { out[i] = values[i] * values[i] }
+}
+
+pub fn difference_into(fine: [f32], coarse: [f32], mut out: [f32]) {
+    for i in 0..out.len() { out[i] = fine[i] - coarse[i] }
+}
+
+pub fn before(at: u64, by: u64) -> u64 { if at >= by { at - by } else { 0 } }
+
+priv fn after(at: u64, by: u64, count: u64) -> u64 { std.num.min(at + by, count - 1) }
+
+priv fn spline(a: f32, b: f32, c: f32, d: f32, e: f32) -> f32 { (a + e) * 0.0625 + (b + d) * 0.25 + c * 0.375 }
+
+priv fn spline_rows(plane: [f32], shape: Shape, step: u64, mut out: [f32]) {
+    let width = shape.width
+    let edge = std.num.min(2 * step, width)
+    for y in 0..shape.height {
+        let line = plane[y * width..(y + 1) * width]
+        for x in 0..edge { out[y * width + x] = spline(line[before(x, 2 * step)], line[before(x, step)], line[x], line[after(x, step, width)], line[after(x, 2 * step, width)]) }
+        for x in std.num.max(edge, width - edge)..width { out[y * width + x] = spline(line[before(x, 2 * step)], line[before(x, step)], line[x], line[after(x, step, width)], line[after(x, 2 * step, width)]) }
+        if width > 4 * step {
+            let inner = width - 4 * step
+            spline_line(line[0..inner], line[step..step + inner], line[2 * step..2 * step + inner], line[3 * step..3 * step + inner], line[4 * step..4 * step + inner], mut out[y * width + 2 * step..y * width + 2 * step + inner])
+        }
+    }
+}
+
+priv fn spline_columns(plane: [f32], shape: Shape, step: u64, mut out: [f32]) {
+    let width = shape.width
+    for y in 0..shape.height {
+        let a = before(y, 2 * step) * width
+        let b = before(y, step) * width
+        let c = y * width
+        let d = after(y, step, shape.height) * width
+        let e = after(y, 2 * step, shape.height) * width
+        spline_line(plane[a..a + width], plane[b..b + width], plane[c..c + width], plane[d..d + width], plane[e..e + width], mut out[c..c + width])
+    }
+}
+
+priv fn spline_line(a: [f32], b: [f32], c: [f32], d: [f32], e: [f32], mut out: [f32]) {
+    for i in 0..out.len() { out[i] = (a[i] + e[i]) * 0.0625 + (b[i] + d[i]) * 0.25 + c[i] * 0.375 }
+}
+
+priv fn sum_line(a: [f32], b: [f32], c: [f32], d: [f32], e: [f32], mut out: [f32]) {
+    for i in 0..out.len() { out[i] = (a[i] + e[i]) + (b[i] + d[i]) + c[i] }
+}
+
+priv fn sum_rows(plane: [f32], shape: Shape, step: u64, mut out: [f32]) {
+    let width = shape.width
+    let edge = std.num.min(2 * step, width)
+    for y in 0..shape.height {
+        let line = plane[y * width..(y + 1) * width]
+        for x in 0..edge { out[y * width + x] = (line[before(x, 2 * step)] + line[after(x, 2 * step, width)]) + (line[before(x, step)] + line[after(x, step, width)]) + line[x] }
+        for x in std.num.max(edge, width - edge)..width { out[y * width + x] = (line[before(x, 2 * step)] + line[after(x, 2 * step, width)]) + (line[before(x, step)] + line[after(x, step, width)]) + line[x] }
+        if width > 4 * step {
+            let inner = width - 4 * step
+            sum_line(line[0..inner], line[step..step + inner], line[2 * step..2 * step + inner], line[3 * step..3 * step + inner], line[4 * step..4 * step + inner], mut out[y * width + 2 * step..y * width + 2 * step + inner])
+        }
+    }
+}
+
+priv fn sum_columns(plane: [f32], shape: Shape, step: u64, mut out: [f32]) {
+    let width = shape.width
+    for y in 0..shape.height {
+        let a = before(y, 2 * step) * width
+        let b = before(y, step) * width
+        let c = y * width
+        let d = after(y, step, shape.height) * width
+        let e = after(y, 2 * step, shape.height) * width
+        sum_line(plane[a..a + width], plane[b..b + width], plane[c..c + width], plane[d..d + width], plane[e..e + width], mut out[c..c + width])
+    }
+}
+
+pub fn details_of(plane: [f32], shape: Shape, balance: Balance, config: Config) -> Vec<Vec<f32>> {
+    let details: Vec<Vec<f32>> = []
+    let rows: Vec<f32> = Vec.filled(shape.pixels(), 0.0)
+    let fine = plane.to_vec()
+    for scale in 0..config.scales {
+        let coarse: Vec<f32> = Vec.filled(shape.pixels(), 0.0)
+        smooth_into(fine, shape, scale, balance, mut rows, mut coarse)
+        let detail: Vec<f32> = Vec.filled(shape.pixels(), 0.0)
+        difference_into(fine, coarse, mut detail)
+        details.push(detail)
+        fine = coarse
+    }
+    details
+}

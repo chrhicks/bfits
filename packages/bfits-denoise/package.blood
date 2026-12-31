@@ -1,0 +1,9 @@
+Package {
+    name: "bfits_denoise"
+    version: "1.3.1"
+    src: "src"
+    deps: [
+        Dep { name: "bfits_fits", source: .Path { path: "../bfits-fits" } },
+        Dep { name: "bfits_bg", source: .Path { path: "../bfits-bg" } },
+    ]
+}

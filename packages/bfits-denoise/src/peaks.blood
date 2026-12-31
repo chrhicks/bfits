@@ -1,0 +1,201 @@
+namespace bfits_denoise
+
+pub const PEAK_FINE: u64 = 1
+pub const PEAK_COARSE: u64 = 3
+const PEAK_NEIGHBOURS: u64 = 2
+pub const PEAK_REACH: u64 = 16
+
+@derive(Copy)
+pub struct Peak {
+    x: f64
+    y: f64
+    height: f64
+}
+
+priv fn peak_band(light: [f32], shape: Shape, balance: Balance) -> Vec<f32> {
+    let rows: Vec<f32> = Vec.filled(shape.pixels(), 0.0)
+    let fine = light.to_vec()
+    let kept: Vec<f32> = []
+    for scale in 0..PEAK_COARSE {
+        let coarse: Vec<f32> = Vec.filled(shape.pixels(), 0.0)
+        smooth_into(fine, shape, scale, balance, mut rows, mut coarse)
+        if scale + 1 == PEAK_FINE { kept = coarse.clone() }
+        fine = coarse
+    }
+    let band: Vec<f32> = Vec.filled(shape.pixels(), 0.0)
+    difference_into(kept, fine, mut band)
+    band
+}
+
+pub fn find_peaks(patch: Patch, balance: Balance, core: Area, sigma: f64, local: LocalNoise, config: Config) -> Vec<Peak> {
+    let peaks: Vec<Peak> = []
+    if !(sigma > 0.0) { return peaks }
+    let shape = Shape { width: patch.area.width, height: patch.area.height }
+    let band = peak_band(patch.planes[0], shape, balance)
+    let cut = (sigma * config.star_cut_noise * local.lowest()).to_f32()
+    let inset_x = (core.x - patch.area.x).to_u64()
+    let inset_y = (core.y - patch.area.y).to_u64()
+    for y in inset_y..inset_y + core.height {
+        for x in inset_x..inset_x + core.width {
+            let at = y * shape.width + x
+            if band[at] <= cut || !is_highest(band, shape.width, at) { continue }
+            if band[at].to_f64() <= sigma * config.star_cut_noise * local.at((patch.area.x + x.to_i64()).to_f64(), (patch.area.y + y.to_i64()).to_f64()) { continue }
+            let left = band[at - 1].to_f64()
+            let right = band[at + 1].to_f64()
+            let above = band[at - shape.width].to_f64()
+            let below = band[at + shape.width].to_f64()
+            let top = band[at].to_f64()
+            peaks.push(Peak {
+                x: (patch.area.x + x.to_i64()).to_f64() + vertex(left, top, right),
+                y: (patch.area.y + y.to_i64()).to_f64() + vertex(above, top, below),
+                height: top,
+            })
+        }
+    }
+    peaks
+}
+
+priv fn vertex(low: f64, middle: f64, high: f64) -> f64 {
+    let bend = low - 2.0 * middle + high
+    if bend >= 0.0 { return 0.0 }
+    std.f64.max(std.f64.min(0.5 * (low - high) / bend, 0.5), -0.5)
+}
+
+priv fn is_highest(band: [f32], width: u64, at: u64) -> bool {
+    let top = band[at]
+    for down in 0..=2 * PEAK_NEIGHBOURS {
+        for across in 0..=2 * PEAK_NEIGHBOURS {
+            let other = at + down * width + across - PEAK_NEIGHBOURS * width - PEAK_NEIGHBOURS
+            if other < at && band[other] >= top || other > at && band[other] > top { return false }
+        }
+    }
+    true
+}
+
+pub struct Profile {
+    step: f64
+    light: Vec<f64>
+    width: f64
+    stars: u64
+}
+
+pub fn Profile.at(profile: Profile, radius: f64) -> f64 {
+    let place = radius / profile.step
+    let below = place.floor().to_u64()
+    if below + 1 >= profile.light.len() { return 0.0 }
+    let share = place - below.to_f64()
+    profile.light[below] * (1.0 - share) + profile.light[below + 1] * share
+}
+
+pub fn distance(a: Peak, b: Peak) -> f64 { std.f64.hypot(a.x - b.x, a.y - b.y) }
+
+pub struct Neighbourhood {
+    side: f64
+    across: u64
+    down: u64
+    members: Vec<Vec<u64>>
+}
+
+pub fn neighbourhood_of(peaks: [Peak], frame: bfits_bg.Frame, side: f64) -> Neighbourhood {
+    let across = (frame.width.to_f64() / side).floor().to_u64() + 1
+    let down = (frame.height.to_f64() / side).floor().to_u64() + 1
+    let members: Vec<Vec<u64>> = Vec.from_fn(across * down) { _ => [] }
+    for i in 0..peaks.len() { members[cell_of(peaks[i].y, side, down) * across + cell_of(peaks[i].x, side, across)].push(i) }
+    Neighbourhood { side, across, down, members }
+}
+
+priv fn cell_of(at: f64, side: f64, count: u64) -> u64 { std.num.min((std.f64.max(at, 0.0) / side).floor().to_u64(), count - 1) }
+
+pub fn Neighbourhood.near(places: Neighbourhood, x: f64, y: f64, reach: f64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for down in cell_of(y - reach, places.side, places.down)..=cell_of(y + reach, places.side, places.down) {
+        for across in cell_of(x - reach, places.side, places.across)..=cell_of(x + reach, places.side, places.across) { found.append_copy(places.members[down * places.across + across]) }
+    }
+    found
+}
+
+pub fn measure_profile(file: [u8], frame: bfits_bg.Frame, peaks: [Peak], places: Neighbourhood, sigma: f64, config: Config, workers: u64) -> Profile needs { std.tasks.Tasks } {
+    let edge = (config.star_reach_pixels + 4).to_f64()
+    let good: Vec<Peak> = []
+    for i in 0..peaks.len() {
+        let peak = peaks[i]
+        if peak.height < config.shape_cut_noise * sigma || peak.height > config.shape_most_noise * sigma { continue }
+        if peak.x < edge || peak.y < edge || peak.x + edge > frame.width.to_f64() - 1.0 || peak.y + edge > frame.height.to_f64() - 1.0 { continue }
+        let is_alone = true
+        for other in places.near(peak.x, peak.y, config.shape_apart_pixels) {
+            if other != i && distance(peaks[other], peak) < config.shape_apart_pixels { is_alone = false }
+        }
+        if is_alone { good.push(peak) }
+    }
+    if good.len() < config.shape_stars_least { return default_profile(config) }
+    let picked: Vec<Peak> = []
+    let wanted = std.num.min(good.len(), config.shape_stars_most)
+    for i in 0..wanted { picked.push(good[i * good.len() / wanted]) }
+    let bins = (config.star_reach_pixels.to_f64() / config.shape_step_pixels).to_u64() + 1
+    let seen = std.tasks.for_n_bounded(picked.len(), workers) { i => star_rings(file, frame, picked[i], bins, config) }
+    let light: Vec<f64> = []
+    for bin in 0..bins {
+        let values: Vec<f32> = []
+        for one in seen { values.append_copy(one[bin]) }
+        light.push(quantile_f32(move values, 0.5))
+    }
+    settled(move light, picked.len(), config)
+}
+
+priv fn star_rings(file: [u8], frame: bfits_bg.Frame, peak: Peak, bins: u64, config: Config) -> Vec<Vec<f32>> {
+    let reach = config.star_reach_pixels + 2
+    let middle_x = peak.x.round().to_i64()
+    let middle_y = peak.y.round().to_i64()
+    let patch = load_patch(file, frame, Area { x: middle_x, y: middle_y, width: 1, height: 1 }.grown(reach))
+    let around: Vec<f32> = []
+    let rings: Vec<Vec<f32>> = Vec.from_fn(bins) { _ => [] }
+    if !patch.is_whole { return rings }
+    let radii: Vec<f64> = []
+    for y in 0..patch.area.height {
+        for x in 0..patch.area.width {
+            let radius = std.f64.hypot((patch.area.x + x.to_i64()).to_f64() - peak.x, (patch.area.y + y.to_i64()).to_f64() - peak.y)
+            radii.push(radius)
+            if radius >= config.star_reach_pixels.to_f64() { around.push(patch.planes[0][y * patch.area.width + x]) }
+        }
+    }
+    let sky = quantile_f32(move around, 0.5)
+    for i in 0..radii.len() {
+        let bin = (radii[i] / config.shape_step_pixels).round().to_u64()
+        if bin < bins { rings[bin].push(((patch.planes[0][i].to_f64() - sky) / peak.height).to_f32()) }
+    }
+    rings
+}
+
+priv fn settled(move light: Vec<f64>, stars: u64, config: Config) -> Profile {
+    let reach = config.star_reach_pixels.to_f64()
+    let width = 2.0 * reach
+    for i in 0..light.len() {
+        let radius = i.to_f64() * config.shape_step_pixels
+        let taper = std.f64.max(std.f64.min((reach - radius) / config.star_taper_pixels, 1.0), 0.0)
+        let above = if i == 0 { std.f64.max(light[0], 0.0) } else { light[i - 1] }
+        light[i] = std.f64.max(std.f64.min(light[i] * taper, above), 0.0)
+        if i > 0 && light[i] < light[0] / 2.0 && light[i - 1] >= light[0] / 2.0 {
+            width = 2.0 * config.shape_step_pixels * ((i - 1).to_f64() + (light[i - 1] - light[0] / 2.0) / (light[i - 1] - light[i]))
+        }
+    }
+    Profile { step: config.shape_step_pixels, light, width, stars }
+}
+
+priv fn default_profile(config: Config) -> Profile {
+    let spread = config.default_width_pixels / 2.354_820_045_030_949_3
+    let side = 4 * PEAK_REACH + 1
+    let shape = Shape { width: side, height: side }
+    let middle = 2 * PEAK_REACH
+    let stamp: Vec<f32> = Vec.from_fn(shape.pixels()) { i =>
+        let x = (i % side).to_f64() - middle.to_f64()
+        let y = (i / side).to_f64() - middle.to_f64()
+        std.f64.exp(-(x * x + y * y) / (2.0 * spread * spread)).to_f32()
+    }
+    let height = peak_band(stamp, shape, Balance { is_whole: true, smooth: [], energy: [] })[middle * side + middle].to_f64()
+    let light: Vec<f64> = []
+    for bin in 0..(config.star_reach_pixels.to_f64() / config.shape_step_pixels).to_u64() + 1 {
+        let radius = bin.to_f64() * config.shape_step_pixels
+        light.push(std.f64.exp(-radius * radius / (2.0 * spread * spread)) / height)
+    }
+    settled(move light, 0, config)
+}

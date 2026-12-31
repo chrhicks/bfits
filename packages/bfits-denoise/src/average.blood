@@ -1,0 +1,227 @@
+namespace bfits_denoise
+
+@derive(Copy)
+pub struct Shift {
+    x: i64
+    y: i64
+}
+
+pub fn half_shifts(reach: u64) -> Vec<Shift> {
+    let most = reach.to_i64()
+    let shifts: Vec<Shift> = []
+    for y in 0..=most {
+        for x in (if y == 0 { 1 } else { -most })..=most { shifts.push(Shift { x, y }) }
+    }
+    shifts
+}
+
+@derive(Copy)
+struct Window {
+    start: u64
+    across: u64
+    down: u64
+}
+
+struct Distances {
+    pairs: Vec<f32>
+    squares: Vec<f32>
+    rows: Vec<f32>
+    mean: Vec<f32>
+}
+
+priv fn Distances.sized(pixels: u64) -> Distances { Distances { pairs: Vec.filled(pixels, 1.0), squares: Vec.filled(pixels, 0.0), rows: Vec.filled(pixels, 0.0), mean: Vec.filled(pixels, 0.0) } }
+
+priv fn moved(at: u64, by: i64) -> u64 { (at.to_i64() + by).to_u64() }
+
+priv fn add_squares(first: [f32], second: [f32], mut out: [f32]) {
+    for i in 0..out.len() {
+        let gap = first[i] - second[i]
+        out[i] = out[i] + gap * gap
+    }
+}
+
+priv fn multiply_into(first: [f32], second: [f32], mut out: [f32]) {
+    for i in 0..out.len() { out[i] = first[i] * second[i] }
+}
+
+priv fn keep_pairs(pairs: [f32], mut out: [f32]) {
+    for i in 0..out.len() { out[i] = if pairs[i] > 0.0 { out[i] } else { 0.0 } }
+}
+
+priv fn five(a: [f32], b: [f32], c: [f32], d: [f32], e: [f32], mut out: [f32]) {
+    for i in 0..out.len() { out[i] = (a[i] + b[i]) + (c[i] + d[i]) + e[i] }
+}
+
+const PATCH_SIDE: u64 = 5
+pub const PATCH_REACH: u64 = 2
+
+priv fn box_sums(values: [f32], window: Window, mut rows: [f32], mut out: [f32]) {
+    let wide = window.across + PATCH_SIDE - 1
+    for y in 0..window.down + PATCH_SIDE - 1 {
+        let line = values[y * wide..(y + 1) * wide]
+        let count = window.across
+        five(line[0..count], line[1..1 + count], line[2..2 + count], line[3..3 + count], line[4..4 + count], mut rows[y * count..(y + 1) * count])
+    }
+    for y in 0..window.down {
+        let count = window.across
+        let at = y * count
+        five(rows[at..at + count], rows[at + count..at + 2 * count], rows[at + 2 * count..at + 3 * count], rows[at + 3 * count..at + 4 * count], rows[at + 4 * count..at + 5 * count], mut out[at..at + count])
+    }
+}
+
+priv fn measure(planes: [Vec<f32>], valid: [f32], is_whole: bool, stride: u64, window: Window, shift: i64, mut found: Distances) {
+    let wide = window.across + PATCH_SIDE - 1
+    let share = (1.0 / planes.len().to_f64()).to_f32()
+    for y in 0..window.down + PATCH_SIDE - 1 {
+        let at = window.start + y * stride - PATCH_REACH * stride - PATCH_REACH
+        let other = moved(at, shift)
+        let line = found.squares.slice_mut(y * wide, (y + 1) * wide)
+        std.slice.fill(mut line, 0.0)
+        for plane in planes { add_squares(plane[at..at + wide], plane[other..other + wide], mut line) }
+        if !is_whole {
+            let pairs = found.pairs.slice_mut(y * wide, (y + 1) * wide)
+            multiply_into(valid[at..at + wide], valid[other..other + wide], mut pairs)
+            keep_pairs(pairs, mut line)
+        }
+    }
+    box_sums(found.squares, window, mut found.rows, mut found.mean)
+    let pixels = window.across * window.down
+    if is_whole {
+        let each = share / 25.0
+        for i in 0..pixels { found.mean[i] = found.mean[i] * each }
+    } else {
+        box_sums(found.pairs, window, mut found.rows, mut found.squares)
+        for i in 0..pixels { found.mean[i] = if found.squares[i] > 0.0 { found.mean[i] * (share / found.squares[i]) } else { std.f32.INFINITY } }
+    }
+}
+
+priv fn to_weights(per_limit: f32, calm: [f32], mut distances: [f32]) {
+    for i in 0..distances.len() {
+        let left = 2.0 - distances[i] * (per_limit * (calm[i] * calm[i]))
+        let some = if left > 0.0 { left } else { 0.0 }
+        let kept = if some < 1.0 { some } else { 1.0 }
+        distances[i] = kept * kept
+    }
+}
+
+priv fn add_weighted(weights: [f32], values: [f32], mut out: [f32]) {
+    for i in 0..out.len() { out[i] = out[i] + weights[i] * values[i] }
+}
+
+priv fn add_plain(weights: [f32], mut out: [f32]) {
+    for i in 0..out.len() { out[i] = out[i] + weights[i] }
+}
+
+pub fn average_into(planes: [Vec<f32>], shares: [f32], calm: [f32], valid: [f32], is_whole: bool, shape: Shape, alike: [f64], config: Config, mut out: Vec<Vec<f32>>) {
+    let lent: Vec<Vec<f32>> = []
+    if !shares.is_empty() { for plane in planes { lent.push(shared_out(plane, shares)) } }
+    let margin = config.average_reach()
+    let side = config.average_block_pixels
+    let shifts = half_shifts(config.search_reach_pixels)
+    let most = side + config.search_reach_pixels + PATCH_SIDE
+    let found = Distances.sized(most * most)
+    let sums: Vec<Vec<f32>> = []
+    for _ in planes { sums.push(Vec.filled(side * side, 0.0)) }
+    let total: Vec<f32> = Vec.filled(side * side, 0.0)
+    let top = margin
+    while top < shape.height - margin {
+        let left = margin
+        while left < shape.width - margin {
+            let block = Shape { width: std.num.min(side, shape.width - margin - left), height: std.num.min(side, shape.height - margin - top) }
+            average_block(planes, lent, shares, calm, valid, is_whole, shape, top * shape.width + left, block, shifts, alike, mut found, mut sums, mut total, mut out)
+            left += side
+        }
+        top += side
+    }
+}
+
+priv fn shared_out(plane: [f32], shares: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(plane.len(), 0.0)
+    multiply_into(plane, shares, mut out)
+    out
+}
+
+priv fn average_block(planes: [Vec<f32>], lent: [Vec<f32>], shares: [f32], calm: [f32], valid: [f32], is_whole: bool, shape: Shape, origin: u64, block: Shape, shifts: [Shift], alike: [f64], mut found: Distances, mut sums: Vec<Vec<f32>>, mut total: Vec<f32>, mut out: Vec<Vec<f32>>) {
+    let stride = shape.width
+    let count = block.width
+    for y in 0..block.height {
+        let at = origin + y * stride
+        std.slice.fill(mut total[y * count..(y + 1) * count], 1.0)
+        for plane in 0..planes.len() { let _ = std.slice.copy_from(mut sums[plane][y * count..(y + 1) * count], planes[plane][at..at + count]) }
+    }
+    for index in 0..shifts.len() {
+        let shift = shifts[index]
+        let offset = shift.y * stride.to_i64() + shift.x
+        let right = std.num.max(shift.x, 0).to_u64()
+        let window = Window { start: moved(origin, -shift.y * stride.to_i64()) - right, across: count + shift.x.abs().to_u64(), down: block.height + shift.y.to_u64() }
+        measure(planes, valid, is_whole, stride, window, offset, mut found)
+        let per_limit = (1.0 / alike[index]).to_f32()
+        for y in 0..window.down { to_weights(per_limit, calm[window.start + y * stride..window.start + y * stride + window.across], mut found.mean[y * window.across..(y + 1) * window.across]) }
+        if !is_whole { drop_broken(valid, stride, window, offset, mut found.mean) }
+        for y in 0..block.height {
+            let at = origin + y * stride
+            let ahead = moved(at, offset)
+            let behind = moved(at, -offset)
+            let own = (y + shift.y.to_u64()) * window.across + right
+            let other = y * window.across + moved(right, -shift.x)
+            let toward = found.mean.view_of()[own..own + count]
+            let back = found.mean.view_of()[other..other + count]
+            for plane in 0..planes.len() {
+                let source: [f32] = if lent.is_empty() { planes[plane] } else { lent[plane] }
+                add_weighted(toward, source[ahead..ahead + count], mut sums[plane][y * count..(y + 1) * count])
+                add_weighted(back, source[behind..behind + count], mut sums[plane][y * count..(y + 1) * count])
+            }
+            if shares.is_empty() {
+                add_plain(toward, mut total[y * count..(y + 1) * count])
+                add_plain(back, mut total[y * count..(y + 1) * count])
+            } else {
+                add_weighted(toward, shares[ahead..ahead + count], mut total[y * count..(y + 1) * count])
+                add_weighted(back, shares[behind..behind + count], mut total[y * count..(y + 1) * count])
+            }
+        }
+    }
+    for y in 0..block.height {
+        let at = origin + y * stride
+        for plane in 0..planes.len() { divide_into(sums[plane].view_of()[y * count..(y + 1) * count], total.view_of()[y * count..(y + 1) * count], mut out[plane][at..at + count]) }
+    }
+}
+
+priv fn drop_broken(valid: [f32], stride: u64, window: Window, offset: i64, mut weights: Vec<f32>) {
+    for y in 0..window.down {
+        let at = window.start + y * stride
+        let other = moved(at, offset)
+        for x in 0..window.across {
+            if valid[at + x] == 0.0 || valid[other + x] == 0.0 { weights[y * window.across + x] = 0.0 }
+        }
+    }
+}
+
+priv fn divide_into(sums: [f32], total: [f32], mut out: [f32]) {
+    for i in 0..out.len() { out[i] = sums[i] / total[i] }
+}
+
+pub fn alike_limits(noises: [PlaneNoise], config: Config, workers: u64) -> Vec<f64> needs { std.tasks.Tasks } {
+    let margin = config.average_reach()
+    let side = config.practice_block_pixels + 2 * margin
+    let shape = Shape { width: side, height: side }
+    let planes: Vec<Vec<f32>> = []
+    for plane in 0..noises.len() {
+        if !(noises[plane].pixel > 0.0) { continue }
+        let noise = practice_noise(shape, noises[plane].blur, config.practice_seed + noises.len() + plane)
+        let size = response_of(noises[plane].blur, 1).pixel
+        for i in 0..noise.len() { noise[i] = (noise[i].to_f64() / size).to_f32() }
+        planes.push(noise)
+    }
+    let shifts = half_shifts(config.search_reach_pixels)
+    let factor = if config.method is .RawNlm { config.raw_alike_factor } else { config.alike_factor }
+    if planes.is_empty() { return Vec.filled(shifts.len(), factor) }
+    std.tasks.for_n_bounded(shifts.len(), workers) { index =>
+        let shift = shifts[index]
+        let window = Window { start: margin * side + margin, across: config.practice_block_pixels, down: config.practice_block_pixels }
+        let found = Distances.sized((window.across + PATCH_SIDE) * (window.down + PATCH_SIDE))
+        measure(planes, [], true, side, window, shift.y * side.to_i64() + shift.x, mut found)
+        found.mean.truncate(window.across * window.down)
+        let mean = std.mem.replace(mut found.mean, [])
+        quantile_f32(move mean, config.alike_quantile) * factor
+    }
+}

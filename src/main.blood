@@ -16,6 +16,8 @@ pub enum App {
     Livestack { args: Livestack },
     /// Flatten the sky background of a finished stack.
     Background { args: bfits_bg.Background },
+    @cli.Command(help: "Lower the noise of a finished stack and keep its stars.")
+    Denoise { args: bfits_denoise.Denoise },
     /// Find where on the sky a picture points, from its stars alone.
     Solve { args: bfits_solve.Solve },
     /// Give a colour stack true colours, from the Gaia spectra of its own stars.
@@ -359,6 +361,7 @@ pub fn run(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env
                 .Run(args) => bfits.livestack.run(args)?,
             },
             .Background(args) => bfits_bg.run_background(args),
+            .Denoise(args) => bfits_denoise.run_denoise(args),
             .Solve(args) => bfits_solve.run_solve(args),
             .Spcc(args) => bfits_spcc.run_spcc(args),
             .Catalog(args) => bfits_catalog.run_catalog(args),

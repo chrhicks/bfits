@@ -1,0 +1,93 @@
+namespace bfits_denoise
+
+@derive(Copy)
+pub struct Tally {
+    negative: u64 = 0
+    kept_as_is: u64 = 0
+    replaced: u64 = 0
+}
+
+pub fn Tally.plus(a: Tally, b: Tally) -> Tally { Tally { negative: a.negative + b.negative, kept_as_is: a.kept_as_is + b.kept_as_is, replaced: a.replaced + b.replaced } }
+
+struct Band {
+    bytes: Vec<u8>
+    tally: Tally
+}
+
+pub struct Renderer {
+    bands: Vec<Band>
+    first: u64
+    total: u64
+    tally: Tally
+}
+
+pub fn Renderer.new(frame: bfits_bg.Frame, config: Config, workers: u64) -> Renderer {
+    let total = bfits_bg.band_count(frame.height, config.band_rows) * frame.planes
+    let bands: Vec<Band> = []
+    for _ in 0..std.num.min(workers, total) { bands.push(Band { bytes: [], tally: Tally {} }) }
+    Renderer { bands, first: 0, total, tally: Tally {} }
+}
+
+pub fn Renderer.advance(mut renderer: Renderer, file: [u8], frame: bfits_bg.Frame, change: Change, amount: f64, config: Config) -> bool needs { std.tasks.Tasks } {
+    let first = renderer.first
+    let ready = std.num.min(renderer.bands.len(), renderer.total - first)
+    if ready == 0 { return false }
+    let per_plane = renderer.total / frame.planes
+    renderer.bands.truncate(ready)
+    std.tasks.par_for_chunks_mut(mut renderer.bands, 1) { index, mut chunk => fill_band(file, frame, change, amount, config, (first + index) / per_plane, (first + index) % per_plane, mut chunk[0]) }
+    for band in renderer.bands { renderer.tally = renderer.tally.plus(band.tally) }
+    renderer.first += ready
+    true
+}
+
+priv fn fill_band(file: [u8], frame: bfits_bg.Frame, change: Change, amount: f64, config: Config, channel: u64, band: u64, mut out: Band) {
+    let first_row = band * config.band_rows
+    let rows = bfits_bg.rows_in_band(frame.height, config.band_rows, band)
+    let row_bytes = frame.width * bfits_bg.SAMPLE_BYTES
+    out.bytes.resize_u8(rows * row_bytes, 0)
+    out.tally = Tally {}
+    let shares = channel_shares(frame.planes, channel)
+    let grid = change.grid
+    let blank: Vec<f32> = Vec.filled(grid.side, 0.0)
+    for row in 0..rows {
+        let y = first_row + row
+        let at = frame.row_at(channel, y)
+        for column in 0..grid.across {
+            let tile = change.tiles[y / grid.side * grid.across + column]
+            let from = y % grid.side * tile.area.width
+            let to = from + tile.area.width
+            let left = column * grid.side * bfits_bg.SAMPLE_BYTES
+            let bytes = tile.area.width * bfits_bg.SAMPLE_BYTES
+            let light = tile.change[0].view_of()[from..to]
+            let blueness = if frame.planes == 1 { blank.view_of()[0..tile.area.width] } else { tile.change[1].view_of()[from..to] }
+            let greenness = if frame.planes == 1 { blank.view_of()[0..tile.area.width] } else { tile.change[2].view_of()[from..to] }
+            out.tally = out.tally.plus(change_run(file[at + left..at + left + bytes], light, blueness, greenness, shares, amount, mut out.bytes[row * row_bytes + left..row * row_bytes + left + bytes]))
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn change_run(source: [u8], light: [f32], blueness: [f32], greenness: [f32], shares: [f64; 3], amount: f64, mut target: [u8]) -> Tally {
+    let negative: u32 = 0
+    let kept: u32 = 0
+    let replaced: u32 = 0
+    let of_light = shares[0].to_f32()
+    let of_blueness = shares[1].to_f32()
+    let of_greenness = shares[2].to_f32()
+    for i in 0..light.len() {
+        let raw = source[i * 4].to_u32() << 24 | source[i * 4 + 1].to_u32() << 16 | source[i * 4 + 2].to_u32() << 8 | source[i * 4 + 3].to_u32()
+        let is_broken = raw & std.f32.INF == std.f32.INF
+        let full = light[i] * of_light + blueness[i] * of_blueness + greenness[i] * of_greenness
+        let wanted = (std.f32.from_bits(raw).to_f64() + amount * full.to_f64()).to_f32()
+        let is_over = !is_broken && wanted.to_bits() & std.f32.INF == std.f32.INF
+        let bits = if is_broken { 0u32 } else if is_over || full == 0.0 { raw } else { wanted.to_bits() }
+        negative += if std.f32.from_bits(bits) < 0.0 { 1u32 } else { 0u32 }
+        kept += if is_over { 1u32 } else { 0u32 }
+        replaced += if is_broken { 1u32 } else { 0u32 }
+        target[i * 4] = (bits >> 24).to_u8()
+        target[i * 4 + 1] = (bits >> 16).to_u8()
+        target[i * 4 + 2] = (bits >> 8).to_u8()
+        target[i * 4 + 3] = bits.to_u8()
+    }
+    Tally { negative: negative.to_u64(), kept_as_is: kept.to_u64(), replaced: replaced.to_u64() }
+}

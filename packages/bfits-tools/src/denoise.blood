@@ -1,0 +1,8 @@
+namespace bfits_tools.denoise
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    try {
+        let options = cli.parse<bfits_denoise.Denoise>(std.os.args())?
+        provide { std.tasks.PoolTasks } { bfits_denoise.run_denoise(options) }
+    } catch { u => cli.report(u) }
+}

@@ -2,7 +2,7 @@
 
 Astrophotography FITS processing in [Blood](https://github.com/anomalyco/blood):
 frame measurement, stretched previews, calibrated deep-sky stacking, full-resolution
-incremental live stacking, sky background extraction, plate solving,
+incremental live stacking, sky background extraction, noise reduction, plate solving,
 spectrophotometric colour calibration, and the Gaia star catalogue it uses, in one
 native binary.
 No daemon, no temporary FITS files, and no other programs: `bfits` starts none and
@@ -265,6 +265,23 @@ bfits background stack.fit --mode uneven --out flat.fit --overwrite \
 - `-o`, `--out`, and `--output` all name the destination FITS path. Existing outputs are refused unless `--overwrite` is passed; the input file is never overwritten, not even with `--overwrite`.
 - A complete sky position is copied to the result, with its TAN-SIP or TPV (`PVi_j`) distortion terms. One that is incomplete is left out as a whole, with a note.
 
+### `denoise`
+
+Lower the noise of a finished, linear 32-bit float FITS stack (1 or 3 planes)
+and keep the light of its stars:
+
+```sh
+bfits denoise stack.fit --amount 0.4 --out quiet.fit
+bfits denoise stack.fit --amount 0.4 --out quiet.fit --overwrite --json report.json
+```
+
+- `--amount` is the share of the found noise to take away, from 0 to 1. Every change grows in step with it. At `0` the pixels stay bit for bit as they were.
+- `--method starlet-nlm` (default) shrinks starlet details that are no stronger than noise, then averages patches that look alike. `starlet` leaves out the averaging and is faster; `raw-nlm` only averages.
+- `--stars light` (default) takes the correction back where a found star is brighter than the noise. `disc` leaves a soft disc around every star alone, `refund` pays back the light a star lost, and `none` does nothing for stars.
+- The noise is measured in the picture itself, in dark sky away from stars, and followed across the frame, so bright nebulae and unevenly covered edges get their own level. With too little empty sky the run ends with exit code `3` and writes no file.
+- Samples that are exactly `0`, `NaN` or infinite in any colour count as missing. They stay out of every neighbour's average; `0` stays `0`, and `NaN` and infinite samples become `0`.
+- Run it on linear data, after `background` and `spcc` and before any stretch.
+
 ### `solve`
 
 Find where on the sky a picture points, from its stars alone. Works on raw 16-bit
@@ -360,6 +377,7 @@ float RGB stacks:
 | `livestack serve` (1 incoming frame, full `6248 × 4176`) | 217 ms | 547 MiB | 0 | Add + overview + crop; 2.4 ms 512² 1:1 crop |
 | `livestack serve` (1 incoming frame, `--accumulate-bin 4`) | 109 ms | 133 MiB | 0 | — |
 | `background` (`gradient` / `uneven`, 313 MB float32 RGB) | 0.77–0.92 s | 328 MiB | 0 | Streaming atomic output |
+| `denoise` (313 MB float32 RGB) | 5.4 s | 984 MiB | 0 | `--method starlet`: 4.7 s, 925 MiB. More than 8 threads is slower |
 | `solve` (1 raw frame, hinted TAN-SIP / TAN) | 39 / 34 ms | 94 MiB | 0 | 51/51 solved; 0.25 px corner error |
 | `solve` (313 MB float32 RGB stack, blind) | 107 ms | 350 MiB | 0 | 0.25–0.35″ RMS; 204 ms with `--out` |
 | `spcc` (313 MB float32 RGB stack, spectra in the cache) | 0.8 s | 326 MiB | 0 | 1,219 stars on M 33; 4.7 s with one thread. The first run of a field also downloads 2–3 MB |
@@ -378,7 +396,7 @@ Every command reads plain FITS files, multi-extension files (MEF), and packed
 
 ### Header cards
 
-`stack`, `livestack`, `background`, `solve` and `spcc` copy the header cards of
+`stack`, `livestack`, `background`, `denoise`, `solve` and `spcc` copy the header cards of
 their input as they are, also date, observer, site, `HISTORY` and `COMMENT`. For
 `stack` and `livestack` that is the reference light. Leave out what you don't want
 to share:
@@ -397,15 +415,15 @@ bfits stack lights/ --out stack.fit \
 - **Frame inputs:** 16-bit unsigned integer FITS (`BITPIX=16`, `BZERO=32768`) with `RGGB`, `BGGR`, `GRBG`, or `GBRG` Bayer pattern (or mono without `BAYERPAT`, plus `COLORTYP` and lowercase `BAYERPAT` aliases), up to 2³² − 1 pixels. 32-bit float lights (`BITPIX=-32`, one plane) are read from 0 to 1 or in camera counts: levels are reported in the frame's own unit, and `NaN` or infinite pixels are left out. The lights of one stack need one pixel format. Signed data (no `BZERO`) is read too when every pixel is 0 or above. Common header aliases (`EXPOSURE`, `PIXSIZE1`, `ISO`, `DARKFLAT`, `Flat Dark`, `MASTER DARK`/`FLAT`/`BIAS`) and pre-built 32-bit float master calibration frames are supported.
 - **Refused pixels:** `analyze`, `preview`, `batch`, `stack` and `livestack` work on levels from 0 to 65535. A frame with signed pixels below zero, a `BLANK` card or any other `BZERO` is refused with exit code `2`, never clipped. Among good lights, `stack` and `livestack` leave such a frame out and give the reason in the report (`negative-pixels`, `blank-pixels`); a refused dark or flat that the stack needs stops the run.
 - **Row order:** a file without `ROWORDER` is read as `BOTTOM-UP`, the FITS 4.0 convention, by every command. `ROWORDER='TOP-DOWN'` puts the first stored row at the top. The Bayer pattern always starts at the first stored row. Darks and flats need the same row order as the lights.
-- **Stack output & `background` I/O:** 32-bit float FITS (`BITPIX=-32`, `NAXIS=3` RGB or `NAXIS=2` mono for monochrome stacks and `background`), `ROWORDER='TOP-DOWN'`, finite values only (no `NaN` or `Inf`).
+- **Stack output, `background` and `denoise` I/O:** 32-bit float FITS (`BITPIX=-32`, `NAXIS=3` RGB or `NAXIS=2` mono for monochrome stacks, `background` and `denoise`), `ROWORDER='TOP-DOWN'`, finite values only (no `NaN` or `Inf`).
 - **`solve` input:** `NAXIS=2` or `3`, 16-bit integer (signed or unsigned, any `BZERO`/`BSCALE`, `BLANK`) or 32-bit float FITS, 1 or 3 planes.
 - **`spcc` input:** 32-bit float FITS with 3 planes and a TAN, TAN-SIP, or TPV position.
 - **Path safety:** every command canonicalizes paths and refuses to overwrite input frames, also through links, or to write two outputs to one file. Any other name beside an input is free. Output files are written atomically via temporary sibling files and renamed on completion.
-- **Determinism:** `analyze`, `stack`, `livestack`, `background`, `solve`, and `spcc` produce byte-identical outputs across `--threads` counts (`1`, `4`, `8`).
+- **Determinism:** `analyze`, `stack`, `livestack`, `background`, `denoise`, `solve`, and `spcc` produce byte-identical outputs across `--threads` counts (`1`, `4`, `8`).
 
 ## Workspace
 
-The repository is a nine-package Blood workspace (`workspace.blood`) with no
+The repository is a ten-package Blood workspace (`workspace.blood`) with no
 dependencies beyond Blood's standard library, its `image`, `http` and `tls.awslc`
 packages (the last one links AWS-LC) and on Linux `mallopt` from glibc, which keeps
 `stack` within `--max-mem`. No command needs another program:
@@ -414,11 +432,12 @@ packages (the last one links AWS-LC) and on Linux `mallopt` from glibc, which ke
 - `packages/bfits-core/` — `bfits_core`, the arithmetic behind those commands on byte buffers: star measurement, calibration, registration, warping, Winsorized clipping, live accumulation and rendering. It opens no files and has no CLI or network dependency.
 - `packages/bfits-fits/` — `bfits_fits` FITS container library (multi-extension files, tile decompression, row reads, overscan trimming), used by every package that reads pictures.
 - `packages/bfits-bg/` — standalone `bfits_bg` library wired into `bfits background` (`bfits_bg.run_background`), usable independently inside any Blood workspace.
+- `packages/bfits-denoise/` — standalone `bfits_denoise` noise reduction, wired into `bfits denoise` (`bfits_denoise.run_denoise`).
 - `packages/bfits-solve/` — standalone `bfits_solve` plate solver, wired into `bfits solve` (`bfits_solve.run_solve`).
 - `packages/bfits-spcc/` — standalone `bfits_spcc` colour calibration, wired into `bfits spcc` (`bfits_spcc.run_spcc`).
 - `packages/bfits-catalog/` — standalone `bfits_catalog` star catalogue builder and checker, wired into `bfits catalog` (`bfits_catalog.run_catalog`).
 - `packages/bfits-wasm/` — `bfits_wasm`, the same arithmetic as WebAssembly modules that work on byte buffers (see below).
-- `packages/bfits-tools/` — `bfits_bg`, `bfits_solve`, `bfits_spcc` and `bfits_catalog` as programs of their own, such as `blood build --release bfits_tools.solve.main -o bfits-solve`.
+- `packages/bfits-tools/` — `bfits_bg`, `bfits_denoise`, `bfits_solve`, `bfits_spcc` and `bfits_catalog` as programs of their own, such as `blood build --release bfits_tools.solve.main -o bfits-solve`.
 
 ### WebAssembly
 

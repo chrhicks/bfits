@@ -1,0 +1,191 @@
+namespace bfits_denoise
+
+pub struct StarMap {
+    peaks: Vec<Peak>
+    places: Neighbourhood
+    profile: Profile
+}
+
+pub fn find_stars(file: [u8], frame: bfits_bg.Frame, noise: NoiseModel, config: Config, workers: u64) -> Option<StarMap> needs { std.tasks.Tasks } {
+    if config.star_care is .None { return .None }
+    let grid = grid_of(frame, config.tile_pixels)
+    let found = std.tasks.for_n_bounded(grid.count(), workers) { index => stars_in(file, frame, grid.area(index), noise, config) }
+    let peaks: Vec<Peak> = []
+    for one in found { peaks.append_copy(one) }
+    if peaks.is_empty() { return .None }
+    peaks.sort_by { a, b => if a.y == b.y { a.x.cmp(b.x) } else { a.y.cmp(b.y) } }
+    let places = neighbourhood_of(peaks, frame, 2.0 * config.star_reach_pixels.to_f64())
+    let profile = measure_profile(file, frame, peaks, places, noise.peak_band, config, workers)
+    .Some(StarMap { peaks, places, profile })
+}
+
+priv fn stars_in(file: [u8], frame: bfits_bg.Frame, core: Area, noise: NoiseModel, config: Config) -> Vec<Peak> {
+    let patch = load_patch(file, frame, core.grown(PEAK_REACH))
+    let shape = Shape { width: patch.area.width, height: patch.area.height }
+    find_peaks(patch, balance_of(patch.valid, patch.is_whole, shape, Config { scales: PEAK_COARSE, ..config.clone() }), core, noise.peak_band, noise.local, config)
+}
+
+pub fn refund_stars(mut change: Change, frame: bfits_bg.Frame, stars: StarMap, config: Config, workers: u64) needs { std.tasks.Tasks } {
+    let owed = owed_light(change, frame, stars.peaks, stars.places, stars.profile, config, workers)
+    std.tasks.par_for_chunks_mut(mut change.tiles, 1) { _, mut group =>
+        for tile in mut group { pay_back(mut tile, stars.peaks, stars.places, owed, stars.profile, config) }
+    }
+}
+
+pub fn keep_shares(area: Area, stars: StarMap, sigma: f64, calm: [f32], config: Config) -> Vec<f32> {
+    let reach = config.star_reach_pixels.to_f64()
+    let light: Vec<f32> = Vec.filled(area.pixels(), 0.0)
+    let is_disc = config.star_care is .Disc
+    let core = config.disc_core_widths * stars.profile.width
+    let edge = config.disc_edge_widths * stars.profile.width
+    let per_noise = 1.0 / (sigma * config.light_even_noise)
+    for i in stars_over(area, stars.peaks, stars.places, reach) {
+        let peak = stars.peaks[i]
+        let rows = span_of(peak.y, reach, area.y, area.height)
+        let columns = span_of(peak.x, reach, area.x, area.width)
+        for y in rows.from..rows.to {
+            for x in columns.from..columns.to {
+                let radius = std.f64.hypot((area.x + x.to_i64()).to_f64() - peak.x, (area.y + y.to_i64()).to_f64() - peak.y)
+                let at = y * area.width + x
+                if is_disc {
+                    let near = std.f64.max(std.f64.min((edge - radius) / (edge - core), 1.0), 0.0)
+                    light[at] = std.f32.max(light[at], (near * near * (3.0 - 2.0 * near)).to_f32())
+                } else { light[at] = light[at] + (peak.height * stars.profile.at(radius) * per_noise).to_f32() }
+            }
+        }
+    }
+    if is_disc { open_disc(mut light) } else { open_light(calm, mut light) }
+    light
+}
+
+priv fn open_disc(mut light: [f32]) {
+    for i in 0..light.len() { light[i] = 1.0 - light[i] }
+}
+
+priv fn open_light(calm: [f32], mut light: [f32]) {
+    for i in 0..light.len() {
+        let seen = light[i] * calm[i]
+        light[i] = 1.0 / (1.0 + seen * seen)
+    }
+}
+
+pub fn scale_change(shares: [f32], mut change: [f32]) {
+    for i in 0..change.len() { change[i] = change[i] * shares[i] }
+}
+
+priv fn stars_over(area: Area, peaks: [Peak], places: Neighbourhood, reach: f64) -> Vec<u64> {
+    let half_width = area.width.to_f64() / 2.0
+    let half_height = area.height.to_f64() / 2.0
+    let middle_x = area.x.to_f64() + half_width
+    let middle_y = area.y.to_f64() + half_height
+    let found = places.near(middle_x, middle_y, std.f64.max(half_width, half_height) + reach)
+    std.slice.sort_u64(mut found)
+    found.retain { i => (peaks[i].x - middle_x).abs() <= half_width + reach && (peaks[i].y - middle_y).abs() <= half_height + reach }
+    found
+}
+
+@derive(Copy)
+struct Span {
+    from: u64
+    to: u64
+}
+
+priv fn span_of(middle: f64, reach: f64, start: i64, count: u64) -> Span {
+    let first = (middle - reach).ceil().to_i64() - start
+    let last = (middle + reach).floor().to_i64() - start + 1
+    let limit = count.to_i64()
+    let from = std.num.min(std.num.max(first, 0), limit)
+    Span { from: from.to_u64(), to: std.num.max(std.num.min(last, limit), from).to_u64() }
+}
+
+priv fn pay_back(mut tile: Tile, peaks: [Peak], places: Neighbourhood, owed: [Vec<f64>], profile: Profile, config: Config) {
+    let reach = config.star_reach_pixels.to_f64()
+    let area = tile.area
+    for i in stars_over(area, peaks, places, reach) {
+        let peak = peaks[i]
+        let rows = span_of(peak.y, reach, area.y, area.height)
+        let columns = span_of(peak.x, reach, area.x, area.width)
+        for y in rows.from..rows.to {
+            for x in columns.from..columns.to {
+                let light = profile.at(std.f64.hypot((area.x + x.to_i64()).to_f64() - peak.x, (area.y + y.to_i64()).to_f64() - peak.y))
+                let at = y * area.width + x
+                if tile.change.all({ values => values[at] == 0.0 }) { continue }
+                for plane in 0..tile.change.len() { tile.change[plane][at] = tile.change[plane][at] + (owed[plane][i] * light).to_f32() }
+            }
+        }
+    }
+}
+
+priv fn overlap_table(profile: Profile, reach: u64, mean: f64) -> Vec<f64> {
+    let side = 2 * reach + 1
+    let table: Vec<f64> = []
+    for apart in 0..=2 * reach {
+        let sum: f64 = 0.0
+        for y in 0..side {
+            for x in 0..side {
+                let dx = x.to_f64() - reach.to_f64()
+                let dy = y.to_f64() - reach.to_f64()
+                let own = std.f64.hypot(dx, dy)
+                if own > reach.to_f64() { continue }
+                sum += (profile.at(own) - mean) * profile.at(std.f64.hypot(dx - apart.to_f64(), dy))
+            }
+        }
+        table.push(sum)
+    }
+    table
+}
+
+priv fn owed_light(change: Change, frame: bfits_bg.Frame, peaks: [Peak], places: Neighbourhood, profile: Profile, config: Config, workers: u64) -> Vec<Vec<f64>> needs { std.tasks.Tasks } {
+    let reach = config.star_reach_pixels
+    let sum: f64 = 0.0
+    let count: f64 = 0.0
+    for y in 0..=2 * reach {
+        for x in 0..=2 * reach {
+            let radius = std.f64.hypot(x.to_f64() - reach.to_f64(), y.to_f64() - reach.to_f64())
+            if radius <= reach.to_f64() {
+                sum += profile.at(radius)
+                count += 1.0
+            }
+        }
+    }
+    let mean = sum / count
+    let overlaps = Profile { step: 1.0, light: overlap_table(profile, reach, mean), width: 0.0, stars: 0 }
+    let owed: Vec<Vec<f64>> = []
+    for plane in 0..frame.planes {
+        let pieces = peaks.len() / 256 + 1
+        let taken: Vec<f64> = []
+        let found = std.tasks.for_n_bounded(pieces, workers) { index => taken_light(change, frame, plane, peaks[peaks.len() * index / pieces..peaks.len() * (index + 1) / pieces], profile, mean, config) }
+        for piece in found { taken.append_copy(piece) }
+        let share: Vec<f64> = Vec.filled(peaks.len(), 0.0)
+        for _ in 0..config.refund_sweeps {
+            let next = share.clone()
+            for i in 0..peaks.len() {
+                let left = taken[i]
+                for other in places.near(peaks[i].x, peaks[i].y, 2.0 * reach.to_f64()) { left -= share[other] * overlaps.at(distance(peaks[i], peaks[other])) }
+                let wanted = share[i] + config.refund_damping * left / overlaps.light[0]
+                next[i] = std.f64.max(std.f64.min(wanted, peaks[i].height), if plane == 0 { 0.0 } else { -peaks[i].height })
+            }
+            share = next
+        }
+        owed.push(share)
+    }
+    owed
+}
+
+priv fn taken_light(change: Change, frame: bfits_bg.Frame, plane: u64, peaks: [Peak], profile: Profile, mean: f64, config: Config) -> Vec<f64> {
+    let reach = config.star_reach_pixels.to_f64()
+    let taken: Vec<f64> = []
+    for peak in peaks {
+        let sum: f64 = 0.0
+        let rows = span_of(peak.y, reach, 0, frame.height)
+        let columns = span_of(peak.x, reach, 0, frame.width)
+        for y in rows.from..rows.to {
+            for x in columns.from..columns.to {
+                let radius = std.f64.hypot(x.to_f64() - peak.x, y.to_f64() - peak.y)
+                if radius <= reach { sum -= change.at(plane, x, y).to_f64() * (profile.at(radius) - mean) }
+            }
+        }
+        taken.push(sum)
+    }
+    taken
+}

@@ -1,0 +1,115 @@
+namespace bfits_denoise
+
+@derive(Copy, Eq, cli.Value)
+pub enum Method {
+    Starlet
+    RawNlm
+    StarletNlm
+}
+
+pub fn Method.name(method: Method) -> str {
+    match method {
+        .Starlet => "starlet",
+        .RawNlm => "raw-nlm",
+        .StarletNlm => "starlet-nlm",
+    }
+}
+
+@derive(Copy, Eq, cli.Value)
+pub enum StarCare {
+    None
+    Disc
+    Light
+    Refund
+}
+
+pub fn StarCare.name(care: StarCare) -> str {
+    match care {
+        .None => "none",
+        .Disc => "disc",
+        .Light => "light",
+        .Refund => "refund",
+    }
+}
+
+pub struct Config {
+    method: Method = Method.StarletNlm
+    star_care: StarCare = StarCare.Light
+
+    scales: u64 = 5
+    energy_spacing_pixels: [u64; 8] = [1, 1, 2, 4, 8, 16, 32, 64]
+    shrink_threshold: f64 = 1.732_050_807_568_877_2
+    colour_shrink_threshold: f64 = 4.0
+    lucky_energy_quantile: f64 = 0.995
+
+    search_reach_pixels: u64 = 5
+    alike_quantile: f64 = 0.95
+    alike_factor: f64 = 1.0
+    raw_alike_factor: f64 = 1.4
+    average_block_pixels: u64 = 128
+
+    survey_tile_pixels: u64 = 64
+    survey_cell_pixels: u64 = 8
+    dark_tile_share: f64 = 0.35
+    quiet_tile_share: f64 = 0.5
+    sky_tiles_most: u64 = 192
+    sky_star_cut_noise: f64 = 4.0
+    sky_star_reach_pixels: u64 = 6
+    sky_samples_least: u64 = 4096
+    blur_most_pixels: f64 = 3.0
+    blur_bisections: u64 = 48
+    measured_scales: u64 = 2
+    colour_measured_scales: u64 = 5
+
+    local_tile_pixels: u64 = 64
+    local_samples_least: u64 = 512
+    local_smooth_tiles: u64 = 2
+
+    practice_side_pixels: u64 = 1024
+    practice_block_pixels: u64 = 256
+    practice_seed: u64 = 39
+
+    star_cut_noise: f64 = 5.0
+    star_reach_pixels: u64 = 10
+    star_taper_pixels: f64 = 2.0
+    shape_step_pixels: f64 = 0.5
+    shape_cut_noise: f64 = 25.0
+    shape_most_noise: f64 = 200.0
+    shape_apart_pixels: f64 = 14.0
+    shape_stars_least: u64 = 12
+    shape_stars_most: u64 = 400
+    default_width_pixels: f64 = 3.0
+    light_even_noise: f64 = 0.7
+    disc_core_widths: f64 = 0.75
+    disc_edge_widths: f64 = 2.0
+    refund_sweeps: u64 = 8
+    refund_damping: f64 = 0.5
+
+    tile_pixels: u64 = 512
+    band_rows: u64 = 64
+    output_file_mode: u32 = 0o644
+}
+
+pub fn Config.starlet_reach(config: Config) -> u64 {
+    let reach: u64 = 0
+    let most: u64 = 0
+    for scale in 0..config.scales {
+        reach += 2 * scale_step(scale)
+        most = std.num.max(most, reach + ENERGY_REACH_TAPS * config.energy_spacing_pixels[scale])
+    }
+    most
+}
+
+pub fn Config.average_reach(config: Config) -> u64 { config.search_reach_pixels + PATCH_REACH }
+
+pub fn Config.halo(config: Config) -> u64 {
+    match config.method {
+        .Starlet => config.starlet_reach(),
+        .RawNlm => config.average_reach(),
+        .StarletNlm => config.starlet_reach() + config.average_reach(),
+    }
+}
+
+const ENERGY_REACH_TAPS: u64 = 2
+
+pub fn scale_step(scale: u64) -> u64 { 1u64 << scale }

@@ -1,0 +1,359 @@
+namespace bfits_denoise
+
+const NOISE: f64 = 0.001
+const SKY: f64 = 0.1
+
+priv fn draw(plane: u64, x: u64, y: u64) -> f64 { bfits_bg.steady_noise(plane, x, y) }
+
+priv fn flat_stack(width: u64, height: u64, planes: u64) -> Vec<u8> {
+    bfits_bg.synthetic_fits(bfits_bg.Synthetic { width, height, planes }) { p, x, y => SKY + NOISE * draw(p, x, y) }
+}
+
+@derive(Copy)
+struct Spot {
+    x: f64
+    y: f64
+    height: f64
+}
+
+const SPOT_WIDTH: f64 = 1.3
+
+priv fn spot_light(spots: [Spot], x: u64, y: u64) -> f64 {
+    let sum: f64 = 0.0
+    for spot in spots {
+        let dx = x.to_f64() - spot.x
+        let dy = y.to_f64() - spot.y
+        let far = dx * dx + dy * dy
+        if far < 144.0 { sum += spot.height * std.f64.exp(-far / (2.0 * SPOT_WIDTH * SPOT_WIDTH)) }
+    }
+    sum
+}
+
+priv fn starry_stack(width: u64, height: u64, planes: u64, spots: [Spot]) -> Vec<u8> {
+    bfits_bg.synthetic_fits(bfits_bg.Synthetic { width, height, planes }) { p, x, y => SKY + spot_light(spots, x, y) + NOISE * draw(p, x, y) }
+}
+
+priv fn bright_field(width: u64, height: u64) -> Vec<Spot> {
+    let spots: Vec<Spot> = []
+    let row: u64 = 0
+    while 24 + row * 48 < height {
+        let column: u64 = 0
+        while 24 + column * 48 < width {
+            spots.push(Spot { x: (24 + column * 48).to_f64() + 0.3, y: (24 + row * 48).to_f64() - 0.2, height: NOISE * (12.0 + 90.0 * (row % 3).to_f64()) })
+            column += 1
+        }
+        row += 1
+    }
+    spots
+}
+
+struct Cleaned {
+    frame: bfits_bg.Frame
+    data: Vec<u8>
+    change: Change
+    noise: NoiseModel
+}
+
+priv fn clean(file: [u8], amount: f64, config: Config, workers: u64) -> Cleaned needs { std.tasks.Tasks } fails { bfits_bg.Refusal, TooLittleSky } {
+    let frame = bfits_bg.read_frame(bfits_bg.read_header(file)?, file.len())?
+    let noise = measure_noise(file, frame, config, workers)?
+    let stars = find_stars(file, frame, noise, config, workers)
+    let change = find_change(file, frame, noise, stars, config, workers)
+    if config.star_care is .Refund && stars is .Some(map) { refund_stars(mut change, frame, map, config, workers) }
+    let renderer = Renderer.new(frame, config, workers)
+    let data: Vec<u8> = []
+    while renderer.advance(file, frame, change, amount, config) {
+        for band in renderer.bands { data.append_copy(band.bytes) }
+    }
+    Cleaned { frame, data, change, noise }
+}
+
+priv fn Cleaned.pixel(done: Cleaned, plane: u64, x: u64, y: u64) -> f64 { bfits_bg.sample_at(done.data, done.frame.row_at(plane, y) - done.frame.data_at + x * bfits_bg.SAMPLE_BYTES).to_f64() }
+
+priv fn put_sample(mut file: Vec<u8>, frame: bfits_bg.Frame, plane: u64, x: u64, y: u64, value: f32) {
+    let at = frame.row_at(plane, y) + x * bfits_bg.SAMPLE_BYTES
+    let bits = value.to_bits()
+    file[at] = (bits >> 24).to_u8()
+    file[at + 1] = (bits >> 16).to_u8()
+    file[at + 2] = (bits >> 8).to_u8()
+    file[at + 3] = bits.to_u8()
+}
+
+priv fn frame_of(file: [u8]) -> bfits_bg.Frame fails { bfits_bg.Refusal } { bfits_bg.read_frame(bfits_bg.read_header(file)?, file.len())? }
+
+priv fn every_method() -> [Method; 3] { [Method.Starlet, Method.RawNlm, Method.StarletNlm] }
+
+priv fn every_care() -> [StarCare; 4] { [StarCare.None, StarCare.Disc, StarCare.Light, StarCare.Refund] }
+
+priv fn spread_of(done: Cleaned, plane: u64, margin: u64) -> f64 {
+    let sum: f64 = 0.0
+    let count: f64 = 0.0
+    for y in margin..done.frame.height - margin {
+        for x in margin..done.frame.width - margin {
+            let off = done.pixel(plane, x, y) - SKY
+            sum += off * off
+            count += 1.0
+        }
+    }
+    (sum / count).sqrt()
+}
+
+test "the measured noise is the noise that was put in" {
+    provide { std.tasks.PoolTasks } {
+        let file = flat_stack(512, 384, 3)
+        let noise = measure_noise(file, frame_of(file)?, Config {}, 4)?
+        let expected: [f64; 3] = [NOISE * std.f64.sqrt(0.375), NOISE, NOISE]
+        for plane in 0..3 {
+            assert (noise.planes[plane].pixel / expected[plane] - 1.0).abs() < 0.04
+            assert noise.planes[plane].blur < 0.4
+        }
+    }
+}
+
+test "every method takes most of the noise out of an empty sky" {
+    provide { std.tasks.PoolTasks } {
+        let file = flat_stack(512, 384, 3)
+        for method in every_method() {
+            let done = clean(file, 1.0, Config { method, star_care: .None }, 4)?
+            for plane in 0..3 { assert spread_of(done, plane, 16) < 0.35 * NOISE }
+        }
+    }
+}
+
+priv fn assert_same_however_cut(file: [u8], method: Method, care: StarCare) needs { std.tasks.Tasks } fails { bfits_bg.Refusal, TooLittleSky } {
+    let whole = clean(file, 0.7, Config { method, star_care: care, tile_pixels: 1024 }, 1)?
+    assert whole.change.tiles.len() == 1
+    assert clean(file, 0.7, Config { method, star_care: care, tile_pixels: 128 }, 6)?.data == whole.data
+    assert clean(file, 0.7, Config { method, star_care: care, tile_pixels: 101, average_block_pixels: 37 }, 3)?.data == whole.data
+}
+
+priv fn broken_starry_stack() -> Vec<u8> fails { bfits_bg.Refusal } {
+    let file = starry_stack(320, 260, 3, bright_field(320, 260))
+    let frame = frame_of(file)?
+    put_sample(mut file, frame, 1, 130, 129, 0.0)
+    put_sample(mut file, frame, 0, 255, 200, std.f32.NAN)
+    for y in 0..260 { for x in 0..9 + y / 20 { put_sample(mut file, frame, 2, x, y, 0.0) } }
+    file
+}
+
+test "noise that grows across the picture is followed" {
+    provide { std.tasks.PoolTasks } {
+        let file = bfits_bg.synthetic_fits(bfits_bg.Synthetic { width: 640, height: 384, planes: 3 }) { p, x, y => SKY + NOISE * (if x < 320 { 1.0 } else { 1.6 }) * draw(p, x, y) }
+        let done = clean(file, 1.0, Config { star_care: .None }, 4)?
+        let sky = done.noise.planes[1].pixel / NOISE
+        assert (sky * done.noise.local.at(64.0, 192.0) - 1.0).abs() < 0.05
+        assert (sky * done.noise.local.at(576.0, 192.0) - 1.6).abs() < 0.08
+        for plane in 0..3 {
+            let sum: f64 = 0.0
+            for y in 16..368 { for x in 480..624 { sum += (done.pixel(plane, x, y) - SKY) * (done.pixel(plane, x, y) - SKY) } }
+            assert (sum / 50688.0).sqrt() < 0.35 * 1.6 * NOISE
+        }
+    }
+}
+
+test "tiles of any size and any number of workers give the same bits" {
+    provide { std.tasks.PoolTasks } {
+        let file = broken_starry_stack()?
+        for method in every_method() { assert_same_however_cut(file, method, .None)? }
+    }
+}
+
+test "stars across the edge of a tile are cared for the same" {
+    provide { std.tasks.PoolTasks } {
+        let file = broken_starry_stack()?
+        for care in [StarCare.Disc, StarCare.Light, StarCare.Refund] { assert_same_however_cut(file, .Starlet, care)? }
+    }
+}
+
+priv fn kept_share(done: Cleaned, bare: Cleaned, every: [Spot], places: [Spot]) -> f64 {
+    let reach: u64 = 5
+    let shares: Vec<f64> = []
+    for place in places {
+        let middle_x = place.x.round().to_u64()
+        let middle_y = place.y.round().to_u64()
+        let kept: f64 = 0.0
+        let added: f64 = 0.0
+        for y in middle_y - reach..=middle_y + reach {
+            for x in middle_x - reach..=middle_x + reach {
+                for plane in 0..3 { kept += done.pixel(plane, x, y) - bare.pixel(plane, x, y) }
+                added += 3.0 * spot_light(every, x, y)
+            }
+        }
+        shares.push(kept / added)
+    }
+    shares.sort_by { a, b => a.cmp(b) }
+    shares[shares.len() / 2]
+}
+
+test "added stars keep their light, alone and in pairs" {
+    provide { std.tasks.PoolTasks } {
+        let every: Vec<Spot> = []
+        let alone: Vec<Spot> = []
+        let middles: Vec<Spot> = []
+        for row in 0..15 {
+            for column in 0..15 {
+                let x = (20 + column * 36).to_f64() + 0.1 * (column % 7).to_f64()
+                let y = (20 + row * 36).to_f64() + 0.1 * (row % 5).to_f64()
+                if (row + column) % 2 == 0 {
+                    alone.push(Spot { x, y, height: 5.0 * NOISE })
+                    every.push(Spot { x, y, height: 5.0 * NOISE })
+                } else {
+                    middles.push(Spot { x, y, height: 0.0 })
+                    every.push(Spot { x: x - 2.5, y, height: 5.0 * NOISE })
+                    every.push(Spot { x: x + 2.5, y, height: 5.0 * NOISE })
+                }
+            }
+        }
+        let bare = clean(flat_stack(550, 550, 3), 0.5, Config {}, 4)?
+        let done = clean(starry_stack(550, 550, 3, every), 0.5, Config {}, 4)?
+        let single = kept_share(done, bare, every, alone)
+        let paired = kept_share(done, bare, every, middles)
+        assert single > 0.95 && single < 1.05
+        assert paired > 0.95 && paired < 1.05
+    }
+}
+
+test "the change grows in step with the amount" {
+    provide { std.tasks.PoolTasks } {
+        let file = starry_stack(256, 256, 3, bright_field(256, 256))
+        let frame = frame_of(file)?
+        let full = clean(file, 1.0, Config {}, 4)?
+        let part = clean(file, 0.38, Config {}, 4)?
+        for plane in 0..3 {
+            for y in 0..256 {
+                for x in 0..256 {
+                    let before = bfits_bg.sample_at(file, frame.row_at(plane, y) + x * bfits_bg.SAMPLE_BYTES).to_f64()
+                    assert (part.pixel(plane, x, y) - before - 0.38 * (full.pixel(plane, x, y) - before)).abs() < 3.0e-8
+                }
+            }
+        }
+    }
+}
+
+test "a missing sample is left out of every neighbour and stays as it was" {
+    provide { std.tasks.PoolTasks } {
+        let file = flat_stack(256, 256, 3)
+        let frame = frame_of(file)?
+        for method in every_method() {
+            let config = Config { method, star_care: .Light }
+            let bare = clean(file, 1.0, config, 4)?
+            let holed = file.clone()
+            put_sample(mut holed, frame, 0, 120, 120, 0.0)
+            put_sample(mut holed, frame, 1, 60, 200, std.f32.NAN)
+            put_sample(mut holed, frame, 2, 200, 60, std.f32.INFINITY)
+            let done = clean(holed, 1.0, config, 4)?
+            assert done.pixel(0, 120, 120) == 0.0
+            assert done.pixel(1, 60, 200) == 0.0 && done.pixel(2, 200, 60) == 0.0
+            for plane in [1u64, 2] { assert (done.pixel(plane, 120, 120) - bfits_bg.sample_at(file, frame.row_at(plane, 120) + 120 * bfits_bg.SAMPLE_BYTES).to_f64()).abs() == 0.0 }
+            for place in [(120u64, 120u64), (60, 200), (200, 60)] {
+                for y in place.1 - 3..place.1 + 4 {
+                    for x in place.0 - 3..place.0 + 4 {
+                        if x == place.0 && y == place.1 { continue }
+                        for plane in 0..3 { assert (done.pixel(plane, x, y) - bare.pixel(plane, x, y)).abs() < 1.5 * NOISE }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a picture with a wide blank border keeps a level sky beside it" {
+    provide { std.tasks.PoolTasks } {
+        let file = bfits_bg.synthetic_fits(bfits_bg.Synthetic { width: 384, height: 256, planes: 1 }) { p, x, y => if x < 60 { 0.0 } else { SKY + NOISE * draw(p, x, y) } }
+        let done = clean(file, 1.0, Config { star_care: .None }, 4)?
+        let sum: f64 = 0.0
+        for y in 0..256 {
+            assert done.pixel(0, 59, y) == 0.0
+            for x in 60..68 { sum += done.pixel(0, x, y) }
+        }
+        assert (sum / 2048.0 - SKY).abs() < 0.1 * NOISE
+    }
+}
+
+test "noise that is not there is not taken away" {
+    provide { std.tasks.PoolTasks } {
+        let file = bfits_bg.synthetic_fits(bfits_bg.Synthetic { width: 256, height: 256, planes: 3 }) { _, _, _ => SKY }
+        for method in every_method() {
+            for care in every_care() { assert clean(file, 1.0, Config { method, star_care: care }, 4)?.data == file[2880..2880 + 3 * 4 * 65536] }
+        }
+    }
+}
+
+test "noise in one colour alone leaves finite numbers" {
+    provide { std.tasks.PoolTasks } {
+        let file = bfits_bg.synthetic_fits(bfits_bg.Synthetic { width: 256, height: 256, planes: 3 }) { _, x, y => SKY + NOISE * draw(0, x, y) }
+        for method in every_method() {
+            let done = clean(file, 1.0, Config { method }, 4)?
+            for plane in 0..3 { assert spread_of(done, plane, 8) < 0.4 * NOISE }
+        }
+    }
+}
+
+test "a picture with no covered sky is not guessed at" {
+    provide { std.tasks.PoolTasks } {
+        let file = bfits_bg.synthetic_fits(bfits_bg.Synthetic { width: 256, height: 256, planes: 1 }) { _, _, _ => 0.0 }
+        let answer: Option<Cleaned> = try clean(file, 1.0, Config {}, 2)
+        assert answer.is_none()
+    }
+}
+
+priv fn stretched(planes: u64, shares: (u64, u64, u64) -> f64) -> Vec<u8> {
+    bfits_bg.synthetic_fits(bfits_bg.Synthetic { width: 256, height: 192, planes }) { p, x, y => shares(p, x, y) }
+}
+
+test "half the light gives half the answer" {
+    provide { std.tasks.PoolTasks } {
+        let one = clean(stretched(3) { p, x, y => SKY + NOISE * draw(p, x, y) }, 1.0, Config { star_care: .None }, 4)?
+        let half = clean(stretched(3) { p, x, y => 0.5 * (SKY + NOISE * draw(p, x, y)).to_f32().to_f64() }, 1.0, Config { star_care: .None }, 4)?
+        for y in 0..192 {
+            for x in 0..256 { assert (one.pixel(1, x, y) - 2.0 * half.pixel(1, x, y)).abs() < 0.003 * NOISE }
+        }
+    }
+}
+
+test "the fitted blur is the blur that was put in" {
+    let config = Config {}
+    for blur in [0.0f64, 0.4, 0.8, 1.6] {
+        let response = response_of(blur, 2)
+        assert (fitted_blur(response.scales[0], response.scales[1], config) - blur).abs() < 0.02
+    }
+    assert fitted_blur(0.0, 1.0, config) == 0.0
+    assert fitted_blur(1.0, 0.0, config) < 1.0e-6
+    assert (fitted_blur(1.0, 100.0, config) - config.blur_most_pixels).abs() < 1.0e-6
+}
+
+test "the details add up to the picture" {
+    let config = Config {}
+    let shape = Shape { width: 80, height: 70 }
+    let plane = practice_noise(shape, 0.0, 7)
+    let balance = Balance { is_whole: true, smooth: [], energy: [] }
+    let details = details_of(plane, shape, balance, config)
+    let left = plane.clone()
+    for detail in details { for i in 0..left.len() { left[i] = left[i] - detail[i] } }
+    let rows: Vec<f32> = Vec.filled(shape.pixels(), 0.0)
+    let smooth = plane.clone()
+    for scale in 0..config.scales {
+        let next: Vec<f32> = Vec.filled(shape.pixels(), 0.0)
+        smooth_into(smooth, shape, scale, balance, mut rows, mut next)
+        smooth = next
+    }
+    for i in 0..left.len() { assert (left[i] - smooth[i]).abs() < 1.0e-5 }
+}
+
+test "a patch beside a bright star is still compared exactly" {
+    let config = Config {}
+    let margin = config.average_reach()
+    let shape = Shape { width: 64 + 2 * margin, height: 24 + 2 * margin }
+    let quiet = practice_noise(shape, 0.0, 11)
+    let limits: Vec<f64> = Vec.filled(half_shifts(config.search_reach_pixels).len(), 1.0)
+    let valid: Vec<f32> = Vec.filled(shape.pixels(), 1.0)
+    let loud = quiet.clone()
+    for y in 0..shape.height { loud[y * shape.width + margin + 2] = 1.0e6 }
+    let first: Vec<Vec<f32>> = [Vec.filled(shape.pixels(), 0.0)]
+    let second: Vec<Vec<f32>> = [Vec.filled(shape.pixels(), 0.0)]
+    average_into([quiet], [], valid, valid, true, shape, limits, config, mut first)
+    average_into([loud], [], valid, valid, true, shape, limits, config, mut second)
+    for y in margin..shape.height - margin {
+        for x in margin + 32..shape.width - margin { assert first[0][y * shape.width + x].to_bits() == second[0][y * shape.width + x].to_bits() }
+    }
+}

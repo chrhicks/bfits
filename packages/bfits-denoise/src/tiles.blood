@@ -1,0 +1,88 @@
+namespace bfits_denoise
+
+pub struct Tile {
+    area: Area
+    change: Vec<Vec<f32>>
+}
+
+@derive(Copy)
+pub struct TileGrid {
+    side: u64
+    across: u64
+    down: u64
+    width: u64
+    height: u64
+}
+
+pub fn grid_of(frame: bfits_bg.Frame, side: u64) -> TileGrid { TileGrid { side, across: (frame.width + side - 1) / side, down: (frame.height + side - 1) / side, width: frame.width, height: frame.height } }
+
+pub fn TileGrid.count(grid: TileGrid) -> u64 { grid.across * grid.down }
+
+pub fn TileGrid.area(grid: TileGrid, index: u64) -> Area {
+    let x = index % grid.across * grid.side
+    let y = index / grid.across * grid.side
+    Area { x: x.to_i64(), y: y.to_i64(), width: std.num.min(grid.side, grid.width - x), height: std.num.min(grid.side, grid.height - y) }
+}
+
+pub struct Change {
+    grid: TileGrid
+    tiles: Vec<Tile>
+}
+
+pub fn Change.at(change: Change, plane: u64, x: u64, y: u64) -> f32 {
+    let tile = change.tiles[y / change.grid.side * change.grid.across + x / change.grid.side]
+    tile.change[plane][y % change.grid.side * tile.area.width + x % change.grid.side]
+}
+
+pub fn find_change(file: [u8], frame: bfits_bg.Frame, noise: NoiseModel, stars: Option<StarMap>, config: Config, workers: u64) -> Change needs { std.tasks.Tasks } {
+    let grid = grid_of(frame, config.tile_pixels)
+    let tiles = std.tasks.for_n_bounded(grid.count(), workers) { index => work_tile(file, frame, grid.area(index), noise, stars, config) }
+    Change { grid, tiles }
+}
+
+priv fn work_tile(file: [u8], frame: bfits_bg.Frame, core: Area, noise: NoiseModel, stars: Option<StarMap>, config: Config) -> Tile {
+    let patch = load_patch(file, frame, core.grown(config.halo()))
+    let shape = Shape { width: patch.area.width, height: patch.area.height }
+    let balance = balance_of(patch.valid, patch.is_whole, shape, config)
+    let calm = noise.local.calm_over(patch.area)
+    let shares: Vec<f32> = if stars is .Some(map) && !(config.star_care is .Refund) && noise.planes[0].pixel > 0.0 { keep_shares(patch.area, map, noise.planes[0].pixel, calm, config) } else { [] }
+    let change: Vec<Vec<f32>> = []
+    for plane in 0..frame.planes {
+        change.push(if config.method is .RawNlm { Vec.filled(shape.pixels(), 0.0) } else { shrink_plane(patch.planes[plane], shape, balance, noise.planes[plane], calm, if plane == 0 { config.shrink_threshold } else { config.colour_shrink_threshold }, config) })
+    }
+    if !(config.method is .Starlet) { average_change(patch, shape, shares, calm, noise, config, mut change) }
+    if !shares.is_empty() { for plane in 0..frame.planes { scale_change(shares, mut change[plane]) } }
+    let kept: Vec<Vec<f32>> = []
+    for plane in 0..frame.planes { kept.push(inside_of(change[plane], shape, config.halo(), Shape { width: core.width, height: core.height })) }
+    Tile { area: core, change: kept }
+}
+
+priv fn average_change(patch: Patch, shape: Shape, shares: [f32], calm: [f32], noise: NoiseModel, config: Config, mut change: Vec<Vec<f32>>) {
+    let estimates: Vec<Vec<f32>> = []
+    let averaged: Vec<Vec<f32>> = []
+    let used: Vec<u64> = []
+    for plane in 0..change.len() {
+        let sigma = noise.planes[plane].pixel
+        if !(sigma > 0.0) { continue }
+        used.push(plane)
+        estimates.push(changed_over(patch.planes[plane], change[plane], (1.0 / sigma).to_f32()))
+        averaged.push(Vec.filled(shape.pixels(), 0.0))
+    }
+    if used.is_empty() { return }
+    average_into(estimates, shares, calm, patch.valid, patch.is_whole, shape, noise.alike, config, mut averaged)
+    for i in 0..used.len() {
+        let plane = used[i]
+        gap_into(averaged[i], estimates[i], noise.planes[plane].pixel.to_f32(), mut change[plane])
+    }
+}
+
+priv fn changed_over(values: [f32], change: [f32], share: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(values.len(), 0.0)
+    let line = out.slice_mut(0, values.len())
+    for i in 0..line.len() { line[i] = (values[i] + change[i]) * share }
+    out
+}
+
+priv fn gap_into(averaged: [f32], estimate: [f32], sigma: f32, mut change: [f32]) {
+    for i in 0..change.len() { change[i] = change[i] + (averaged[i] - estimate[i]) * sigma }
+}

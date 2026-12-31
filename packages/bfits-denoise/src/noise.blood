@@ -1,0 +1,288 @@
+namespace bfits_denoise
+
+pub const SPREAD_OF_MEDIAN_DEVIATION: f64 = 1.482_602_218_505_602
+const SPLINE: [f64; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625]
+const BLUR_REACH_WIDTHS: f64 = 5.0
+
+@derive(Copy)
+pub struct TooLittleSky { samples: u64 }
+
+pub struct Response {
+    pixel: f64
+    scales: Vec<f64>
+    peak_band: f64
+}
+
+pub struct NoiseModel {
+    planes: Vec<PlaneNoise>
+    peak_band: f64
+    sky_tiles: u64
+    sky_samples: u64
+    alike: Vec<f64>
+    local: LocalNoise
+}
+
+pub fn blur_kernel(blur: f64) -> Vec<f64> {
+    if !(blur > 0.0) { return [1.0] }
+    let reach = (blur * BLUR_REACH_WIDTHS).ceil().to_i64()
+    let weights: Vec<f64> = []
+    let total: f64 = 0.0
+    for at in -reach..=reach {
+        let weight = std.f64.exp(-0.5 * (at * at).to_f64() / (blur * blur))
+        weights.push(weight)
+        total += weight
+    }
+    for i in 0..weights.len() { weights[i] = weights[i] / total }
+    weights
+}
+
+priv fn spread_kernel(kernel: [f64], step: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(kernel.len() + 4 * step, 0.0)
+    for i in 0..kernel.len() {
+        for tap in 0..SPLINE.len() { out[i + tap * step] += kernel[i] * SPLINE[tap] }
+    }
+    out
+}
+
+priv fn shared_power(narrow: [f64], wide: [f64]) -> f64 {
+    let offset = (wide.len() - narrow.len()) / 2
+    let sum: f64 = 0.0
+    for i in 0..narrow.len() { sum += narrow[i] * wide[i + offset] }
+    sum
+}
+
+priv fn band_spread(fine: [f64], coarse: [f64]) -> f64 {
+    let own = shared_power(fine, fine)
+    let both = shared_power(fine, coarse)
+    let wide = shared_power(coarse, coarse)
+    std.f64.max(own * own - 2.0 * both * both + wide * wide, 0.0).sqrt()
+}
+
+pub fn response_of(blur: f64, scales: u64) -> Response {
+    let levels: Vec<Vec<f64>> = [blur_kernel(blur)]
+    for scale in 0..std.num.max(scales, PEAK_COARSE) {
+        let next = spread_kernel(levels[scale], scale_step(scale))
+        levels.push(next)
+    }
+    let bands: Vec<f64> = []
+    for scale in 0..scales { bands.push(band_spread(levels[scale], levels[scale + 1])) }
+    Response { pixel: shared_power(levels[0], levels[0]), scales: bands, peak_band: band_spread(levels[PEAK_FINE], levels[PEAK_COARSE]) }
+}
+
+pub fn fitted_blur(first: f64, second: f64, config: Config) -> f64 {
+    if !(first > 0.0) { return 0.0 }
+    let wanted = second / first
+    let low: f64 = 0.0
+    let high = config.blur_most_pixels
+    for _ in 0..config.blur_bisections {
+        let middle = (low + high) / 2.0
+        let response = response_of(middle, 2)
+        if response.scales[1] / response.scales[0] < wanted { low = middle } else { high = middle }
+    }
+    (low + high) / 2.0
+}
+
+pub fn quantile_f32(move values: Vec<f32>, share: f64) -> f64 {
+    if values.is_empty() { return 0.0 }
+    std.slice.sort_f32(mut values)
+    let last = values.len() - 1
+    values[std.num.min((share * last.to_f64()).round().to_u64(), last)].to_f64()
+}
+
+pub fn spread_about_zero(samples: [f32]) -> f64 {
+    let sizes = samples.to_vec()
+    for i in 0..sizes.len() { sizes[i] = sizes[i].abs() }
+    quantile_f32(move sizes, 0.5) * SPREAD_OF_MEDIAN_DEVIATION
+}
+
+@derive(Copy)
+struct SurveyTile {
+    x: u64
+    y: u64
+    level: f32
+    excess: f32
+}
+
+priv fn survey_row(file: [u8], frame: bfits_bg.Frame, row: u64, config: Config) -> Vec<SurveyTile> {
+    let side = config.survey_tile_pixels
+    let cell = config.survey_cell_pixels
+    let patch = load_patch(file, frame, Area { x: 0, y: (row * side).to_i64(), width: frame.width, height: side })
+    let light = patch.planes[0].view_of()
+    let tiles: Vec<SurveyTile> = []
+    for column in 0..frame.width / side {
+        let means: Vec<f32> = []
+        let covered: f32 = 0.0
+        for down in 0..side / cell {
+            for across in 0..side / cell {
+                let sum: f32 = 0.0
+                for y in down * cell..(down + 1) * cell {
+                    let start = y * frame.width + column * side + across * cell
+                    for x in start..start + cell {
+                        sum += light[x]
+                        covered += patch.valid[x]
+                    }
+                }
+                means.push(sum / (cell * cell).to_f32())
+            }
+        }
+        if covered < (side * side).to_f32() { continue }
+        std.slice.sort_f32(mut means)
+        let level = means[means.len() / 2]
+        tiles.push(SurveyTile { x: column * side, y: row * side, level, excess: means[means.len() - 1] - level })
+    }
+    tiles
+}
+
+priv fn chosen_tiles(file: [u8], frame: bfits_bg.Frame, config: Config, workers: u64) -> Vec<SurveyTile> needs { std.tasks.Tasks } {
+    let tiles: Vec<SurveyTile> = []
+    let rows = frame.height / config.survey_tile_pixels
+    let found = std.tasks.for_n_bounded(rows, workers) { row => survey_row(file, frame, row, config) }
+    for one in found { tiles.append_copy(one) }
+    if tiles.is_empty() { return tiles }
+    tiles.sort_by { a, b => a.level.cmp(b.level) }
+    tiles.truncate(std.num.max((tiles.len().to_f64() * config.dark_tile_share).ceil().to_u64(), 1))
+    tiles.sort_by { a, b => a.excess.cmp(b.excess) }
+    tiles.truncate(std.num.max((tiles.len().to_f64() * config.quiet_tile_share).ceil().to_u64(), 1))
+    tiles.sort_by { a, b => (a.y * frame.width + a.x).cmp(b.y * frame.width + b.x) }
+    if tiles.len() <= config.sky_tiles_most { return tiles }
+    let spread: Vec<SurveyTile> = []
+    for i in 0..config.sky_tiles_most { spread.push(tiles[i * tiles.len() / config.sky_tiles_most]) }
+    spread
+}
+
+struct SkySamples {
+    bands: Vec<Vec<f32>>
+    peak_band: Vec<f32>
+}
+
+priv fn sky_samples(file: [u8], frame: bfits_bg.Frame, tile: SurveyTile, config: Config) -> SkySamples {
+    let side = config.survey_tile_pixels
+    let reach: u64 = 2 * (scale_step(config.scales) - 1)
+    let patch = load_patch(file, frame, Area { x: tile.x.to_i64(), y: tile.y.to_i64(), width: side, height: side }.grown(reach))
+    let shape = Shape { width: patch.area.width, height: patch.area.height }
+    let balance = balance_of(patch.valid, patch.is_whole, shape, config)
+    let bands: Vec<Vec<f32>> = []
+    let peak_band: Vec<f32> = []
+    let tile_shape = Shape { width: side, height: side }
+    let is_star: Vec<bool> = Vec.filled(side * side, false)
+    for plane in 0..frame.planes {
+        let details = details_of(patch.planes[plane], shape, balance, config)
+        if plane == 0 { is_star = star_places(inside_of(details[1], shape, reach, tile_shape), side, config) }
+        for scale in 0..config.scales { bands.push(kept_samples(inside_of(details[scale], shape, reach, tile_shape), is_star)) }
+        if plane == 0 {
+            let first = inside_of(details[PEAK_FINE], shape, reach, tile_shape)
+            let second = inside_of(details[PEAK_FINE + 1], shape, reach, tile_shape)
+            for i in 0..first.len() {
+                if !is_star[i] { peak_band.push(first[i] + second[i]) }
+            }
+        }
+    }
+    SkySamples { bands, peak_band }
+}
+
+pub fn star_places(detail: [f32], side: u64, config: Config) -> Vec<bool> {
+    let cut = (config.sky_star_cut_noise * spread_about_zero(detail)).to_f32()
+    let is_star: Vec<bool> = Vec.filled(side * side, false)
+    let reach = config.sky_star_reach_pixels
+    for y in 0..side {
+        for x in 0..side {
+            if detail[y * side + x] <= cut { continue }
+            for near_y in before(y, reach)..std.num.min(y + reach + 1, side) {
+                for near_x in before(x, reach)..std.num.min(x + reach + 1, side) { is_star[near_y * side + near_x] = true }
+            }
+        }
+    }
+    is_star
+}
+
+priv fn kept_samples(values: [f32], is_star: [bool]) -> Vec<f32> {
+    let kept: Vec<f32> = []
+    for i in 0..values.len() {
+        if !is_star[i] { kept.push(values[i]) }
+    }
+    kept
+}
+
+pub fn measure_noise(file: [u8], frame: bfits_bg.Frame, config: Config, workers: u64) -> NoiseModel needs { std.tasks.Tasks } fails { TooLittleSky } {
+    let tiles = chosen_tiles(file, frame, config, workers)
+    let samples = std.tasks.for_n_bounded(tiles.len(), workers) { i => sky_samples(file, frame, tiles[i], config) }
+    let count: u64 = 0
+    for one in samples { count += one.peak_band.len() }
+    if count < config.sky_samples_least { fail TooLittleSky { samples: count } }
+    let bands = frame.planes * config.scales
+    let spreads = std.tasks.for_n_bounded(bands + 1, workers) { band =>
+        let pooled: Vec<f32> = Vec.with_capacity(count)
+        for one in samples { if band == bands { pooled.append_copy(one.peak_band) } else { pooled.append_copy(one.bands[band]) } }
+        spread_about_zero(pooled)
+    }
+    let planes = std.tasks.for_n_bounded(frame.planes, workers) { plane => plane_noise(spreads.view_of()[plane * config.scales..(plane + 1) * config.scales], plane, config) }
+    let response = response_of(planes[0].blur, config.scales)
+    let expected = if response.scales[0] > 0.0 { planes[0].used[0] / response.scales[0] * response.peak_band } else { 0.0 }
+    let alike: Vec<f64> = if config.method is .Starlet { [] } else { alike_limits(planes, config, workers) }
+    let local = if planes.any({ plane => plane.pixel > 0.0 }) { measure_local_noise(file, frame, planes, config, workers) } else { even_noise(config) }
+    NoiseModel { local, planes, peak_band: std.f64.min(spreads[bands], expected), sky_tiles: tiles.len(), sky_samples: count, alike }
+}
+
+priv fn plane_noise(measured: [f64], plane: u64, config: Config) -> PlaneNoise {
+    let blur = fitted_blur(measured[0], measured[1], config)
+    let response = response_of(blur, config.scales)
+    let origin = measured[0] / response.scales[0]
+    let predicted: Vec<f64> = []
+    let used: Vec<f64> = []
+    let trusted = if plane == 0 { config.measured_scales } else { config.colour_measured_scales }
+    for scale in 0..config.scales {
+        predicted.push(origin * response.scales[scale])
+        used.push(if scale < trusted { measured[scale] } else { std.f64.min(measured[scale], predicted[scale]) })
+    }
+    let lucky: Vec<f64> = if config.method is .RawNlm || !(origin > 0.0) { Vec.filled(config.scales, 0.0) } else { lucky_energy(blur, response, plane, config) }
+    PlaneNoise { pixel: origin * response.pixel, blur, measured: measured.to_vec(), predicted, used, lucky }
+}
+
+pub fn practice_noise(shape: Shape, blur: f64, seed: u64) -> Vec<f32> {
+    let rng = std.rand.seeded(seed)
+    let plane: Vec<f32> = Vec.from_fn(shape.pixels()) { _ => rng.normal_f32() }
+    if !(blur > 0.0) { return plane }
+    let kernel = blur_kernel(blur)
+    let turned = blurred_and_turned(plane, shape, kernel)
+    blurred_and_turned(turned, Shape { width: shape.height, height: shape.width }, kernel)
+}
+
+priv fn blurred_and_turned(plane: [f32], shape: Shape, kernel: [f64]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(shape.pixels(), 0.0)
+    let reach = kernel.len() / 2
+    for y in 0..shape.height {
+        for x in 0..shape.width {
+            let sum: f64 = 0.0
+            for i in 0..kernel.len() { sum += kernel[i] * plane[y * shape.width + (x + shape.width + i - reach) % shape.width].to_f64() }
+            out[x * shape.height + y] = sum.to_f32()
+        }
+    }
+    out
+}
+
+const PRACTICE_STRIDE: u64 = 5
+
+priv fn lucky_energy(blur: f64, response: Response, plane: u64, config: Config) -> Vec<f64> {
+    let shape = Shape { width: config.practice_side_pixels, height: config.practice_side_pixels }
+    let noise = practice_noise(shape, blur, config.practice_seed + plane)
+    let balance = Balance { is_whole: true, smooth: [], energy: [] }
+    let details = details_of(noise, shape, balance, config)
+    let squares: Vec<f32> = Vec.filled(shape.pixels(), 0.0)
+    let rows: Vec<f32> = Vec.filled(shape.pixels(), 0.0)
+    let energy: Vec<f32> = Vec.filled(shape.pixels(), 0.0)
+    let reach = config.starlet_reach()
+    let lucky: Vec<f64> = []
+    for scale in 0..config.scales {
+        energy_into(details[scale], shape, scale, balance, config, mut squares, mut rows, mut energy)
+        let seen: Vec<f32> = []
+        for y in reach..shape.height - reach {
+            let x = reach + y % PRACTICE_STRIDE
+            while x < shape.width - reach {
+                seen.push(energy[y * shape.width + x])
+                x += PRACTICE_STRIDE
+            }
+        }
+        lucky.push(quantile_f32(move seen, config.lucky_energy_quantile) / (response.scales[scale] * response.scales[scale]))
+    }
+    lucky
+}

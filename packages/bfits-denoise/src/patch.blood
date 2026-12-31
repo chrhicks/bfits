@@ -1,0 +1,114 @@
+namespace bfits_denoise
+
+pub const HALF_ROOT: f64 = 0.707_106_781_186_547_5
+pub const SIXTH_ROOT: f64 = 0.408_248_290_463_863
+pub const GREEN_SHARE: f64 = 0.612_372_435_695_794_5
+const MAGNITUDE_BITS: u32 = 0x7fff_ffff
+const INFINITE_BITS: u32 = 0x7f80_0000
+
+@derive(Copy, Eq)
+pub struct Area {
+    x: i64
+    y: i64
+    width: u64
+    height: u64
+}
+
+pub fn Area.grown(area: Area, reach: u64) -> Area {
+    let by = reach.to_i64()
+    Area { x: area.x - by, y: area.y - by, width: area.width + 2 * reach, height: area.height + 2 * reach }
+}
+
+pub fn Area.pixels(area: Area) -> u64 { area.width * area.height }
+
+pub struct Patch {
+    area: Area
+    planes: Vec<Vec<f32>>
+    valid: Vec<f32>
+    is_whole: bool
+}
+
+pub fn load_patch(file: [u8], frame: bfits_bg.Frame, area: Area) -> Patch {
+    let pixels = area.pixels()
+    let planes: Vec<Vec<f32>> = []
+    for _ in 0..frame.planes { planes.push(Vec.filled(pixels, 0.0)) }
+    let valid: Vec<f32> = Vec.filled(pixels, 0.0)
+    let first_x = std.num.max(area.x, 0)
+    let last_x = std.num.min(area.x + area.width.to_i64(), frame.width.to_i64())
+    let first_y = std.num.max(area.y, 0)
+    let last_y = std.num.min(area.y + area.height.to_i64(), frame.height.to_i64())
+    if first_x >= last_x || first_y >= last_y { return Patch { area, planes, valid, is_whole: false } }
+    let count = (last_x - first_x).to_u64()
+    let inset = (first_x - area.x).to_u64()
+    let samples: Vec<Vec<f32>> = []
+    for _ in 0..frame.planes { samples.push(Vec.filled(count, 0.0)) }
+    let broken: u64 = 0
+    for image_y in first_y..last_y {
+        let start = (image_y - area.y).to_u64() * area.width + inset
+        let is_good = valid.slice_mut(start, start + count)
+        std.slice.fill(mut is_good, 1.0)
+        for plane in 0..frame.planes {
+            let at = frame.row_at(plane, image_y.to_u64()) + first_x.to_u64() * bfits_bg.SAMPLE_BYTES
+            decode_row(file[at..at + count * bfits_bg.SAMPLE_BYTES], mut samples[plane], mut is_good)
+        }
+        broken += bad_pixels(is_good)
+        if frame.planes == 1 {
+            let light = planes[0].slice_mut(start, start + count)
+            for i in 0..count { light[i] = if is_good[i] > 0.0 { samples[0][i] } else { 0.0 } }
+        } else {
+            to_light(samples[0], samples[1], samples[2], is_good, mut planes[0][start..start + count])
+            to_blueness(samples[0], samples[2], is_good, mut planes[1][start..start + count])
+            to_greenness(samples[0], samples[1], samples[2], is_good, mut planes[2][start..start + count])
+        }
+    }
+    let is_inside = count == area.width && (last_y - first_y).to_u64() == area.height
+    Patch { area, planes, valid, is_whole: is_inside && broken == 0 }
+}
+
+@overflow(wrap)
+priv fn bad_pixels(is_good: [f32]) -> u64 {
+    let bad: u32 = 0
+    for x in is_good { bad += if x == 0.0 { 1u32 } else { 0u32 } }
+    bad.to_u64()
+}
+
+@overflow(wrap)
+priv fn decode_row(bytes: [u8], mut out: [f32], mut is_good: [f32]) {
+    for x in 0..out.len() {
+        let bits = bytes[x * 4].to_u32() << 24 | bytes[x * 4 + 1].to_u32() << 16 | bytes[x * 4 + 2].to_u32() << 8 | bytes[x * 4 + 3].to_u32()
+        let size = bits & MAGNITUDE_BITS
+        let keeps: f32 = if size == 0 || size >= INFINITE_BITS { 0.0 } else { 1.0 }
+        out[x] = std.f32.from_bits(bits)
+        is_good[x] = is_good[x] * keeps
+    }
+}
+
+priv fn to_light(red: [f32], green: [f32], blue: [f32], is_good: [f32], mut out: [f32]) {
+    for i in 0..out.len() {
+        let value = (red[i] + blue[i]) * 0.25 + green[i] * 0.5
+        out[i] = if is_good[i] > 0.0 { value } else { 0.0 }
+    }
+}
+
+priv fn to_blueness(red: [f32], blue: [f32], is_good: [f32], mut out: [f32]) {
+    let half_root = HALF_ROOT.to_f32()
+    for i in 0..out.len() {
+        let value = (red[i] - blue[i]) * half_root
+        out[i] = if is_good[i] > 0.0 { value } else { 0.0 }
+    }
+}
+
+priv fn to_greenness(red: [f32], green: [f32], blue: [f32], is_good: [f32], mut out: [f32]) {
+    let sixth_root = SIXTH_ROOT.to_f32()
+    for i in 0..out.len() {
+        let value = ((red[i] + blue[i]) - green[i] * 2.0) * sixth_root
+        out[i] = if is_good[i] > 0.0 { value } else { 0.0 }
+    }
+}
+
+pub fn channel_shares(planes: u64, channel: u64) -> [f64; 3] {
+    if planes == 1 { return [1.0, 0.0, 0.0] }
+    if channel == 0 { return [1.0, HALF_ROOT, GREEN_SHARE] }
+    if channel == 1 { return [1.0, 0.0, -GREEN_SHARE] }
+    [1.0, -HALF_ROOT, GREEN_SHARE]
+}

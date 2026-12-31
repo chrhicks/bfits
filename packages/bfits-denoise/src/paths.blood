@@ -1,0 +1,73 @@
+namespace bfits_denoise
+
+pub struct OutputPlace {
+    label: str
+    path: str
+    file: Option<std.sys.FileId>
+    exists: bool
+}
+
+pub struct OutputPlaces {
+    result: OutputPlace
+    report: Option<OutputPlace>
+}
+
+pub fn guard_paths(options: Denoise) -> OutputPlaces needs { std.sys.Fs } fails { bfits_bg.Refusal, std.sys.IoError } {
+    let input_path = std.path.resolve(path_text("the input", options.input)?)?
+    let input_file = std.sys.Fs.stat_follow_os(options.input)?.file_id()
+    let result = place_for("--out", options.out)?
+    let report: Option<OutputPlace> = .None
+    if options.json is .Some(path) && !path.is_dash() { report = .Some(place_for("--json", path)?) }
+    let places: Vec<OutputPlace> = [result.clone()]
+    if report is .Some(place) {
+        if place.path == result.path || is_same_file(place.file, result.file) { refuse("--out and --json are the same file")? }
+        places.push(place.clone())
+    }
+    for place in places {
+        if place.path == input_path || is_same_file(place.file, input_file) { refuse("${place.label} is the input file. The input is never replaced")? }
+    }
+    for place in places {
+        if place.exists && !options.overwrite { refuse("the ${place.label} file already exists. Add --overwrite to replace it")? }
+    }
+    OutputPlaces { result, report }
+}
+
+priv fn refuse(reason: str) fails { bfits_bg.Refusal } { fail bfits_bg.Refusal { reason: reason.clone() } }
+
+priv fn is_same_file(a: Option<std.sys.FileId>, b: Option<std.sys.FileId>) -> bool {
+    let .Some(left) = a else { return false }
+    let .Some(right) = b else { return false }
+    left.dev == right.dev && left.low == right.low && left.high == right.high
+}
+
+priv fn path_text(label: str, path: std.path.OsPath) -> str fails { bfits_bg.Refusal } {
+    path.to_str() catch { std.Malformed { .. } => fail bfits_bg.Refusal { reason: "$label path is not valid UTF-8" } }
+}
+
+priv fn place_for(label: str, path: std.path.OsPath) -> OutputPlace needs { std.sys.Fs } fails { bfits_bg.Refusal, std.sys.IoError } {
+    if path.is_dash() { refuse("$label can't be -. Only --json writes to stdout")? }
+    let text = path_text(label, path)?
+    if text.is_empty() || text.ends_with("/") { refuse("$label needs a file name")? }
+    match try std.sys.Fs.lstat(text) {
+        .Ok(_) => standing_place(label, path, text)?,
+        .Err(e) => {
+            if !(e.kind is .NotFound) { refuse("$label can't be used: ${bfits_bg.io_reason(e.kind)}")? }
+            new_place(label, text)?
+        },
+    }
+}
+
+priv fn standing_place(label: str, path: std.path.OsPath, text: str) -> OutputPlace needs { std.sys.Fs } fails { bfits_bg.Refusal, std.sys.IoError } {
+    let .Ok(found) = try std.sys.Fs.stat_follow_os(path) else { fail bfits_bg.Refusal { reason: "$label is a link that points to nothing" } }
+    if !(found.kind is .File) { refuse("$label exists and is not a plain file")? }
+    OutputPlace { label: label.clone(), path: std.path.resolve(text)?, file: found.file_id(), exists: true }
+}
+
+priv fn new_place(label: str, text: str) -> OutputPlace needs { std.sys.Fs } fails { bfits_bg.Refusal, std.sys.IoError } {
+    let given = std.path.parent(text) ?? ""
+    let parent = if given.is_empty() { "." } else { given }
+    let folder = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(parent))
+    if !(folder is .Ok(found) && found.kind is .Dir) { refuse("the folder for $label does not exist")? }
+    let name = std.path.file_name(text) catch { NotFound { .. } => fail bfits_bg.Refusal { reason: "a path needs a file name" } }
+    OutputPlace { label: label.clone(), path: std.path.join(std.path.resolve(parent)?, name), file: .None, exists: false }
+}

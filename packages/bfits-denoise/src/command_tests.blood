@@ -1,0 +1,133 @@
+namespace bfits_denoise
+
+priv fn at(folder: str, name: str) -> str { "$folder/$name" }
+
+priv fn parsed(args: [str]) -> Denoise fails { cli.Usage } {
+    let words: Vec<str> = []
+    for word in args { words.push(word.clone()) }
+    cli.parse<Denoise>(words)?
+}
+
+priv fn stack_with_cards(planes: u64) -> Vec<u8> {
+    let shape = bfits_bg.Synthetic {
+        width: 256,
+        height: 192,
+        planes,
+        texts: [("ROWORDER", "TOP-DOWN"), ("INSTRUME", "Example Cam"), ("OBJECT", "M 42"), ("DATE-OBS", "2020-01-01T03:00:00"), ("CTYPE1", "RA---TAN"), ("CTYPE2", "DEC--TAN")],
+        numbers: [("EXPTIME", "300.0"), ("DATAMAX", "0.5"), ("SITELAT", "33.45"), ("CRVAL1", "120.5"), ("CRVAL2", "33.25"), ("CRPIX1", "50.0"), ("CRPIX2", "40.0"), ("CDELT1", "-0.0003"), ("CDELT2", "0.0003")],
+    }
+    bfits_bg.synthetic_fits(shape) { p, x, y => 0.1 + 0.001 * bfits_bg.steady_noise(p, x, y) }
+}
+
+priv fn with_broken_samples(move file: Vec<u8>) -> Vec<u8> {
+    let start = file.len() - 40_000
+    for i in 0..4 {
+        file[start / 4 * 4 + 4 * i] = 0xff
+        file[start / 4 * 4 + 4 * i + 1] = 0xc1
+    }
+    file
+}
+
+const WCS_CARDS: [str; 8] = ["CTYPE1", "CTYPE2", "CRVAL1", "CRVAL2", "CRPIX1", "CRPIX2", "CDELT1", "CDELT2"]
+
+priv fn card_line(file: [u8], name: str) -> Option<str> {
+    let wanted = "$name${" ".repeat(8 - name.len())}="
+    let start: u64 = 0
+    while start + 80 <= file.len() {
+        let line: Option<str> = try std.text.from_utf8_slice(file[start..start + 80])
+        let .Some(card) = line else { return .None }
+        if card.starts_with(wanted) { return .Some(card.clone()) }
+        if card.starts_with("END     ") { return .None }
+        start += 80
+    }
+    .None
+}
+
+test "no amount at all gives back the same file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-denoise")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let input = with_broken_samples(stack_with_cards(3))
+        std.sys.Fs.write_atomic(at(base, "in.fits"), input)?
+        assert run_denoise(parsed([at(base, "in.fits"), "-o", at(base, "out.fits"), "--amount", "0"])?) == 0
+        assert std.sys.Fs.read(at(base, "out.fits"))? == input
+        assert run_denoise(parsed([at(base, "in.fits"), "-o", at(base, "cut.fits"), "--amount", "0", "--exclude-header", "SITELAT"])?) == 0
+        let cut = std.sys.Fs.read(at(base, "cut.fits"))?
+        let before = bfits_bg.read_header(input)?
+        let after = bfits_bg.read_header(cut)?
+        let bytes = bfits_bg.read_frame(before, input.len())?.data_bytes()
+        assert cut[after.data_at..after.data_at + bytes] == input[before.data_at..before.data_at + bytes]
+        assert card_line(cut, "SITELAT").is_none() && card_line(cut, "DATAMAX").is_some()
+    }
+}
+
+test "a run keeps the cards and the sky position and says what it did" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-denoise")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        for planes in [1u64, 3] {
+            let input = stack_with_cards(planes)
+            std.sys.Fs.write_atomic(at(base, "in.fits"), input)?
+            assert run_denoise(parsed([at(base, "in.fits"), "-o", at(base, "out.fits"), "--amount", "0.5", "--json", at(base, "r.json"), "--threads", "2", "--overwrite"])?) == 0
+            assert std.sys.Fs.read(at(base, "in.fits"))? == input
+            let output = std.sys.Fs.read(at(base, "out.fits"))?
+            let header = bfits_bg.read_header(output)?
+            let frame = bfits_bg.read_frame(header, output.len())?
+            assert frame.width == 256 && frame.height == 192 && frame.planes == planes && frame.row_order is .Some(.TopDown)
+            assert output.len() == header.data_at + frame.data_bytes() + bfits_bg.padding_after(frame.data_bytes())
+            for name in WCS_CARDS { assert card_line(output, name) == card_line(input, name) && card_line(input, name).is_some() }
+            for name in ["INSTRUME", "OBJECT", "EXPTIME", "SITELAT"] { assert card_line(output, name).is_some() }
+            assert card_line(output, "DATAMAX").is_none()
+            let report = std.json.decode_value_bytes(std.sys.Fs.read(at(base, "r.json"))?, 16)?
+            assert report.get("amount")? is .Number(_)
+            assert report.get("requestedThreads")? is .Number(asked) && asked.text == "2"
+        }
+    }
+}
+
+test "a run that cannot be right leaves no file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-denoise")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let input = stack_with_cards(1)
+        std.sys.Fs.write_atomic(at(base, "in.fits"), input)?
+        std.sys.Fs.write_atomic(at(base, "old.fits"), "old")?
+        std.sys.Fs.write_atomic(at(base, "blank.fits"), bfits_bg.synthetic_fits(bfits_bg.Synthetic { width: 128, height: 128, planes: 1 }) { _, _, _ => 0.0 })?
+        std.sys.Fs.write_atomic(at(base, "short.fits"), input[0..input.len() - 5760])?
+        for wrong in ["1.5", "-0.1", "nan"] { assert run_denoise(parsed([at(base, "in.fits"), "-o", at(base, "out.fits"), "--amount=$wrong"])?) == 2 }
+        assert run_denoise(parsed([at(base, "in.fits"), "-o", at(base, "in.fits"), "--amount", "0.5", "--overwrite"])?) == 2
+        assert run_denoise(parsed([at(base, "in.fits"), "-o", at(base, "old.fits"), "--amount", "0.5"])?) == 2
+        assert run_denoise(parsed([at(base, "in.fits"), "-o", at(base, "out.fits"), "--amount", "0.5", "--threads", "0"])?) == 2
+        assert run_denoise(parsed([at(base, "in.fits"), "-o", at(base, "out.fits"), "--amount", "0.5", "--json", at(base, "out.fits")])?) == 2
+        assert run_denoise(parsed([at(base, "blank.fits"), "-o", at(base, "out.fits"), "--amount", "0.5"])?) == 3
+        assert run_denoise(parsed([at(base, "short.fits"), "-o", at(base, "out.fits"), "--amount", "0.5"])?) == 2
+        assert run_denoise(parsed([at(base, "gone.fits"), "-o", at(base, "out.fits"), "--amount", "0.5"])?) == 1
+        assert std.sys.Fs.read(at(base, "in.fits"))? == input
+        assert std.sys.Fs.read(at(base, "old.fits"))? == std.bytes.of_str("old")
+        assert std.sys.Fs.list(base)?.len() == 4
+    }
+}
+
+test "only the exposed part of an untrimmed frame is denoised and its position follows" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-denoise")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        let plain = bfits_fits.plain_from(stack_with_cards(3))?
+        let framed = plain.framed(bfits_fits.Border { left: 40, top: 6, right: 24, bottom: 10 }, "DATASEC ", [("CRPIX1", 40), ("CRPIX2", 6)])
+        std.sys.Fs.write_atomic(at(base, "plain.fits"), plain.file())?
+        std.sys.Fs.write_atomic(at(base, "framed.fits"), framed.file())?
+        for name in ["plain", "framed"] { assert run_denoise(parsed([at(base, "$name.fits"), "-o", at(base, "$name-out.fits"), "--amount", "0.5"])?) == 0 }
+        let one = std.sys.Fs.read(at(base, "plain-out.fits"))?
+        let two = std.sys.Fs.read(at(base, "framed-out.fits"))?
+        let start = bfits_bg.read_header(one)?.data_at
+        assert one[start..one.len()] == two[bfits_bg.read_header(two)?.data_at..two.len()]
+        let cards = bfits_bg.read_header(one)?.cards
+        let moved_cards = bfits_bg.read_header(two)?.cards
+        for name in WCS_CARDS { assert bfits_bg.card_number(cards, name) == bfits_bg.card_number(moved_cards, name) && card_line(two, name).is_some() }
+        assert bfits_bg.card_number(moved_cards, "CRPIX1") == Option.Some(50.0)
+    }
+}

@@ -1,0 +1,68 @@
+namespace bfits_denoise
+
+pub struct PlaneNoise {
+    pixel: f64
+    blur: f64
+    measured: Vec<f64>
+    predicted: Vec<f64>
+    used: Vec<f64>
+    lucky: Vec<f64>
+}
+
+pub fn shrink_plane(plane: [f32], shape: Shape, balance: Balance, noise: PlaneNoise, calm: [f32], threshold: f64, config: Config) -> Vec<f32> {
+    let pixels = shape.pixels()
+    let change: Vec<f32> = Vec.filled(pixels, 0.0)
+    let rows: Vec<f32> = Vec.filled(pixels, 0.0)
+    let squares: Vec<f32> = Vec.filled(pixels, 0.0)
+    let energy: Vec<f32> = Vec.filled(pixels, 0.0)
+    let coarse: Vec<f32> = Vec.filled(pixels, 0.0)
+    let coarser: Vec<f32> = Vec.filled(pixels, 0.0)
+    let detail: Vec<f32> = Vec.filled(pixels, 0.0)
+    let parent: Vec<f32> = Vec.filled(pixels, 0.0)
+    smooth_into(plane, shape, 0, balance, mut rows, mut coarse)
+    difference_into(plane, coarse, mut detail)
+    for scale in 0..config.scales {
+        let has_parent = scale + 1 < config.scales
+        if has_parent {
+            smooth_into(coarse, shape, scale + 1, balance, mut rows, mut coarser)
+            difference_into(coarse, coarser, mut parent)
+        }
+        let sigma = noise.used[scale]
+        if sigma > 0.0 {
+            energy_into(detail, shape, scale, balance, config, mut squares, mut rows, mut energy)
+            let parent_sigma = if has_parent { noise.used[scale + 1] } else { 0.0 }
+            let gain = Gain {
+                per_sigma: (1.0 / sigma).to_f32(),
+                per_parent_sigma: if parent_sigma > 0.0 { (1.0 / parent_sigma).to_f32() } else { 0.0 },
+                per_variance: (1.0 / (sigma * sigma)).to_f32(),
+                lucky: noise.lucky[scale].to_f32(),
+                threshold: threshold.to_f32(),
+            }
+            add_shrinkage(detail, parent, energy, calm, gain, mut change)
+        }
+        std.mem.swap(mut coarse, mut coarser)
+        std.mem.swap(mut detail, mut parent)
+    }
+    change
+}
+
+@derive(Copy)
+struct Gain {
+    per_sigma: f32
+    per_parent_sigma: f32
+    per_variance: f32
+    lucky: f32
+    threshold: f32
+}
+
+priv fn add_shrinkage(detail: [f32], parent: [f32], energy: [f32], calm: [f32], gain: Gain, mut change: [f32]) {
+    for i in 0..change.len() {
+        let own = detail[i] * gain.per_sigma * calm[i]
+        let above = parent[i] * gain.per_parent_sigma * calm[i]
+        let excess = energy[i] * gain.per_variance * (calm[i] * calm[i]) - gain.lucky
+        let signal = if excess > 0.0 { excess } else { 0.0 }
+        let strength = std.f32.sqrt((own * own + above * above) * signal)
+        let lost = if strength > gain.threshold { gain.threshold / strength } else { 1.0 }
+        change[i] = change[i] - lost * detail[i]
+    }
+}

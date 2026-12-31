@@ -4,6 +4,7 @@ packages/*/.blood/
 /bfits.new
 /bfits-bg
 /bfits-catalog
+/bfits-denoise
 /bfits-solve
 /bfits-spcc
 bench/
