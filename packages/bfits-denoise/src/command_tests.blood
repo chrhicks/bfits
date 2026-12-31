@@ -87,6 +87,70 @@ test "a run keeps the cards and the sky position and says what it did" {
     }
 }
 
+const NEGATIVE_SAMPLES: u64 = 5
+const NOT_FINITE: [[u8; 4]; 4] = [[0x7f, 0xc0, 0, 0], [0xff, 0xc1, 0, 0], [0x7f, 0x80, 0, 0], [0xff, 0x80, 0, 0]]
+
+priv fn with_known_samples(move file: Vec<u8>) -> Vec<u8> fails { bfits_bg.Refusal } {
+    let header = bfits_bg.read_header(file)?
+    let frame = bfits_bg.read_frame(header, file.len())?
+    for plane in 0..frame.planes {
+        for i in 0..NEGATIVE_SAMPLES { file[frame.row_at(plane, 60 + i) + 4 * i] = 0xbd }
+        for i in 0..NOT_FINITE.len() {
+            for b in 0..4 { file[frame.row_at(plane, frame.height - 1) + 4 * (frame.width - 1 - i) + b] = NOT_FINITE[i][b] }
+        }
+    }
+    file
+}
+
+priv fn counted(report: std.json.Value, name: str) -> str fails { std.NotFound } {
+    let .Number(number) = report.get(name)? else { return "not a number" }
+    number.text.clone()
+}
+
+test "no amount at all still counts the negative and the broken samples" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-denoise")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        for planes in [1u64, 3] {
+            let input = with_known_samples(stack_with_cards(planes))?
+            std.sys.Fs.write_atomic(at(base, "in.fits"), input)?
+            for extra in [["--threads", "1"], ["--threads", "3"], ["--exclude-header", "SITELAT"]] {
+                assert run_denoise(parsed([at(base, "in.fits"), "-o", at(base, "out.fits"), "--amount", "0", "--json", at(base, "r.json"), "--overwrite", extra[0].clone(), extra[1].clone()])?) == 0
+                let output = std.sys.Fs.read(at(base, "out.fits"))?
+                if extra[0] == "--threads" { assert output == input }
+                let from = bfits_bg.read_header(input)?.data_at
+                let to = bfits_bg.read_header(output)?.data_at
+                let bytes = 256 * 192 * 4 * planes
+                assert output[to..to + bytes] == input[from..from + bytes]
+                let report = std.json.decode_value_bytes(std.sys.Fs.read(at(base, "r.json"))?, 16)?
+                assert counted(report, "negativeOutput")? == "${NEGATIVE_SAMPLES * planes}"
+                assert counted(report, "nonFiniteInput")? == "${NOT_FINITE.len() * planes}"
+                assert counted(report, "leftAtOverflow")? == "0"
+            }
+        }
+    }
+}
+
+test "a report that cannot be written leaves no result and keeps an old one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-denoise")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        std.sys.Fs.write_atomic(at(base, "in.fits"), stack_with_cards(3))?
+        std.sys.Fs.write_atomic(at(base, "old.fits"), "old")?
+        std.sys.Fs.create_dir_mode(at(base, "sealed"), 0o500)?
+        for extra in [["--amount", "0", "--threads", "2"], ["--amount", "0", "--exclude-header", "SITELAT"], ["--amount", "0.38", "--threads", "2"]] {
+            for name in ["out.fits", "old.fits"] {
+                assert run_denoise(parsed([at(base, "in.fits"), "-o", at(base, name), "--json", at(base, "sealed/r.json"), "--overwrite", extra[0].clone(), extra[1].clone(), extra[2].clone(), extra[3].clone()])?) == 1
+            }
+        }
+        assert std.sys.Fs.read(at(base, "old.fits"))? == std.bytes.of_str("old")
+        assert std.sys.Fs.list(base)?.len() == 3
+        assert std.sys.Fs.list(at(base, "sealed"))?.is_empty()
+    }
+}
+
 test "a run that cannot be right leaves no file" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let folder = std.test.TempDir.with_prefix("bfits-denoise")?

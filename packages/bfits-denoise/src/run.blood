@@ -5,6 +5,8 @@ const EXIT_FAILED: u8 = 1
 const EXIT_REFUSED: u8 = 2
 const EXIT_NO_ANSWER: u8 = 3
 
+struct ReportFault { reason: str }
+
 pub fn run_denoise(options: Denoise) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     try { denoise(options)? } catch {
         bfits_bg.Refusal { reason } => {
@@ -14,6 +16,10 @@ pub fn run_denoise(options: Denoise) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
         TooLittleSky { samples } => {
             say("only $samples empty sky pixels were found, too few to measure the noise. No result file was written")
             EXIT_NO_ANSWER
+        },
+        ReportFault { reason } => {
+            say("--json failed: $reason. No result file was written")
+            EXIT_FAILED
         },
         std.sys.IoError { kind, .. } => {
             say("${bfits_bg.io_reason(kind)}. No result file was written")
@@ -28,7 +34,7 @@ pub fn run_denoise(options: Denoise) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
 
 priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("${bfits_bg.PROGRAM_NAME}: $text") }
 
-priv fn denoise(options: Denoise) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { bfits_bg.Refusal, TooLittleSky, std.sys.IoError, std.os.Errno } {
+priv fn denoise(options: Denoise) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { bfits_bg.Refusal, TooLittleSky, ReportFault, std.sys.IoError, std.os.Errno } {
     let started = std.sys.Clock.now()
     let config = config_from(options)?
     let excluded = bfits_fits.excluded_cards(options.exclude_header) catch { bfits_fits.Fault { reason } => fail bfits_bg.Refusal { reason } }
@@ -44,21 +50,12 @@ priv fn denoise(options: Denoise) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     let is_untouched = options.amount == 0.0
     let picture_end = frame.data_at + frame.data_bytes()
     let is_only_picture = picture.is_in_place() && picture.index == 0 && !picture.has_others && file.len() - picture_end < bfits_bg.BLOCK_BYTES
-    if is_untouched && is_only_picture && excluded.is_empty() {
-        let copying = std.sys.Clock.now()
-        write_parts(places.result.path, file, [], config)?
-        let ended = std.sys.Clock.now()
-        return finish(options, places, frame, config, workers, Findings { noise: .None }, StageTimes { open_ns: copying - started, write_ns: ended - copying, total_ns: ended - started })
-    }
+    if is_untouched && is_only_picture && excluded.is_empty() { return keep_pixels(file, [], file, options, places, frame, config, workers, started)? }
     let unpacked: Vec<u8> = if picture.is_in_place() { [] } else { picture.unpacked(file, workers) catch { bfits_fits.Fault { reason } => fail bfits_bg.Refusal { reason } } }
     let pixels = if picture.is_in_place() { file } else { unpacked.view_of() }
     let head = result_header(picture.head, excluded, frame, options.amount, config)
+    if is_untouched { return keep_pixels(head.view_of(), pixels[frame.data_at..frame.data_at + frame.data_bytes()], pixels, options, places, frame, config, workers, started)? }
     let opened = std.sys.Clock.now()
-    if is_untouched {
-        write_parts(places.result.path, head.view_of(), pixels[frame.data_at..frame.data_at + frame.data_bytes()], config)?
-        let ended = std.sys.Clock.now()
-        return finish(options, places, frame, config, workers, Findings { noise: .None }, StageTimes { open_ns: opened - started, write_ns: ended - opened, total_ns: ended - started })
-    }
     let noise = measure_noise(pixels, frame, config, workers)?
     let measured = std.sys.Clock.now()
     let stars = find_stars(pixels, frame, noise, config, workers)
@@ -66,7 +63,13 @@ priv fn denoise(options: Denoise) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     let change = find_change(pixels, frame, noise, stars, config, workers)
     if config.star_care is .Refund && stars is .Some(map) { refund_stars(mut change, frame, map, config, workers) }
     let changed = std.sys.Clock.now()
-    let written = write_changed(places.result.path, head.view_of(), pixels, frame, change, options.amount, config, workers)?
+    let result = create_result(places, config)?
+    let written = try { stream_changed(result, head.view_of(), pixels, frame, change, options.amount, config, workers)? } catch {
+        e => {
+            std.sys.AtomicFile.abort(move result)
+            fail e
+        },
+    }
     let ended = std.sys.Clock.now()
     let times = StageTimes {
         open_ns: opened - started,
@@ -77,7 +80,23 @@ priv fn denoise(options: Denoise) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         write_ns: written.write_ns,
         total_ns: ended - started,
     }
-    finish(options, places, frame, config, workers, Findings { noise: .Some(noise), stars, tally: written.tally }, times)
+    deliver(move result, options, places, frame, config, workers, Findings { noise: .Some(noise), stars, tally: written.tally }, times)?
+}
+
+priv fn keep_pixels(head: [u8], body: [u8], pixels: [u8], options: Denoise, places: OutputPlaces, frame: bfits_bg.Frame, config: Config, workers: u64, started: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ReportFault, std.sys.IoError } {
+    let opened = std.sys.Clock.now()
+    let result = create_result(places, config)?
+    try { stream_parts(result, head, body)? } catch {
+        e => {
+            std.sys.AtomicFile.abort(move result)
+            fail e
+        },
+    }
+    let written = std.sys.Clock.now()
+    let tally = if options.json.is_some() { kept_tally(pixels, frame, config, workers) } else { Tally {} }
+    let ended = std.sys.Clock.now()
+    let times = StageTimes { open_ns: opened - started, render_ns: ended - written, write_ns: written - opened, total_ns: ended - started }
+    deliver(move result, options, places, frame, config, workers, Findings { noise: .None, tally }, times)?
 }
 
 pub fn result_header(head: [u8], excluded: [str], frame: bfits_bg.Frame, amount: f64, config: Config) -> std.bytes.Bytes {
@@ -98,16 +117,7 @@ pub fn result_header(head: [u8], excluded: [str], frame: bfits_bg.Frame, amount:
     bfits_bg.HeaderWriter.finish(move out)
 }
 
-priv fn write_parts(path: str, head: [u8], body: [u8], config: Config) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let out = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(path), config.output_file_mode)?
-    try { stream_parts(out, head, body)? } catch {
-        e => {
-            std.sys.AtomicFile.abort(move out)
-            fail e
-        },
-    }
-    std.sys.AtomicFile.commit(move out)?
-}
+priv fn create_result(places: OutputPlaces, config: Config) -> std.sys.AtomicFile needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.AtomicFile.create_os(std.path.OsPath.from_str(places.result.path), config.output_file_mode)? }
 
 priv fn stream_parts(out: std.sys.AtomicFile, head: [u8], body: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.AtomicFile.write_all(out, head)?
@@ -120,20 +130,6 @@ priv fn stream_parts(out: std.sys.AtomicFile, head: [u8], body: [u8]) needs { st
 struct Written {
     tally: Tally
     write_ns: u64
-}
-
-priv fn write_changed(path: str, head: [u8], pixels: [u8], frame: bfits_bg.Frame, change: Change, amount: f64, config: Config, workers: u64) -> Written needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
-    let out = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(path), config.output_file_mode)?
-    let written = try { stream_changed(out, head, pixels, frame, change, amount, config, workers)? } catch {
-        e => {
-            std.sys.AtomicFile.abort(move out)
-            fail e
-        },
-    }
-    let committing = std.sys.Clock.now()
-    std.sys.AtomicFile.commit(move out)?
-    written.write_ns += std.sys.Clock.now() - committing
-    written
 }
 
 priv fn stream_changed(out: std.sys.AtomicFile, head: [u8], pixels: [u8], frame: bfits_bg.Frame, change: Change, amount: f64, config: Config, workers: u64) -> Written needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -150,23 +146,33 @@ priv fn stream_changed(out: std.sys.AtomicFile, head: [u8], pixels: [u8], frame:
     Written { tally: renderer.tally, write_ns }
 }
 
-priv fn finish(options: Denoise, places: OutputPlaces, frame: bfits_bg.Frame, config: Config, workers: u64, found: Findings, times: StageTimes) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    if options.json.is_none() { return EXIT_DONE }
+priv fn deliver(move result: std.sys.AtomicFile, options: Denoise, places: OutputPlaces, frame: bfits_bg.Frame, config: Config, workers: u64, found: Findings, times: StageTimes) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { ReportFault, std.sys.IoError } {
+    try { if options.json.is_some() { write_report(places.report, options, frame, config, workers, found, times)? } } catch {
+        e => {
+            std.sys.AtomicFile.abort(move result)
+            fail e
+        },
+    }
+    try { std.sys.AtomicFile.commit(move result)? } catch {
+        e => {
+            if places.report is .Some(place) {
+                try { std.sys.Fs.remove(place.path)? } catch { std.sys.IoError { kind, .. } => say("the --json file could not be removed: ${bfits_bg.io_reason(kind)}") }
+            }
+            fail e
+        },
+    }
+    EXIT_DONE
+}
+
+priv fn write_report(place: Option<OutputPlace>, options: Denoise, frame: bfits_bg.Frame, config: Config, workers: u64, found: Findings, times: StageTimes) needs { std.sys.Fs, std.sys.Stdio } fails { ReportFault } {
     try {
         let text = report_text(frame, options, config, workers, found, times)?
-        match places.report {
-            .Some(place) => std.sys.Fs.write_atomic(place.path, text)?,
+        match place {
+            .Some(file) => std.sys.Fs.write_atomic(file.path, text)?,
             .None => std.sys.Stdio.write_out(text)?,
         }
-        EXIT_DONE
     } catch {
-        std.json.Bad { .. } => {
-            say("the result file is complete, but --json failed: the measurements could not be written as JSON")
-            EXIT_FAILED
-        },
-        std.sys.IoError { kind, .. } => {
-            say("the result file is complete, but --json failed: ${bfits_bg.io_reason(kind)}")
-            EXIT_FAILED
-        },
+        std.json.Bad { .. } => fail ReportFault { reason: "the measurements could not be written as JSON" },
+        std.sys.IoError { kind, .. } => fail ReportFault { reason: bfits_bg.io_reason(kind) },
     }
 }

@@ -65,7 +65,7 @@ pub fn report_text(frame: bfits_bg.Frame, options: Denoise, config: Config, work
         .None => w.field_u64("stars", 0),
     }
     w.field_u64("negativeOutput", found.tally.negative)
-    w.field_u64("nonFiniteInput", found.tally.replaced)
+    w.field_u64("nonFiniteInput", found.tally.non_finite)
     w.field_u64("leftAtOverflow", found.tally.kept_as_is)
     w.key("milliseconds")
     w.begin_object()

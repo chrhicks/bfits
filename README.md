@@ -279,6 +279,7 @@ bfits denoise stack.fit --amount 0.4 --out quiet.fit --overwrite --json report.j
 - `--method starlet-nlm` (default) shrinks starlet details that are no stronger than noise, then averages patches that look alike. `starlet` leaves out the averaging and is faster; `raw-nlm` only averages.
 - `--stars light` (default) takes the correction back where a found star is brighter than the noise. `disc` leaves a soft disc around every star alone, `refund` pays back the light a star lost, and `none` does nothing for stars.
 - The noise is measured in the picture itself, in dark sky away from stars, and followed across the frame, so bright nebulae and unevenly covered edges get their own level. With too little empty sky the run ends with exit code `3` and writes no file.
+- `--json` also counts the negative samples in the result and the `NaN` and infinite samples in the input, at `--amount 0` too. If the report can't be written, the run ends with exit code `1` and leaves no result file.
 - Samples that are exactly `0`, `NaN` or infinite in any colour count as missing. They stay out of every neighbour's average; `0` stays `0`, and `NaN` and infinite samples become `0`.
 - Run it on linear data, after `background` and `spcc` and before any stretch.
 
