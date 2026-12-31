@@ -1,0 +1,269 @@
+namespace bfits_wasm.spcc
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Asked {
+    pub sensor: str = ""
+    pub sensor_type: Option<str> = .None
+    pub filter: Vec<str> = []
+    pub red_filter: Option<str> = .None
+    pub green_filter: Option<str> = .None
+    pub blue_filter: Option<str> = .None
+    pub narrowband: Option<str> = .None
+    pub wb_ref: str = "Average Spiral Galaxy"
+    pub min_stars: Option<u64> = .None
+    pub no_bg_neutralize: bool = false
+    pub bands: u64 = 1
+    pub hdu: Option<str> = .None
+    pub no_trim: bool = false
+    pub exclude_header: Vec<str> = []
+}
+
+priv fn command(asked: Asked) -> bfits_spcc.Spcc fails { bfits_spcc.Refusal } {
+    let sensor_type = Option<bfits_spcc.SensorType>.None
+    if asked.sensor_type is .Some(kind) {
+        sensor_type = match kind {
+            "osc" => Option.Some(bfits_spcc.SensorType.Osc),
+            "mono" => Option.Some(bfits_spcc.SensorType.Mono),
+            _ => fail bfits_spcc.Refusal { reason: "sensorType must be osc or mono" },
+        }
+    }
+    let nowhere = Option.Some(std.path.OsPath.from_str(""))
+    bfits_spcc.Spcc {
+        input: nowhere.clone(),
+        sensor: if asked.sensor.is_empty() { .None } else { .Some(asked.sensor.clone()) },
+        sensor_type,
+        filter: asked.filter.clone(),
+        out: nowhere,
+        wb_ref: asked.wb_ref.clone(),
+        overwrite: false,
+        json: .None,
+        preview: .None,
+        threads: 1,
+        min_stars: asked.min_stars,
+        bg_neutralize: false,
+        no_bg_neutralize: asked.no_bg_neutralize,
+        red_filter: asked.red_filter.clone(),
+        green_filter: asked.green_filter.clone(),
+        blue_filter: asked.blue_filter.clone(),
+        narrowband: asked.narrowband.clone(),
+        spcc_db: .None,
+        gaia_cache: .None,
+        gaia_catalog: .None,
+        gaia_mirror: .None,
+        gaia_source: .Local,
+        offline: true,
+        network_timeout: .None,
+        solve: false,
+        catalog: .None,
+        hdu: asked.hdu.clone(),
+        no_trim: asked.no_trim,
+        exclude_header: asked.exclude_header.clone(),
+        list_sensors: false,
+        list_filters: false,
+        list_wb_refs: false,
+    }
+}
+
+struct Opened {
+    picture: bfits_fits.Picture
+    header: bfits_bg.Header
+    frame: bfits_bg.Frame
+    map: bfits_spcc.SkyMap
+}
+
+priv fn open(file: [u8], asked: Asked, config: bfits_spcc.Config) -> Opened fails { bfits_spcc.Refusal, bfits_bg.Refusal, bfits_wasm.reply.Refused } {
+    let picture = bfits_wasm.fits.opened(file, bfits_fits.Ask { hdu: asked.hdu.clone(), is_whole: asked.no_trim })?
+    let header = bfits_bg.Header { data_at: picture.pixels_at(), ..bfits_bg.read_header(picture.head)? }
+    let frame = bfits_spcc.colour_frame(header, picture.pixels_len(file))?
+    let map = bfits_spcc.read_position(header.cards, frame, config)?
+    Opened { picture, header, frame, map }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Piece {
+    pub shard: str
+    pub first_byte: u64
+    pub bytes: u64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Wanted {
+    pub absent_tiles: u64
+    pub bands: Vec<Vec<Piece>>
+}
+
+pub fn wanted(file: [u8], index: [u8], options: [u8]) -> Wanted fails { bfits_wasm.reply.Refused } {
+    let config = bfits_spcc.Config {}
+    try {
+        let opened = open(file, bfits_wasm.reply.options<Asked>(options)?, config)?
+        let catalogue = bfits_spcc.read_index(index)?
+        let tiles = bfits_spcc.tiles_of(opened.map, config)
+        Wanted { absent_tiles: catalogue.absent_of(tiles), bands: [[Piece { shard: bfits_spcc.shard_name(piece.shard), first_byte: piece.first_byte, bytes: piece.bytes } for piece in bfits_spcc.pieces_for(catalogue, tiles, band, config)] for band in 0..config.band_edges_magnitude.len()] }
+    } catch {
+        bfits_spcc.Refusal { reason } => fail bfits_wasm.reply.Refused { reason }
+        bfits_bg.Refusal { reason } => fail bfits_wasm.reply.Refused { reason }
+        bfits_spcc.TableFault { reason } => fail bfits_wasm.reply.Refused { reason: "the star index can't be used: $reason" }
+        bfits_wasm.reply.Refused { reason } => fail bfits_wasm.reply.Refused { reason }
+    }
+}
+
+priv fn wanted_text(file: [u8], index: [u8], options: [u8]) -> Vec<u8> fails { bfits_wasm.reply.Refused } { bfits_wasm.reply.json(wanted(file, index, options)?) }
+
+@export("bfits_spcc_wanted")
+pub fn bfits_spcc_wanted(file: [u8], index: [u8], options: [u8], mut out: [u8], mut note: [u8]) -> i64 { bfits_wasm.reply.give(try wanted_text(file, index, options), mut out, mut note) }
+
+@derive(Copy)
+pub struct Sky {
+    pub index: view [u8]
+    pub head: view [u8]
+    pub spectra: view [u8]
+    pub curves: view [u8]
+}
+
+struct Stars {
+    catalogue: bfits_spcc.CatalogIndex
+    grid: bfits_spcc.Grid
+    tiles: u64
+    in_picture: u64
+    list: bfits_spcc.StarList
+}
+
+priv fn read_piece(bytes: [u8], piece: bfits_spcc.Piece, catalogue: bfits_spcc.CatalogIndex, band: bfits_spcc.Band, grid: bfits_spcc.Grid, mut list: bfits_spcc.StarList) fails { bfits_spcc.TableFault } {
+    for tile in piece.tiles {
+        let (first, last) = piece.block_in(catalogue, tile, band.index)
+        bfits_spcc.check_block(bytes[first..last], catalogue, tile, band)?
+        bfits_spcc.read_block(bytes[first..last], grid, mut list)
+    }
+}
+
+priv fn stars(index: [u8], shard_head: [u8], spectra: [u8], opened: Opened, bands: u64, config: bfits_spcc.Config) -> Stars fails { bfits_spcc.TableFault, bfits_wasm.reply.Refused } {
+    let catalogue = bfits_spcc.read_index(index)?
+    let head = bfits_spcc.read_head(shard_head, config)?
+    head.check_against(catalogue)?
+    let tiles = bfits_spcc.tiles_of(opened.map, config)
+    let list = bfits_spcc.StarList { stars: [], dropped: 0 }
+    let at: u64 = 0
+    for number in 0..bands {
+        let band = bfits_spcc.band_at(number, config)
+        for piece in bfits_spcc.pieces_for(catalogue, tiles, number, config) {
+            if at + piece.bytes > spectra.len() { fail bfits_wasm.reply.Refused { reason: "the star spectra are cut off" } }
+            read_piece(spectra[at..at + piece.bytes], piece, catalogue, band, head.grid, mut list)?
+            at += piece.bytes
+        }
+    }
+    let in_picture = bfits_spcc.count_inside(opened.map, list.stars, config)
+    list.stars.sort_by { a, b => a.id.cmp(b.id) }
+    Stars { catalogue, grid: head.grid, tiles: tiles.len(), in_picture, list }
+}
+
+priv fn curves(packed: [u8]) -> bfits_spcc.CurveFolder fails { bfits_wasm.reply.Refused } {
+    let folder = bfits_spcc.CurveFolder { entries: [], unreadable_files: 0 }
+    for file in bfits_wasm.packed.entries(packed)? {
+        match try bfits_spcc.curve_entries(packed[file.from..file.end], file.name) {
+            .Ok(entries) => { for entry in entries { folder.entries.push(entry.clone()) } },
+            .Err(_) => { folder.unreadable_files += 1 },
+        }
+    }
+    folder
+}
+
+pub fn calibrate(file: [u8], sky: Sky, options: [u8], mut out: [u8], mut note: [u8]) -> u64 needs { std.tasks.Tasks } fails { bfits_wasm.reply.Refused } {
+    try { calibrated(file, sky, bfits_wasm.reply.options<Asked>(options)?, mut out, mut note)? } catch {
+        bfits_spcc.Refusal { reason } => fail bfits_wasm.reply.Refused { reason }
+        bfits_bg.Refusal { reason } => fail bfits_wasm.reply.Refused { reason }
+        bfits_fits.Fault { reason } => fail bfits_wasm.reply.Refused { reason }
+        bfits_spcc.TableFault { reason } => fail bfits_wasm.reply.Refused { reason: "the star spectra can't be used: $reason" }
+        std.json.Bad { .. } => fail bfits_wasm.reply.Refused { reason: "the numbers can't be written as JSON" }
+        bfits_wasm.reply.Refused { reason } => fail bfits_wasm.reply.Refused { reason }
+    }
+}
+
+priv fn calibrated(file: [u8], sky: Sky, asked: Asked, mut out: [u8], mut note: [u8]) -> u64 needs { std.tasks.Tasks } fails { bfits_wasm.reply.Refused, bfits_spcc.Refusal, bfits_bg.Refusal, bfits_fits.Fault, bfits_spcc.TableFault, std.json.Bad } {
+    let config = bfits_spcc.Config {}
+    if asked.bands == 0 || asked.bands > config.band_edges_magnitude.len() { fail bfits_wasm.reply.Refused { reason: "bands must be 1 to ${config.band_edges_magnitude.len()}" } }
+    let command = command(asked)?
+    let job = bfits_spcc.job_from(command)?
+    let excluded = bfits_fits.excluded_cards(asked.exclude_header)?
+    let opened = open(file, asked, config)?
+    let frame = opened.frame
+    let optics = bfits_spcc.optics_from(command, job.sensor, curves(sky.curves)?, config)?
+    let need = bfits_spcc.star_need(command, opened.map.square_degrees(), config)?
+    let known = stars(sky.index, sky.head, sky.spectra, opened, asked.bands, config)?
+    if known.in_picture < config.target_stars && asked.bands < config.band_edges_magnitude.len() { fail bfits_wasm.reply.Refused { reason: "${asked.bands} brightness bands hold ${known.in_picture} stars in the picture, so band ${asked.bands + 1} is needed too" } }
+    let lens = optics.lens_on(known.grid, config)?
+    let unpacked = bfits_wasm.fits.unpacked(file, opened.picture)?
+    let pixels = if opened.picture.is_in_place() { file } else { unpacked.view_of() }
+    let scene = bfits_spcc.Scene { frame, coverage: bfits_bg.find_coverage(pixels, frame, bfits_bg.Config {}, 1), full_scale: bfits_spcc.largest_value(pixels, frame, config, 1) }
+    let selection = bfits_spcc.select_stars(pixels, scene, opened.map, known.list.stars, [lens.clone()], config, 1)
+    if selection.shows_its_stars() && selection.used.len() < need.least && need.least_snr < config.min_snr {
+        let dimmer = bfits_spcc.select_stars(pixels, scene, opened.map, known.list.stars, [lens.clone()], bfits_spcc.Config { min_snr: need.least_snr, ..config.clone() }, 1)
+        if dimmer.used.len() > selection.used.len() { selection = dimmer }
+    }
+    if selection.used.len() < need.least { fail bfits_wasm.reply.Refused { reason: "only ${selection.used.len()} of ${selection.in_picture} Gaia stars in the picture can be used, and ${need.least} are needed. Dropped: ${selection.dropped.text()}" } }
+    let red = bfits_spcc.fit_gain(bfits_spcc.colour_points(selection.used, 0), config)
+    let blue = bfits_spcc.fit_gain(bfits_spcc.colour_points(selection.used, 2), config)
+    if selection.used.len() < config.min_stars {
+        if !selection.shows_its_stars() { fail bfits_wasm.reply.Refused { reason: "most of the few usable stars are not at their place, so the sky position may be wrong" } }
+        if bfits_spcc.loose_fit(red, blue, config) is .Some(fault) { fail bfits_wasm.reply.Refused { reason: "only ${selection.used.len()} stars can be used, and $fault" } }
+    }
+    let gains: [f64; 3] = [red.gain, 1.0, blue.gain]
+    let sky_found = if asked.no_bg_neutralize { Option<bfits_spcc.SkyLevels>.None } else { bfits_spcc.sky_levels(pixels, frame, scene.coverage, gains, config, 1) }
+    if !asked.no_bg_neutralize && sky_found.is_none() { fail bfits_wasm.reply.Refused { reason: "no part of the picture is large and covered enough to measure the sky" } }
+    let pedestal = bfits_spcc.pedestal_level(opened.header.cards)
+    let recipe = match sky_found {
+        .Some(found) => bfits_spcc.Recipe { gains, levels: found.levels, target: found.levels[1] },
+        .None => bfits_spcc.Recipe { gains, levels: [pedestal, pedestal, pedestal], target: pedestal },
+    }
+    let head = bfits_spcc.result_header(opened.picture.head, bfits_bg.kept_metadata(opened.header.cards, excluded), excluded, false, frame, gains, selection.used.len())
+    let whole = head.len() + frame.data_bytes() + bfits_bg.padding_after(frame.data_bytes())
+    if out.len() < whole { return whole }
+    let painting = bfits_spcc.Painting.new(frame, config, 1)
+    let at = std.slice.copy_bytes(mut out, head.view_of())
+    while painting.advance(pixels, frame, scene.coverage, recipe, false, config) {
+        for band in painting.bands { at += std.slice.copy_bytes(mut out[at..], band.bytes) }
+    }
+    std.slice.fill(mut out[at..whole], 0)
+    let warnings = lens.warnings.clone()
+    for warning in optics.warnings { warnings.push(warning.clone()) }
+    if bfits_spcc.filter_card_warning(command, opened.header.cards) is .Some(warning) { warnings.push(warning) }
+    for warning in bfits_spcc.fit_warnings(selection, red, blue, config) { warnings.push(warning.clone()) }
+    let finding = bfits_spcc.Finding {
+        frame,
+        optics,
+        lens,
+        choice: command.gaia_source,
+        is_neutralized: !asked.no_bg_neutralize,
+        is_offline: true,
+        is_solved: false,
+        projection: opened.map.projection.clone(),
+        arcseconds_per_pixel: opened.map.arcseconds_per_pixel(),
+        gaia: bfits_spcc.GaiaSummary { provider: .Local, catalogue: .Some(known.catalogue.name.clone()), grid: known.grid, fallback_reason: .None, tiles: known.tiles, bands: asked.bands, requests: 0, from_cache: 0, fetched: 0, bytes_fetched: 0, magnitude_limit: bfits_spcc.band_at(asked.bands - 1, config).high, faint_bands: 0, stars: known.list.stars.len(), stars_dropped: known.list.dropped },
+        selection,
+        red,
+        blue,
+        recipe,
+        sky: sky_found,
+        uncovered: scene.coverage.uncovered_pixels,
+        tallies: painting.tallies,
+        warnings,
+        need,
+        config: config.clone(),
+        workers: bfits_bg.Workers { requested: 1, effective: 1 },
+        times: bfits_spcc.StageTimes { open_ns: 0, position_ns: 0, gaia_ns: 0, measure_ns: 0, sky_ns: 0, write_ns: 0, total_ns: 0 },
+    }
+    bfits_wasm.reply.tell(bfits_spcc.report_text(finding)?, mut note)
+    whole
+}
+
+@export("bfits_spcc")
+pub fn bfits_spcc_picture(file: [u8], index: [u8], head: [u8], spectra: [u8], curves: [u8], options: [u8], mut out: [u8], mut note: [u8]) -> i64 {
+    provide { std.tasks.PoolTasks } {
+        match try calibrate(file, Sky { index, head, spectra, curves }, options, mut out, mut note) {
+            .Ok(bytes) => bytes.to_i64(),
+            .Err(fault) => bfits_wasm.reply.refuse(fault.reason, mut note),
+        }
+    }
+}

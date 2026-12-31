@@ -1,0 +1,31 @@
+namespace bfits_wasm.packed
+
+pub struct Entry {
+    pub name: str
+    pub from: u64
+    pub end: u64
+}
+
+pub fn entries(bytes: [u8]) -> Vec<Entry> fails { bfits_wasm.reply.Refused } {
+    let list: Vec<Entry> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let name_from = at + 4
+        let name_end = name_from + length_at(bytes, at)?
+        if name_end > bytes.len() { fail cut_off() }
+        let from = name_end + 4
+        let end = from + length_at(bytes, name_end)?
+        if end > bytes.len() { fail cut_off() }
+        let name = std.text.from_utf8_slice(bytes[name_from..name_end]) catch { std.Malformed { .. } => fail bfits_wasm.reply.Refused { reason: "a packed file has a name that is not text" } }
+        list.push(Entry { name, from, end })
+        at = end
+    }
+    list
+}
+
+priv fn cut_off() -> bfits_wasm.reply.Refused { bfits_wasm.reply.Refused { reason: "the packed files are cut off" } }
+
+priv fn length_at(bytes: [u8], at: u64) -> u64 fails { bfits_wasm.reply.Refused } {
+    if at + 4 > bytes.len() { fail cut_off() }
+    std.bytes.load_u32_le(bytes, at).to_u64()
+}

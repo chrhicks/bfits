@@ -66,6 +66,14 @@ pub fn catalogue_cell(index: u64) -> SkyCell {
     cell_at(band, column)
 }
 
+pub fn SkyCell.middle(cell: SkyCell) -> SkyPoint { SkyPoint { ra: cell.left + cell.width / 2.0, dec: (cell.low + cell.high) / 2.0 } }
+
+pub fn SkyCell.farthest(cell: SkyCell) -> f64 {
+    if cell.is_polar() { return cell.high - cell.low }
+    let widest = std.f64.cos(std.f64.min(cell.low.abs(), cell.high.abs()))
+    cell.width / 2.0 * widest + (cell.high - cell.low) / 2.0
+}
+
 pub fn SkyCell.is_polar(cell: SkyCell) -> bool { cell.band == 0 || cell.band == CATALOGUE_BANDS - 1 }
 
 priv fn two_digit(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }

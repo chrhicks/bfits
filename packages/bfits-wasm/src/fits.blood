@@ -1,0 +1,152 @@
+namespace bfits_wasm.fits
+
+const STAR_FIELDS: u64 = 4
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Asked {
+    pub hdu: Option<str> = .None
+    pub no_trim: bool = false
+    pub snr: f64 = 20.0
+    pub shape_snr: f64 = 25.0
+    pub max_shaped: u64 = 300
+    pub saturation: f64 = 60000.0
+    pub hot_fraction: f64 = 0.4
+}
+
+pub fn Asked.ask(asked: Asked) -> bfits_fits.Ask { bfits_fits.Ask { hdu: asked.hdu.clone(), is_whole: asked.no_trim } }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Look {
+    index: u64
+    width: u64
+    height: u64
+    planes: u64
+    sample_bytes: u64
+    data_at: u64
+    data_bytes: u64
+    is_in_place: bool
+    notes: Vec<str>
+    header: str
+}
+
+pub fn opened(file: [u8], ask: bfits_fits.Ask) -> bfits_fits.Picture fails { bfits_wasm.reply.Refused } {
+    bfits_fits.open_picture(file, ask) catch { bfits_fits.Fault { reason } => fail bfits_wasm.reply.Refused { reason } }
+}
+
+pub fn unpacked(file: [u8], picture: bfits_fits.Picture) -> Vec<u8> needs { std.tasks.Tasks } fails { bfits_wasm.reply.Refused } {
+    if picture.is_in_place() { return [] }
+    picture.unpacked(file, 1) catch { bfits_fits.Fault { reason } => fail bfits_wasm.reply.Refused { reason } }
+}
+
+pub fn look(file: [u8], options: [u8]) -> Vec<u8> fails { bfits_wasm.reply.Refused } {
+    let picture = opened(file, bfits_wasm.reply.options<Asked>(options)?.ask())?
+    bfits_wasm.reply.json(Look {
+        index: picture.index,
+        width: picture.width,
+        height: picture.height,
+        planes: picture.planes,
+        sample_bytes: picture.sample_bytes,
+        data_at: picture.pixels_at(),
+        data_bytes: picture.unpacked_bytes(),
+        is_in_place: picture.is_in_place(),
+        notes: picture.notes.clone(),
+        header: std.text.from_utf8_slice(picture.head) ?? "",
+    })
+}
+
+@export("bfits_look")
+pub fn bfits_look(file: [u8], options: [u8], mut out: [u8], mut note: [u8]) -> i64 { bfits_wasm.reply.give(try look(file, options), mut out, mut note) }
+
+pub fn pixels(file: [u8], options: [u8], mut out: [u8]) -> u64 needs { std.tasks.Tasks } fails { bfits_wasm.reply.Refused } {
+    let picture = opened(file, bfits_wasm.reply.options<Asked>(options)?.ask())?
+    let bytes = picture.unpacked_bytes()
+    if out.len() < bytes { return bytes }
+    if picture.is_in_place() {
+        if file.len() < picture.pixels_at() + bytes { fail bfits_wasm.reply.Refused { reason: "truncated" } }
+        std.slice.copy_bytes(mut out, file[picture.pixels_at()..picture.pixels_at() + bytes])
+    } else { std.slice.copy_bytes(mut out, unpacked(file, picture)?) }
+    bytes
+}
+
+@export("bfits_unpack")
+pub fn bfits_unpack(file: [u8], options: [u8], mut out: [u8], mut note: [u8]) -> i64 {
+    provide { std.tasks.PoolTasks } { bfits_wasm.reply.count(try pixels(file, options, mut out), mut note) }
+}
+
+pub fn stars(file: [u8], options: [u8]) -> Vec<f64> needs { std.tasks.Tasks } fails { bfits_wasm.reply.Refused } {
+    let asked = bfits_wasm.reply.options<Asked>(options)?
+    let look = bfits_core.shot.look_at("", file, bfits_core.source.Reading { ask: asked.ask(), threads: 1 })
+    let .Some(shot) = look.shot else { fail bfits_wasm.reply.Refused { reason: look.problem } }
+    let whole = if shot.packing.is_some() { look.unpacked.view_of() } else { file }
+    let limits = bfits_core.stars.Limits { snr: asked.snr, shape_snr: asked.shape_snr, max_shaped: asked.max_shaped, saturation: asked.saturation, hot_fraction: asked.hot_fraction }
+    let list: Vec<f64> = []
+    for star in bfits_core.pose.brightest(bfits_core.floats.find(shot.header.pixels(whole), shot.header, limits, 1)) {
+        for value in [star.x, star.y, star.flux, star.snr] { list.push(value) }
+    }
+    list
+}
+
+@export("bfits_stars")
+pub fn bfits_stars(file: [u8], options: [u8], mut out: [f64], mut note: [u8]) -> i64 {
+    provide { std.tasks.PoolTasks } {
+        match try stars(file, options) {
+            .Ok(list) => {
+                if list.len() <= out.len() { std.slice.copy_from(mut out, list) }
+                (list.len() / STAR_FIELDS).to_i64()
+            },
+            .Err(fault) => bfits_wasm.reply.refuse(fault.reason, mut note),
+        }
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Aligned {
+    votes: u64
+    pairs: u64
+    rms: f64
+    homography: Vec<f64>
+    star_gain: Option<f64>
+}
+
+priv fn star_list(values: [f64]) -> Vec<bfits_core.pose.Star> { [bfits_core.pose.Star { x: values[i * STAR_FIELDS], y: values[i * STAR_FIELDS + 1], flux: values[i * STAR_FIELDS + 2], snr: values[i * STAR_FIELDS + 3] } for i in 0..values.len() / STAR_FIELDS] }
+
+pub fn align(reference: [f64], frame: [f64], width: u64, height: u64) -> Vec<u8> fails { bfits_wasm.reply.Refused } {
+    if width == 0 || height == 0 { fail bfits_wasm.reply.Refused { reason: "the picture has no pixels" } }
+    let first = star_list(reference)
+    let stars = star_list(frame)
+    let middle = bfits_core.align.Homography.identity(width, height)
+    let vote = bfits_core.pose.vote(bfits_core.pose.Shapes.of(first), bfits_core.pose.Shapes.of(stars), middle.centre_x, middle.centre_y)
+    match bfits_core.align.refine(first, stars, vote, width, height) {
+        .Failed { why } => fail bfits_wasm.reply.Refused { reason: why.text() },
+        .Aligned { alignment } => bfits_wasm.reply.json(Aligned { votes: vote.votes, pairs: alignment.pairs.len(), rms: alignment.rms, homography: alignment.map.h.to_vec(), star_gain: bfits_core.normal.star_gain(alignment.pairs) }),
+    }
+}
+
+@export("bfits_align")
+pub fn bfits_align(reference: [f64], frame: [f64], width: u32, height: u32, mut out: [u8], mut note: [u8]) -> i64 { bfits_wasm.reply.give(try align(reference, frame, width.to_u64(), height.to_u64()), mut out, mut note) }
+
+priv fn encoded(answer: Result<Vec<u8>, image.Error>) -> Vec<u8> fails { bfits_wasm.reply.Refused } {
+    match answer {
+        .Ok(bytes) => bytes.clone(),
+        .Err(_) => fail bfits_wasm.reply.Refused { reason: "the picture can't be encoded" },
+    }
+}
+
+pub fn png16(samples: [u16], width: u32, height: u32, colours: u32) -> Vec<u8> fails { bfits_wasm.reply.Refused } {
+    if colours != 1 && colours != 3 || samples.len() != width.to_u64() * height.to_u64() * colours.to_u64() { fail bfits_wasm.reply.Refused { reason: "the samples don't fit the size" } }
+    encoded(try image.png_encode_16(image.Image16 { width, height, color: if colours == 1 { .Gray } else { .Rgb }, samples: samples.to_vec() }))?
+}
+
+@export("bfits_png16")
+pub fn bfits_png16(samples: [u16], width: u32, height: u32, colours: u32, mut out: [u8], mut note: [u8]) -> i64 { bfits_wasm.reply.give(try png16(samples, width, height, colours), mut out, mut note) }
+
+pub fn jpeg(pixels: [u8], width: u32, height: u32, quality: u32) -> Vec<u8> fails { bfits_wasm.reply.Refused } {
+    if pixels.len() != width.to_u64() * height.to_u64() * 4 { fail bfits_wasm.reply.Refused { reason: "the pixels don't fit the size" } }
+    encoded(try image.jpeg_encode(image.Image { w: width, h: height, pixels: pixels.to_vec() }, quality))?
+}
+
+@export("bfits_jpeg")
+pub fn bfits_jpeg(pixels: [u8], width: u32, height: u32, quality: u32, mut out: [u8], mut note: [u8]) -> i64 { bfits_wasm.reply.give(try jpeg(pixels, width, height, quality), mut out, mut note) }

@@ -405,7 +405,7 @@ bfits stack lights/ --out stack.fit \
 
 ## Workspace
 
-The repository is an eight-package Blood workspace (`workspace.blood`) with no
+The repository is a nine-package Blood workspace (`workspace.blood`) with no
 dependencies beyond Blood's standard library, its `image`, `http` and `tls.awslc`
 packages (the last one links AWS-LC) and on Linux `mallopt` from glibc, which keeps
 `stack` within `--max-mem`. No command needs another program:
@@ -417,7 +417,32 @@ packages (the last one links AWS-LC) and on Linux `mallopt` from glibc, which ke
 - `packages/bfits-solve/` — standalone `bfits_solve` plate solver, wired into `bfits solve` (`bfits_solve.run_solve`).
 - `packages/bfits-spcc/` — standalone `bfits_spcc` colour calibration, wired into `bfits spcc` (`bfits_spcc.run_spcc`).
 - `packages/bfits-catalog/` — standalone `bfits_catalog` star catalogue builder and checker, wired into `bfits catalog` (`bfits_catalog.run_catalog`).
-- `packages/bfits-tools/` — the last four as programs of their own, such as `blood build --release bfits_tools.solve.main -o bfits-solve`.
+- `packages/bfits-wasm/` — `bfits_wasm`, the same arithmetic as WebAssembly modules that work on byte buffers (see below).
+- `packages/bfits-tools/` — `bfits_bg`, `bfits_solve`, `bfits_spcc` and `bfits_catalog` as programs of their own, such as `blood build --release bfits_tools.solve.main -o bfits-solve`.
+
+### WebAssembly
+
+`packages/bfits-wasm/` holds six modules that need nothing from their host: no imports, no files, no network.
+
+```sh
+for name in fits bg solve spcc stack live; do
+  blood build --release bfits_wasm.$name --target wasm32-unknown-unknown --emit cdylib -o bfits-$name.wasm
+done
+```
+
+| Module | Functions |
+| --- | --- |
+| `fits` | `bfits_look`, `bfits_unpack`, `bfits_stars`, `bfits_align`, `bfits_png16`, `bfits_jpeg` |
+| `bg` | `bfits_background` |
+| `solve` | `bfits_solve_tiles` names the catalogue files a picture may need, `bfits_solve` takes them. Without `ra`, `dec`, `radius` and `fov` (or `fovMax` up to 15) that is all 1476, 1.3 GB for D80 |
+| `spcc` | `bfits_spcc_wanted` names the pieces of the Gaia catalogue, `bfits_spcc` takes them |
+| `stack` | `bfits_stack_open`, `_begin`, `_calibration`, `_calibration_rows`, `_light`, `_align`, `_window`, `_draw`, `_combine`, `_finish`, `_pixels`, `_reply`, `_close` |
+| `live` | `bfits_live_open`, `_begin`, `_calibration`, `_calibration_rows`, `_light`, `_pixels`, `_weights`, `_picture`, `_reply`, `_close` |
+
+- **Calling:** run `__wasm_call_ctors()` once if it is exported. A buffer is a pointer and a length, from `blood_alloc(bytes, 16)`, where 0 means out of memory. Memory can grow in any call, so make typed array views again after each one. Drop the instance after a trap.
+- **Answers:** functions return a length or a count as a BigInt. If `out` is too small, the length needed is returned and nothing is written; `bfits_stack_reply` and `bfits_live_reply` give the last JSON reply of a session again. `-1` means refused, with the reason as text ending in a zero byte in `note`. Options are JSON with the names and defaults of the command line, and unknown names are refused.
+- **Calibration:** give the sets in the order darks, offset (dark flats or bias), flats. `_begin` starts a set, `_calibration` takes each whole file, and `_calibration_rows` takes the same 64 rows of all its files, one after the other, until it returns 0. Which dark set fits a light is the caller's choice.
+- **Stacking within memory:** `bfits_stack_light` measures one light at a time and keeps none. `bfits_stack_align` picks bands that fit in `maxMebibytes`, and refuses if none do. For every band, `_window` gives the rows needed of each light, `_draw` takes them and `_combine` clips and averages them, and returns how many bands are left. Only one window of rows is in memory at a time, and the picture is the same for any bands.
 
 ## License
 

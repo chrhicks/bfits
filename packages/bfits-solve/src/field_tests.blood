@@ -149,3 +149,41 @@ test "the border pass counts stars of neighbouring tiles" {
         assert completed[0].tally.seen >= 20 && completed[0].tally.hits + 2 >= completed[0].tally.seen
     }
 }
+
+test "the listed catalogue files are all a search near a place can read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.with_prefix("bfits-solve")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let base = std.test.TempDir.path(folder).clone()
+        write_made_sky("$base/sky")?
+        let config = Config {}
+        let places: [(f64, f64, f64); 5] = [(150.0, 12.0, 0.0), (359.6, -33.0, 1.5), (40.0, 88.5, 1.0), (200.0, -71.0, 2.0), (80.0, 5.0, 9.0)]
+        for i in 0..places.len() {
+            let place = places[i]
+            let shot = Shot { ra_degrees: place.0, dec_degrees: place.1, height_degrees: 2.5 }
+            let file = stored(made_field("$base/sky", shot)?, .Unsigned, ExtraCards {})
+            let frame = read_frame(read_header(file)?, file.len())?
+            let light = half_size(file, frame, config, 4)
+            let stars = if sky_mesh(light, config, 4) is .Some(mesh) { find_stars(light, mesh, config, 4) } else { Vec.new<Star>() }
+            let centre = SkyPoint { ra: place.0 * DEGREE, dec: (place.1 - place.2) * DEGREE }
+            let limits = Limits { centre: .Some(centre), radius: 3.0 * DEGREE, is_radius_strict: true, hinted_heights: .None, strict_heights: .Some(Heights { least_degrees: 2.3, most_degrees: 2.7 }) }
+            let needed = files_needed(frame, limits, config)
+            assert needed.len() < CATALOGUE_TILES / 4
+            let some = "$base/some$i"
+            std.sys.Fs.create_dir(some)?
+            for tile in needed {
+                let name = catalogue_cell(tile).name_in(.D05)
+                write_unsynced("$some/$name", std.sys.Fs.read("$base/sky/$name")?)?
+            }
+            let whole = solve_with(Catalogue { folder: "$base/sky", depth: .D05 }, stars, frame, limits, config, 4)?
+            let part = solve_with(Catalogue { folder: some, depth: .D05 }, stars, frame, limits, config, 4)?
+            assert whole.progress.hypotheses == part.progress.hypotheses && whole.progress.verified == part.progress.verified
+            match whole.ending {
+                .Solved(solution) => { assert i < 4 && part.ending is .Solved(other) && separation(other.wcs.middle, solution.wcs.middle) == 0.0 && other.matched == solution.matched },
+                .Unsolved(_) => { assert i == 4 && part.ending is .Unsolved(_) },
+            }
+        }
+        let open = Limits { centre: .Some(SkyPoint { ra: 0.0, dec: 0.0 }), radius: 0.1, is_radius_strict: false, hinted_heights: .None, strict_heights: .None }
+        assert files_needed(Frame { width: 100, height: 100, planes: 1, axes: 2, data_at: 0, samples: .Whole, zero: 0.0, scale: 1.0, blank: .None, row_order: .None }, open, config).len() == CATALOGUE_TILES
+    }
+}

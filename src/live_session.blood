@@ -246,13 +246,14 @@ priv fn Session.measure(mut session: Session, shot: bfits_core.shot.Shot, mut ad
     added.costs.calibrate = std.perf.now_ns() - start
     let file = if shot.packing.is_some() { session.unpacked.view_of() } else { session.file.view_of() }
     let before_sky = std.perf.now_ns()
-    let tiles = session.calibration.ready(file, shot.header, dark, session.settings.hot, threads, mut added)
+    let ready = bfits_core.live_frame.ready(file, shot.header, mut session.calibration.masters, session.calibration.dead, dark, session.settings.hot, threads)
+    added.hot_pixels = ready.hot_pixels
     let before_stars = std.perf.now_ns()
     let catalogue = bfits_core.floats.find(shot.header.pixels(file), shot.header, session.settings.stars, threads)
     let before_align = std.perf.now_ns()
     let stars = bfits_core.normal.without_vignetting(bfits_core.pose.brightest(catalogue), session.calibration.masters)
     let measured = bfits_core.register.Measured { stars: catalogue.stars.len(), hfd: catalogue.hfd, elongation: catalogue.elongation, votes: 0, pairs: 0, failure: .None, found: .None }
-    let why = bfits_core.live_frame.align(session.lead, stars, tiles, shot.header, session.settings.max_rms, threads, mut measured)
+    let why = bfits_core.live_frame.align(session.lead, stars, ready.tiles, shot.header, session.settings.max_rms, threads, mut measured)
     added.costs.sky = before_stars - before_sky
     added.costs.stars = before_align - before_stars
     added.costs.align = std.perf.now_ns() - before_align
@@ -327,17 +328,6 @@ priv fn Calibration.master_of(mut calibration: Calibration, group: u64, header: 
     place
 }
 
-priv fn Calibration.ready(mut calibration: Calibration, file: [u8], header: bfits_core.fits.Header, dark: Option<u64>, rule: bfits_core.live_hot.Rule, threads: u64, mut added: Added) -> Vec<bfits_core.normal.Tile> needs { std.tasks.Tasks } {
-    if dark.is_some() { return bfits_core.normal.tiles_by(.Clipped, file, header, calibration.masters, dark, threads) }
-    let raw = bfits_core.normal.tiles_by(.Clipped, file, header, bfits_core.cal.uncalibrated(), .None, threads)
-    if calibration.masters.flagged.is_empty() { calibration.masters.flagged.push(bfits_core.plane.Mask.new(header.width, header.height)) }
-    bfits_core.live_hot.find(file, header, raw, rule, threads, mut calibration.masters.flagged[0])
-    added.hot_pixels = .Some(calibration.masters.flagged[0].count())
-    if calibration.dead is .Some(dead) { calibration.masters.flagged[0].add(dead) }
-    if calibration.masters.relief.is_none() { return raw }
-    bfits_core.normal.tiles_by(.Clipped, file, header, calibration.masters, .None, threads)
-}
-
 pub fn Session.is_empty(session: Session) -> bool { session.lead.is_none() }
 
 pub fn Session.notes(session: Session) -> Vec<str> {
@@ -355,11 +345,7 @@ pub fn Session.reference(session: Session) -> Option<bfits_core.shot.Shot> { if 
 
 pub fn Session.ground(session: Session) -> bfits_core.live_render.Ground {
     let .Some(lead) = session.lead else { return bfits_core.live_render.Ground { sky: [0.0; 3], pedestal: 0.0 } }
-    let colours = bfits_core.cal.colours(lead.shot.header.sensor)
-    bfits_core.live_render.Ground {
-        sky: lead.levels.sky,
-        pedestal: bfits_core.picture.room_below([lead.levels.sky[i] for i in 0..colours], [lead.levels.noise[i] for i in 0..colours]),
-    }
+    bfits_core.live_render.Ground.under(lead.levels, bfits_core.cal.colours(lead.shot.header.sensor))
 }
 
 pub fn Session.is_bottom_up(session: Session) -> bool { if session.lead is .Some(lead) { lead.shot.header.bottom_up } else { false } }

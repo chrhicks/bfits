@@ -1,0 +1,250 @@
+namespace bfits_wasm.live
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Asked {
+    pub accumulate_bin: u64 = 1
+    pub warp: str = "auto"
+    pub hdu: Option<str> = .None
+    pub no_trim: bool = false
+    pub snr: f64 = 20.0
+    pub shape_snr: f64 = 25.0
+    pub max_shaped: u64 = 300
+    pub saturation: f64 = 60000.0
+    pub hot_fraction: f64 = 0.4
+    pub cal_sigma_low: f64 = 3.0
+    pub cal_sigma_high: f64 = 3.0
+    pub hot_sigma: f64 = 10.0
+    pub lone_sigma: f64 = 5.0
+    pub lone_beside: f64 = 0.05
+    pub lone_beside_sigma: f64 = 3.0
+    pub max_rms: f64 = 0.5
+}
+
+struct Choices {
+    bin: u64
+    kernel: bfits_core.warp.Kernel
+    stars: bfits_core.stars.Limits
+    hot: bfits_core.live_hot.Rule
+    max_rms: f64
+}
+
+pub struct Session {
+    choices: Choices
+    bench: bfits_wasm.calibration.Bench
+    dead: Option<bfits_core.plane.Mask>
+    lead: Option<bfits_core.live_frame.Lead>
+    canvas: bfits_core.live_accum.Canvas
+    frames: u64
+    said: Vec<u8>
+}
+
+priv fn refused(reason: str) -> bfits_wasm.reply.Refused { bfits_wasm.reply.Refused { reason: reason.clone() } }
+
+pub fn open(options: [u8]) -> Session fails { bfits_wasm.reply.Refused } {
+    let asked = bfits_wasm.reply.options<Asked>(options)?
+    if asked.accumulate_bin != 1 && asked.accumulate_bin != 2 && asked.accumulate_bin != 4 { fail refused("accumulateBin must be 1, 2 or 4") }
+    let rules = bfits_core.cal.Rules {
+        limits: bfits_core.winsor.Limits { low: bfits_wasm.stack.above_zero("calSigmaLow", asked.cal_sigma_low)?, high: bfits_wasm.stack.above_zero("calSigmaHigh", asked.cal_sigma_high)? },
+        hot_sigma: bfits_wasm.stack.above_zero("hotSigma", asked.hot_sigma)?,
+        threads: 1,
+    }
+    Session {
+        choices: Choices {
+            bin: asked.accumulate_bin,
+            kernel: match asked.warp {
+                "auto" => if asked.accumulate_bin == 4 { bfits_core.warp.Kernel.Linear } else { bfits_core.warp.Kernel.Cubic },
+                "cubic" => bfits_core.warp.Kernel.Cubic,
+                "bilinear" => bfits_core.warp.Kernel.Linear,
+                _ => fail refused("warp must be auto, cubic or bilinear"),
+            },
+            stars: bfits_core.stars.Limits { snr: bfits_wasm.stack.above_zero("snr", asked.snr)?, shape_snr: asked.shape_snr, max_shaped: asked.max_shaped, saturation: bfits_wasm.stack.above_zero("saturation", asked.saturation)?, hot_fraction: asked.hot_fraction },
+            hot: bfits_core.live_hot.Rule { sigmas: bfits_wasm.stack.above_zero("loneSigma", asked.lone_sigma)?, beside: asked.lone_beside, beside_sigmas: asked.lone_beside_sigma },
+            max_rms: bfits_wasm.stack.above_zero("maxRms", asked.max_rms)?,
+        },
+        bench: bfits_wasm.calibration.Bench.new(bfits_fits.Ask { hdu: asked.hdu.clone(), is_whole: asked.no_trim }, rules),
+        dead: .None,
+        lead: .None,
+        canvas: bfits_core.live_accum.Canvas { width: 0, height: 0, strips: [] },
+        frames: 0,
+        said: [],
+    }
+}
+
+@export("bfits_live_open")
+pub fn bfits_live_open(options: [u8], mut note: [u8]) -> u64 { bfits_wasm.reply.opened(move (try open(options)), mut note) }
+
+pub fn Session.say(mut session: Session, answer: Result<Vec<u8>, bfits_wasm.reply.Refused>, mut out: [u8]) -> Result<u64, bfits_wasm.reply.Refused> {
+    if answer is .Ok(bytes) { session.said = bytes.clone() }
+    bfits_wasm.reply.text(answer, mut out)
+}
+
+@export("bfits_live_reply")
+pub fn bfits_live_reply(handle: u64, mut out: [u8], mut note: [u8]) -> i64 {
+    bfits_wasm.reply.using<Session>(handle, mut note, { mut session => bfits_wasm.reply.text(.Ok(session.said.clone()), mut out) })
+}
+
+@export("bfits_live_close")
+pub fn bfits_live_close(handle: u64) -> bool { std.hot.try_box_drop<Session>(handle) }
+
+pub fn Session.calibration(mut session: Session, file: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { bfits_wasm.reply.Refused } { bfits_wasm.reply.json(session.bench.add(file)?) }
+
+pub fn Session.begin(mut session: Session, options: [u8]) fails { bfits_wasm.reply.Refused } {
+    if session.lead.is_some() { fail refused("calibration comes before the lights") }
+    session.bench.begin(bfits_wasm.reply.options<bfits_wasm.calibration.SetAsked>(options)?)?
+}
+
+@export("bfits_live_begin")
+pub fn bfits_live_begin(handle: u64, options: [u8], mut note: [u8]) -> i64 {
+    bfits_wasm.reply.using<Session>(handle, mut note, { mut session => bfits_wasm.reply.done(try session.begin(options)) })
+}
+
+@export("bfits_live_calibration")
+pub fn bfits_live_calibration(handle: u64, file: [u8], mut out: [u8], mut note: [u8]) -> i64 {
+    provide { std.tasks.PoolTasks } {
+        bfits_wasm.reply.using<Session>(handle, mut note, { mut session => session.say(try session.calibration(file), mut out) })
+    }
+}
+
+pub fn Session.calibration_rows(mut session: Session, rows: [u8]) -> u64 needs { std.tasks.Tasks } fails { bfits_wasm.reply.Refused } {
+    let left = session.bench.take_rows(rows)?
+    if left == 0 && session.bench.masters.relief.is_some() && session.bench.masters.darks.is_empty() { session.dead = .Some(session.bench.masters.flagged.pop() ?? bfits_core.plane.nothing_hidden()) }
+    left
+}
+
+@export("bfits_live_calibration_rows")
+pub fn bfits_live_calibration_rows(handle: u64, rows: [u8], mut note: [u8]) -> i64 {
+    provide { std.tasks.PoolTasks } { bfits_wasm.reply.using<Session>(handle, mut note, { mut session => try session.calibration_rows(rows) }) }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Added {
+    is_added: bool
+    reason: Option<str>
+    frames: u64
+    stars: u64
+    votes: u64
+    pairs: u64
+    rms: Option<f64>
+    homography: Option<Vec<f64>>
+    gain: Option<f64>
+    weight: Option<f64>
+    sky: Option<Vec<f64>>
+    noise: Option<Vec<f64>>
+    hot_pixels: Option<u64>
+}
+
+pub fn Session.add(mut session: Session, file: [u8], dark: i32) -> Vec<u8> needs { std.tasks.Tasks } fails { bfits_wasm.reply.Refused } {
+    if session.bench.is_busy() { fail refused("the last calibration set is not finished") }
+    let group = session.bench.dark_of(dark)?
+    let look = bfits_core.shot.look_at("", file, bfits_core.source.Reading { ask: session.bench.ask.clone(), threads: 1 })
+    let .Some(shot) = look.shot else { fail refused(look.problem) }
+    let header = shot.header
+    session.bench.fit(header)?
+    let whole = if shot.packing.is_some() { look.unpacked.view_of() } else { file }
+    if whole.len() < header.data_at + header.data_len { fail refused("truncated") }
+    let ready = bfits_core.live_frame.ready(whole, header, mut session.bench.masters, session.dead, group, session.choices.hot, 1)
+    let catalogue = bfits_core.floats.find(header.pixels(whole), header, session.choices.stars, 1)
+    let stars = bfits_core.normal.without_vignetting(bfits_core.pose.brightest(catalogue), session.bench.masters)
+    let measured = bfits_core.register.Measured { stars: catalogue.stars.len(), hfd: catalogue.hfd, elongation: catalogue.elongation, votes: 0, pairs: 0, failure: .None, found: .None }
+    let why = bfits_core.live_frame.align(session.lead, stars, ready.tiles, header, session.choices.max_rms, 1, mut measured)
+    let added = Added { is_added: false, reason: .None, frames: session.frames, stars: measured.stars, votes: measured.votes, pairs: measured.pairs, rms: .None, homography: .None, gain: .None, weight: .None, sky: .None, noise: .None, hot_pixels: ready.hot_pixels }
+    if why is .Some(reason) {
+        added.reason = .Some(reason.text())
+        return bfits_wasm.reply.json(added)
+    }
+    let .Some(found) = measured.found else { fail refused("the light could not be placed") }
+    let colours = bfits_core.cal.colours(header.sensor)
+    if session.lead.is_none() {
+        session.lead = .Some(bfits_core.live_frame.Lead { shot: shot.clone(), shapes: bfits_core.pose.Shapes.of(stars), stars, levels: found.levels })
+        session.canvas = bfits_core.live_accum.Canvas.new(header.width / session.choices.bin, header.height / session.choices.bin, colours)
+    }
+    let .Some(lead) = session.lead else { fail refused("no light was added yet") }
+    let blend = bfits_core.live_frame.blend(lead.levels, found, colours)
+    session.canvas.add(whole, session.bench.masters, bfits_core.live_accum.Frame { header, dark: group, map: found.map.clone(), kernel: session.choices.kernel, gain: blend.gain, sky: found.levels.sky, weight: blend.weight }, session.choices.bin, 1)
+    session.frames += 1
+    added.is_added = true
+    added.frames = session.frames
+    added.rms = .Some(found.rms)
+    added.homography = .Some(found.map.h.to_vec())
+    added.gain = .Some(blend.gain)
+    added.weight = .Some(blend.weight)
+    added.sky = .Some(found.levels.sky.to_vec())
+    added.noise = .Some(found.levels.noise.to_vec())
+    bfits_wasm.reply.json(added)
+}
+
+@export("bfits_live_light")
+pub fn bfits_live_light(handle: u64, file: [u8], dark: i32, mut out: [u8], mut note: [u8]) -> i64 {
+    provide { std.tasks.PoolTasks } { bfits_wasm.reply.using<Session>(handle, mut note, { mut session => session.say(try session.add(file, dark), mut out) }) }
+}
+
+priv fn Session.ground(session: Session) -> bfits_core.live_render.Ground fails { bfits_wasm.reply.Refused } {
+    let .Some(lead) = session.lead else { fail refused("no light was added yet") }
+    bfits_core.live_render.Ground.under(lead.levels, session.canvas.colours())
+}
+
+pub fn Session.pixels(session: Session, colour: u64, first: u64, mut out: [f32]) -> u64 fails { bfits_wasm.reply.Refused } {
+    let lift = session.ground()?.lift(colour)
+    let width = session.canvas.width
+    let rows = out.len() / width
+    if colour >= session.canvas.colours() || out.len() % width != 0 || first + rows > session.canvas.height { fail refused("the rows or the colour are outside the picture") }
+    for row in 0..rows { bfits_core.live_render.normalise(session.canvas.sums(colour, first + row), session.canvas.weights(first + row), lift, mut out[row * width..(row + 1) * width]) }
+    rows
+}
+
+@export("bfits_live_pixels")
+pub fn bfits_live_pixels(handle: u64, colour: u32, first: u32, mut out: [f32], mut note: [u8]) -> i64 {
+    bfits_wasm.reply.using<Session>(handle, mut note, { mut session => try session.pixels(colour.to_u64(), first.to_u64(), mut out) })
+}
+
+pub fn Session.weights(session: Session, first: u64, mut out: [f32]) -> u64 fails { bfits_wasm.reply.Refused } {
+    let _ = session.ground()?
+    let width = session.canvas.width
+    let rows = out.len() / width
+    if out.len() % width != 0 || first + rows > session.canvas.height { fail refused("the rows are outside the picture") }
+    for row in 0..rows { std.slice.copy_from(mut out[row * width..(row + 1) * width], session.canvas.weights(first + row)) }
+    rows
+}
+
+@export("bfits_live_weights")
+pub fn bfits_live_weights(handle: u64, first: u32, mut out: [f32], mut note: [u8]) -> i64 {
+    bfits_wasm.reply.using<Session>(handle, mut note, { mut session => try session.weights(first.to_u64(), mut out) })
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct PictureAsked {
+    pub bin: u64 = 2
+    pub format: str = "png"
+    pub quality: u32 = 90
+    pub black_sigmas: f64 = 2.8
+    pub target: f64 = 0.25
+}
+
+pub fn Session.picture(mut session: Session, options: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { bfits_wasm.reply.Refused } {
+    let asked = bfits_wasm.reply.options<PictureAsked>(options)?
+    let ground = session.ground()?
+    let .Some(lead) = session.lead else { fail refused("no light was added yet") }
+    let .Some(cell) = bfits_core.live_render.cell_of(asked.bin, session.choices.bin) else { fail refused("bin ${asked.bin} does not fit an accumulator binned by ${session.choices.bin}") }
+    if asked.bin < 1 || asked.bin > 8 { fail refused("bin must be 1 to 8") }
+    let shown = bfits_core.live_render.Shown { canvas: session.canvas, ground, tone: bfits_core.live_render.Tone { black_sigmas: asked.black_sigmas, target: asked.target }, bin: session.choices.bin, bottom_up: lead.shot.header.bottom_up, threads: 1 }
+    let view = bfits_core.live_render.View.new()
+    let drawn = view.picture(shown, cell)
+    try {
+        match asked.format {
+            "png" => image.png_encode(drawn)?,
+            "jpeg" => image.jpeg_encode(drawn, asked.quality)?,
+            _ => fail refused("format must be png or jpeg"),
+        }
+    } catch {
+        bfits_wasm.reply.Refused { reason } => fail refused(reason)
+        _ => fail refused("the picture can't be encoded")
+    }
+}
+
+@export("bfits_live_picture")
+pub fn bfits_live_picture(handle: u64, options: [u8], mut out: [u8], mut note: [u8]) -> i64 {
+    provide { std.tasks.PoolTasks } { bfits_wasm.reply.using<Session>(handle, mut note, { mut session => bfits_wasm.reply.text(try session.picture(options), mut out) }) }
+}

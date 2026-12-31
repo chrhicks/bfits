@@ -1,0 +1,80 @@
+namespace bfits_wasm.reply
+
+pub const REFUSED: i64 = -1
+
+pub struct Refused { pub reason: str }
+
+pub fn tell(text: str, mut note: [u8]) {
+    if note.is_empty() { return }
+    let kept = std.slice.copy_bytes(mut note, std.bytes.of_str(text)[0..std.num.min(text.len(), note.len() - 1)])
+    note[kept] = 0
+}
+
+pub fn refuse(reason: str, mut note: [u8]) -> i64 {
+    tell(reason, mut note)
+    REFUSED
+}
+
+pub fn give(answer: Result<Vec<u8>, Refused>, mut out: [u8], mut note: [u8]) -> i64 {
+    match answer {
+        .Ok(bytes) => {
+            if bytes.len() <= out.len() { std.slice.copy_bytes(mut out, bytes) }
+            bytes.len().to_i64()
+        },
+        .Err(fault) => refuse(fault.reason, mut note),
+    }
+}
+
+pub fn count(answer: Result<u64, Refused>, mut note: [u8]) -> i64 {
+    match answer {
+        .Ok(n) => n.to_i64(),
+        .Err(fault) => refuse(fault.reason, mut note),
+    }
+}
+
+pub fn options<T: std.Json>(text: [u8]) -> T fails { Refused } {
+    let given: [u8] = if text.is_empty() { std.bytes.of_str("{}") } else { text }
+    std.json.decode_bytes<T>(given) catch { bad => fail Refused { reason: "the options can't be read: ${bad.format()}" } }
+}
+
+pub fn json<T: std.Json>(value: T) -> Vec<u8> { std.bytes.of_str(std.json.encode(value)) }
+
+pub fn text(answer: Result<Vec<u8>, Refused>, mut out: [u8]) -> Result<u64, Refused> {
+    match answer {
+        .Ok(bytes) => {
+            if bytes.len() <= out.len() { std.slice.copy_bytes(mut out, bytes) }
+            .Ok(bytes.len())
+        },
+        .Err(fault) => .Err(Refused { reason: fault.reason.clone() }),
+    }
+}
+
+pub fn opened<S: std.Storable>(move session: Result<S, Refused>, mut note: [u8]) -> u64 {
+    match move session {
+        .Ok(one) => match std.hot.try_box_new(one) {
+            .Ok(handle) => handle,
+            .Err(_) => {
+                tell("no more sessions can be opened", mut note)
+                0
+            },
+        },
+        .Err(fault) => {
+            tell(fault.reason, mut note)
+            0
+        },
+    }
+}
+
+pub fn using<S: std.Storable>(handle: u64, mut note: [u8], work: |mut S| -> Result<u64, Refused>) -> i64 {
+    match std.hot.try_with_box_mut<S, Result<u64, Refused>>(handle, work) {
+        .Some(answer) => count(answer, mut note),
+        .None => refuse("the handle is not open", mut note),
+    }
+}
+
+pub fn done(answer: Result<(), Refused>) -> Result<u64, Refused> {
+    match answer {
+        .Ok(_) => .Ok(0),
+        .Err(fault) => .Err(Refused { reason: fault.reason.clone() }),
+    }
+}

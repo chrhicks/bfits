@@ -88,9 +88,13 @@ pub fn combine_rows(rows: Rows, offset: Option<view bfits_core.plane.Plane>, sca
 pub fn unscaled(frames: u64) -> Vec<[f32; 4]> { [[1.0; 4] for _ in 0..frames] }
 
 pub fn row_bytes(file: [u8], header: bfits_core.fits.Header, from: u64, end: u64, y: u64) -> [u8] from { file } {
+    window_bytes(file[header.data_at..], 0, header, from, end, y)
+}
+
+pub fn window_bytes(window: [u8], first: u64, header: bfits_core.fits.Header, from: u64, end: u64, y: u64) -> [u8] from { window } {
     let size = header.sample_bytes()
-    let at = header.data_at + y * header.width * size
-    file[at + from * size..at + end * size]
+    let at = (y - first) * header.width * size
+    window[at + from * size..at + end * size]
 }
 
 pub fn decode(bytes: [u8], header: bfits_core.fits.Header, mut raw: [u16], mut line: [f32]) {
@@ -392,8 +396,12 @@ const MENDED: u8 = 2
 pub fn Patch.new() -> Patch { Patch { area: Area { left: 0, top: 0, right: 0, bottom: 0 }, values: [], gaps: [], raw: [] } }
 
 pub fn Patch.load(mut patch: Patch, file: [u8], header: bfits_core.fits.Header, masters: Masters, dark: Option<u64>, area: Area) {
+    patch.load_window(file[header.data_at..], 0, header, masters, dark, area)
+}
+
+pub fn Patch.load_window(mut patch: Patch, window: [u8], first: u64, header: bfits_core.fits.Header, masters: Masters, dark: Option<u64>, area: Area) {
     patch.begin(header, area)
-    for y in area.top..area.bottom { patch.take(row_bytes(file, header, area.left, area.right, y), header, masters, dark, y) }
+    for y in area.top..area.bottom { patch.take(window_bytes(window, first, header, area.left, area.right, y), header, masters, dark, y) }
     patch.finish(header, masters, dark)
 }
 

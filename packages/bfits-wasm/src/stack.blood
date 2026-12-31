@@ -1,0 +1,385 @@
+namespace bfits_wasm.stack
+
+const MEBIBYTE: u64 = 1048576
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Asked {
+    pub hdu: Option<str> = .None
+    pub no_trim: bool = false
+    pub snr: f64 = 20.0
+    pub shape_snr: f64 = 25.0
+    pub max_shaped: u64 = 300
+    pub saturation: f64 = 60000.0
+    pub hot_fraction: f64 = 0.4
+    pub cal_sigma_low: f64 = 3.0
+    pub cal_sigma_high: f64 = 3.0
+    pub hot_sigma: f64 = 10.0
+    pub sigma_low: f64 = 3.0
+    pub sigma_high: f64 = 3.0
+    pub max_rms: f64 = 0.5
+    pub scale: str = "stars"
+    pub output_norm: str = "fixed"
+    pub rgb_equal: bool = false
+    pub max_mebibytes: u64 = 3072
+}
+
+struct Light {
+    header: bfits_core.fits.Header
+    dark: Option<u64>
+}
+
+struct Choices {
+    stars: bfits_core.stars.Limits
+    limits: bfits_core.winsor.Limits
+    scaling: bfits_core.normal.Scaling
+    range: bfits_core.picture.Range
+    rgb_equal: bool
+    max_rms: f64
+    most_bytes: u64
+}
+
+pub struct Session {
+    choices: Choices
+    bench: bfits_wasm.calibration.Bench
+    lights: Vec<Light>
+    scans: Vec<Option<bfits_core.register.Scan>>
+    plan: Option<bfits_core.strips.Plan>
+    table: Option<bfits_core.bands.Table>
+    is_finished: bool
+    said: Vec<u8>
+}
+
+priv fn refused(reason: str) -> bfits_wasm.reply.Refused { bfits_wasm.reply.Refused { reason: reason.clone() } }
+
+pub fn above_zero(name: str, value: f64) -> f64 fails { bfits_wasm.reply.Refused } {
+    if !(value > 0.0 && value.is_finite()) { fail refused("$name must be above 0") }
+    value
+}
+
+pub fn open(options: [u8]) -> Session fails { bfits_wasm.reply.Refused } {
+    let asked = bfits_wasm.reply.options<Asked>(options)?
+    let rules = bfits_core.cal.Rules {
+        limits: bfits_core.winsor.Limits { low: above_zero("calSigmaLow", asked.cal_sigma_low)?, high: above_zero("calSigmaHigh", asked.cal_sigma_high)? },
+        hot_sigma: above_zero("hotSigma", asked.hot_sigma)?,
+        threads: 1,
+    }
+    Session {
+        choices: Choices {
+            stars: bfits_core.stars.Limits { snr: above_zero("snr", asked.snr)?, shape_snr: asked.shape_snr, max_shaped: asked.max_shaped, saturation: above_zero("saturation", asked.saturation)?, hot_fraction: asked.hot_fraction },
+            limits: bfits_core.winsor.Limits { low: above_zero("sigmaLow", asked.sigma_low)?, high: above_zero("sigmaHigh", asked.sigma_high)? },
+            scaling: match asked.scale {
+                "stars" => bfits_core.normal.Scaling.Stars,
+                "mad" => bfits_core.normal.Scaling.Mad,
+                "none" => bfits_core.normal.Scaling.None,
+                _ => fail refused("scale must be stars, mad or none"),
+            },
+            range: match asked.output_norm {
+                "fixed" => bfits_core.picture.Range.Fixed,
+                "minmax" => bfits_core.picture.Range.Minmax,
+                _ => fail refused("outputNorm must be fixed or minmax"),
+            },
+            rgb_equal: asked.rgb_equal,
+            max_rms: above_zero("maxRms", asked.max_rms)?,
+            most_bytes: asked.max_mebibytes * MEBIBYTE,
+        },
+        bench: bfits_wasm.calibration.Bench.new(bfits_fits.Ask { hdu: asked.hdu.clone(), is_whole: asked.no_trim }, rules),
+        lights: [],
+        scans: [],
+        plan: .None,
+        table: .None,
+        is_finished: false,
+        said: [],
+    }
+}
+
+@export("bfits_stack_open")
+pub fn bfits_stack_open(options: [u8], mut note: [u8]) -> u64 { bfits_wasm.reply.opened(move (try open(options)), mut note) }
+
+pub fn Session.say(mut session: Session, answer: Result<Vec<u8>, bfits_wasm.reply.Refused>, mut out: [u8]) -> Result<u64, bfits_wasm.reply.Refused> {
+    if answer is .Ok(bytes) { session.said = bytes.clone() }
+    bfits_wasm.reply.text(answer, mut out)
+}
+
+@export("bfits_stack_reply")
+pub fn bfits_stack_reply(handle: u64, mut out: [u8], mut note: [u8]) -> i64 {
+    bfits_wasm.reply.using<Session>(handle, mut note, { mut session => bfits_wasm.reply.text(.Ok(session.said.clone()), mut out) })
+}
+
+@export("bfits_stack_close")
+pub fn bfits_stack_close(handle: u64) -> bool { std.hot.try_box_drop<Session>(handle) }
+
+@export("bfits_stack_begin")
+pub fn bfits_stack_begin(handle: u64, options: [u8], mut note: [u8]) -> i64 {
+    bfits_wasm.reply.using<Session>(handle, mut note, { mut session => bfits_wasm.reply.done(try session.begin(options)) })
+}
+
+pub fn Session.calibration(mut session: Session, file: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { bfits_wasm.reply.Refused } { bfits_wasm.reply.json(session.bench.add(file)?) }
+
+pub fn Session.begin(mut session: Session, options: [u8]) fails { bfits_wasm.reply.Refused } {
+    if !session.lights.is_empty() { fail refused("calibration comes before the lights") }
+    session.bench.begin(bfits_wasm.reply.options<bfits_wasm.calibration.SetAsked>(options)?)?
+}
+
+@export("bfits_stack_calibration")
+pub fn bfits_stack_calibration(handle: u64, file: [u8], mut out: [u8], mut note: [u8]) -> i64 {
+    provide { std.tasks.PoolTasks } {
+        bfits_wasm.reply.using<Session>(handle, mut note, { mut session => session.say(try session.calibration(file), mut out) })
+    }
+}
+
+@export("bfits_stack_calibration_rows")
+pub fn bfits_stack_calibration_rows(handle: u64, rows: [u8], mut note: [u8]) -> i64 {
+    provide { std.tasks.PoolTasks } { bfits_wasm.reply.using<Session>(handle, mut note, { mut session => try session.bench.take_rows(rows) }) }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Added {
+    index: u64
+    place: bfits_wasm.calibration.Place
+    stars: u64
+    hfd: Option<f64>
+    elongation: Option<f64>
+}
+
+pub fn Session.add(mut session: Session, file: [u8], dark: i32) -> Vec<u8> needs { std.tasks.Tasks } fails { bfits_wasm.reply.Refused } {
+    if session.plan.is_some() { fail refused("the lights are already aligned") }
+    if session.bench.is_busy() { fail refused("the last calibration set is not finished") }
+    let group = session.bench.dark_of(dark)?
+    let look = bfits_core.shot.look_at("", file, bfits_core.source.Reading { ask: session.bench.ask.clone(), threads: 1 })
+    let .Some(shot) = look.shot else { fail refused(look.problem) }
+    session.bench.fit(shot.header)?
+    let whole = if shot.packing.is_some() { look.unpacked.view_of() } else { file }
+    let .Some(scan) = bfits_core.register.Scan.of(whole, shot.header, session.bench.masters, group, session.choices.stars, 1) else { fail refused("truncated") }
+    let added = Added { index: session.lights.len(), place: bfits_wasm.calibration.Place.of(shot), stars: scan.count, hfd: scan.hfd, elongation: scan.elongation }
+    session.lights.push(Light { header: shot.header, dark: group })
+    session.scans.push(.Some(scan))
+    bfits_wasm.reply.json(added)
+}
+
+@export("bfits_stack_light")
+pub fn bfits_stack_light(handle: u64, file: [u8], dark: i32, mut out: [u8], mut note: [u8]) -> i64 {
+    provide { std.tasks.PoolTasks } { bfits_wasm.reply.using<Session>(handle, mut note, { mut session => session.say(try session.add(file, dark), mut out) }) }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Aligned {
+    light: u64
+    slot: Option<u64>
+    reason: Option<str>
+    votes: u64
+    pairs: u64
+    rms: Option<f64>
+    homography: Option<Vec<f64>>
+    star_gain: Option<f64>
+    sky: Option<Vec<f64>>
+    noise: Option<Vec<f64>>
+    gain: Option<Vec<f64>>
+    weight: Option<Vec<f64>>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Arranged {
+    reference: u64
+    stacked: u64
+    bands: u64
+    band_width: u64
+    band_rows: u64
+    window_rows: u64
+    planned_bytes: u64
+    lights: Vec<Aligned>
+}
+
+priv fn objection(measured: bfits_core.register.Measured, max_rms: f64) -> Option<bfits_core.shot.Exclusion> {
+    if measured.failure is .Some(why) { return .Some(why) }
+    let .Some(found) = measured.found else { return .Some(.NoMatch) }
+    if found.rms > max_rms { .Some(.HighRms) } else { .None }
+}
+
+pub fn Session.align(mut session: Session, reference: i32) -> Vec<u8> fails { bfits_wasm.reply.Refused } {
+    if session.plan.is_some() { fail refused("the lights are already aligned") }
+    let .Some(shape) = session.bench.shape else { fail refused("no lights were given") }
+    if reference >= 0 && reference.to_u64() >= session.lights.len() { fail refused("there is no light $reference") }
+    let .Some(first) = (if reference >= 0 { Option.Some(reference.to_u64()) } else { bfits_core.register.best_reference(session.scans) }) else { fail refused("no light could be measured") }
+    let .Some(lead) = session.scans[first] else { fail refused("the reference can't be read") }
+    let header = session.lights[first].header
+    let shapes = bfits_core.pose.Shapes.of(lead.stars)
+    let rows: Vec<Aligned> = []
+    let found: Vec<bfits_core.register.Found> = []
+    let used: Vec<u64> = []
+    let reference_levels: Option<bfits_core.normal.Levels> = .None
+    for i in 0..session.lights.len() {
+        let .Some(measured) = bfits_core.register.aligned(lead, shapes, session.scans[i], shape, i == first) else { continue }
+        let why = objection(measured, session.choices.max_rms)
+        let row = Aligned { light: i, slot: .None, reason: .None, votes: measured.votes, pairs: measured.pairs, rms: .None, homography: .None, star_gain: .None, sky: .None, noise: .None, gain: .None, weight: .None }
+        if measured.found is .Some(place) {
+            row.rms = .Some(place.rms)
+            row.homography = .Some(place.map.h.to_vec())
+            row.star_gain = place.star_gain
+            row.sky = .Some(place.levels.sky.to_vec())
+            row.noise = .Some(place.levels.noise.to_vec())
+            if i == first { reference_levels = .Some(place.levels) }
+            if why.is_none() {
+                row.slot = .Some(used.len())
+                used.push(i)
+                found.push(place)
+            }
+        }
+        if why is .Some(reason) { row.reason = .Some(reason.text()) }
+        rows.push(row)
+    }
+    let .Some(levels) = reference_levels else { fail refused("no light could be measured") }
+    if used.is_empty() { fail refused("none of the lights can be used") }
+    let blends = bfits_core.normal.blends(session.choices.scaling, [one.star_gain for one in found], [one.levels for one in found], levels)
+    for i in 0..rows.len() {
+        if rows[i].slot is .Some(slot) {
+            rows[i].gain = .Some(blends[slot].gain.to_vec())
+            rows[i].weight = .Some(blends[slot].weight.to_vec())
+        }
+    }
+    let plan = bfits_core.strips.Plan {
+        frames: [bfits_core.strips.Frame { header: session.lights[used[k]].header, dark: session.lights[used[k]].dark, map: found[k].map.clone(), blend: blends[k].clone() } for k in 0..used.len()],
+        header,
+        limits: session.choices.limits,
+        tile_rows: bfits_core.plane.PART_ROWS,
+        threads: 1,
+    }
+    let choice = bfits_core.bands.choose(plan, bfits_core.bands.held(session.bench.masters), session.choices.most_bytes) catch {
+        bfits_core.bands.TooLittle { bytes } => fail refused("this stack needs ${bytes / MEBIBYTE + 1} MiB, and maxMebibytes is ${session.choices.most_bytes / MEBIBYTE}")
+    }
+    session.scans = []
+    session.table = .Some(bfits_core.bands.Table.new(plan, choice.grid))
+    session.plan = .Some(plan)
+    bfits_wasm.reply.json(Arranged { reference: first, stacked: used.len(), bands: choice.grid.count(), band_width: std.num.min(choice.grid.across, choice.grid.width), band_rows: choice.grid.rows, window_rows: choice.window_rows, planned_bytes: choice.bytes, lights: rows })
+}
+
+@export("bfits_stack_align")
+pub fn bfits_stack_align(handle: u64, reference: i32, mut out: [u8], mut note: [u8]) -> i64 { bfits_wasm.reply.using<Session>(handle, mut note, { mut session => session.say(try session.align(reference), mut out) }) }
+
+pub fn Session.window(session: Session, slot: u64) -> bfits_core.bands.Rows fails { bfits_wasm.reply.Refused } {
+    let .Some(plan) = session.plan else { fail refused("the lights are not aligned yet") }
+    let .Some(table) = session.table else { fail refused("the lights are not aligned yet") }
+    if table.is_done() { fail refused("every band is stacked") }
+    if slot >= plan.frames.len() { fail refused("there is no stacked light $slot") }
+    bfits_core.bands.source_rows(plan.frames[slot], table.grid.band(table.next)) ?? bfits_core.bands.Rows { first: 0, end: 0 }
+}
+
+@export("bfits_stack_window")
+pub fn bfits_stack_window(handle: u64, slot: u32, mut rows: [u32], mut note: [u8]) -> i64 {
+    if rows.len() < 2 { return bfits_wasm.reply.refuse("rows needs room for 2 numbers", mut note) }
+    bfits_wasm.reply.using<Session>(handle, mut note, { mut session =>
+        match try session.window(slot.to_u64()) {
+            .Ok(found) => {
+                rows[0] = found.first.to_u32()
+                rows[1] = (found.end - found.first).to_u32()
+                .Ok(found.end - found.first)
+            },
+            .Err(fault) => .Err(fault),
+        }
+    })
+}
+
+pub fn Session.draw(mut session: Session, slot: u64, bytes: [u8], first: u64) fails { bfits_wasm.reply.Refused } {
+    session.window(slot)?
+    let .Some(plan) = session.plan else { return }
+    let .Some(table) = std.mem.replace(mut session.table, .None) else { return }
+    let held = table
+    let answer = try held.draw(plan, session.bench.masters, slot, bytes, first)
+    session.table = .Some(held)
+    if answer is .Err(fault) { fail refused(fault.reason) }
+}
+
+@export("bfits_stack_draw")
+pub fn bfits_stack_draw(handle: u64, slot: u32, first: u32, rows: [u8], mut note: [u8]) -> i64 {
+    bfits_wasm.reply.using<Session>(handle, mut note, { mut session => bfits_wasm.reply.done(try session.draw(slot.to_u64(), rows, first.to_u64())) })
+}
+
+pub fn Session.combine(mut session: Session) -> u64 fails { bfits_wasm.reply.Refused } {
+    session.window(0)?
+    let .Some(plan) = session.plan else { return 0 }
+    let .Some(table) = std.mem.replace(mut session.table, .None) else { return 0 }
+    let held = table
+    held.combine(plan)
+    let left = held.grid.count() - held.next
+    session.table = .Some(held)
+    left
+}
+
+@export("bfits_stack_combine")
+pub fn bfits_stack_combine(handle: u64, mut note: [u8]) -> i64 { bfits_wasm.reply.using<Session>(handle, mut note, { mut session => try session.combine() }) }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Finished {
+    width: u64
+    height: u64
+    colours: u64
+    bottom_up: bool
+    adu_scale: f64
+    pedestal: f64
+    sky: Vec<f64>
+    noise: Vec<f64>
+    rgb_equal_shift: Vec<f64>
+    clamped_low: Vec<u64>
+    clamped_high: Vec<u64>
+    drawn: Vec<u64>
+    coverage: Vec<u64>
+    rejected_low: Vec<u64>
+    rejected_high: Vec<u64>
+    rejected: Vec<Vec<u64>>
+}
+
+pub fn Session.finish(mut session: Session) -> Vec<u8> needs { std.tasks.Tasks } fails { bfits_wasm.reply.Refused } {
+    if session.is_finished { fail refused("the stack is already finished") }
+    let .Some(plan) = session.plan else { fail refused("the lights are not aligned yet") }
+    if !(session.table is .Some(open) && open.is_done()) { fail refused("some bands are not stacked yet") }
+    let .Some(table) = std.mem.replace(mut session.table, .None) else { fail refused("the lights are not aligned yet") }
+    let held = table
+    let finish = bfits_core.picture.finish(mut held.stack.planes, held.stack.uncovered, session.choices.range, session.choices.rgb_equal, 1)
+    let stack = held.stack
+    let report = Finished {
+        width: plan.header.width,
+        height: plan.header.height,
+        colours: stack.planes.len(),
+        bottom_up: plan.header.bottom_up,
+        adu_scale: finish.scale,
+        pedestal: finish.pedestal,
+        sky: finish.sky.clone(),
+        noise: finish.noise.clone(),
+        rgb_equal_shift: finish.shift.clone(),
+        clamped_low: finish.clamped_low.clone(),
+        clamped_high: finish.clamped_high.clone(),
+        drawn: stack.drawn.clone(),
+        coverage: stack.coverage.clone(),
+        rejected_low: [tally.low for tally in stack.tallies],
+        rejected_high: [tally.high for tally in stack.tallies],
+        rejected: [tally.rejected.clone() for tally in stack.tallies],
+    }
+    session.table = .Some(held)
+    session.is_finished = true
+    bfits_wasm.reply.json(report)
+}
+
+@export("bfits_stack_finish")
+pub fn bfits_stack_finish(handle: u64, mut out: [u8], mut note: [u8]) -> i64 {
+    provide { std.tasks.PoolTasks } { bfits_wasm.reply.using<Session>(handle, mut note, { mut session => session.say(try session.finish(), mut out) }) }
+}
+
+pub fn Session.pixels(session: Session, colour: u64, first: u64, mut out: [f32]) -> u64 fails { bfits_wasm.reply.Refused } {
+    let .Some(table) = session.table else { fail refused("nothing is stacked yet") }
+    if colour >= table.stack.planes.len() { fail refused("there is no colour $colour") }
+    let plane = table.stack.planes[colour]
+    let ready = std.num.min(plane.parts.len() * bfits_core.plane.PART_ROWS, plane.height)
+    let rows = out.len() / plane.width
+    if out.len() % plane.width != 0 || first + rows > ready { fail refused("rows $first to ${first + rows} are not whole or not stacked yet") }
+    for row in 0..rows { std.slice.copy_from(mut out[row * plane.width..(row + 1) * plane.width], plane.row(first + row)) }
+    rows
+}
+
+@export("bfits_stack_pixels")
+pub fn bfits_stack_pixels(handle: u64, colour: u32, first: u32, mut out: [f32], mut note: [u8]) -> i64 {
+    bfits_wasm.reply.using<Session>(handle, mut note, { mut session => try session.pixels(colour.to_u64(), first.to_u64(), mut out) })
+}

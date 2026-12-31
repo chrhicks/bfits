@@ -51,3 +51,19 @@ pub fn blend(reference: bfits_core.normal.Levels, found: bfits_core.register.Fou
     }
     Blend { gain, gain_measured: found.star_gain.is_some(), weight, levels: found.levels, colours }
 }
+
+pub struct Ready {
+    pub tiles: Vec<bfits_core.normal.Tile>
+    pub hot_pixels: Option<u64>
+}
+
+pub fn ready(file: [u8], header: bfits_core.fits.Header, mut masters: bfits_core.cal.Masters, dead: Option<bfits_core.plane.Mask>, dark: Option<u64>, rule: bfits_core.live_hot.Rule, threads: u64) -> Ready needs { std.tasks.Tasks } {
+    if dark.is_some() { return Ready { tiles: bfits_core.normal.tiles_by(.Clipped, file, header, masters, dark, threads), hot_pixels: .None } }
+    let raw = bfits_core.normal.tiles_by(.Clipped, file, header, bfits_core.cal.uncalibrated(), .None, threads)
+    if masters.flagged.is_empty() { masters.flagged.push(bfits_core.plane.Mask.new(header.width, header.height)) }
+    bfits_core.live_hot.find(file, header, raw, rule, threads, mut masters.flagged[0])
+    let hot_pixels = Option<u64>.Some(masters.flagged[0].count())
+    if dead is .Some(mask) { masters.flagged[0].add(mask) }
+    if masters.relief.is_none() { return Ready { tiles: raw, hot_pixels } }
+    Ready { tiles: bfits_core.normal.tiles_by(.Clipped, file, header, masters, .None, threads), hot_pixels }
+}

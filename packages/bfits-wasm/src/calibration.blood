@@ -1,0 +1,179 @@
+namespace bfits_wasm.calibration
+
+@derive(Copy, Eq)
+pub enum Role { Dark, Offset, Flat }
+
+@derive(Copy, Eq)
+enum Under { Nothing, Own, Dark { index: u64 } }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct SetAsked {
+    pub role: str = ""
+    pub offset_dark: Option<u64> = .None
+}
+
+struct FrameSet {
+    role: Role
+    under: Under
+    headers: Vec<bfits_core.fits.Header>
+    scales: Vec<[f32; 4]>
+    parts: Vec<Vec<f32>>
+}
+
+pub struct Bench {
+    pub ask: bfits_fits.Ask
+    pub rules: bfits_core.cal.Rules
+    pub shape: Option<bfits_core.fits.Header>
+    pub masters: bfits_core.cal.Masters
+    own: Option<bfits_core.plane.Plane>
+    open: Option<FrameSet>
+}
+
+pub fn Bench.new(ask: bfits_fits.Ask, rules: bfits_core.cal.Rules) -> Bench { Bench { ask: ask.clone(), rules, shape: .None, masters: bfits_core.cal.uncalibrated(), own: .None, open: .None } }
+
+priv fn refused(reason: str) -> bfits_wasm.reply.Refused { bfits_wasm.reply.Refused { reason: reason.clone() } }
+
+pub fn Bench.is_busy(bench: Bench) -> bool { bench.open.is_some() }
+
+pub fn Bench.fit(mut bench: Bench, header: bfits_core.fits.Header) fails { bfits_wasm.reply.Refused } {
+    let .Some(first) = bench.shape else {
+        bench.shape = .Some(header)
+        return
+    }
+    if first.width != header.width || first.height != header.height || first.sensor != header.sensor || first.bottom_up != header.bottom_up { fail refused("the frame has another size, colour pattern or row order than the first one") }
+}
+
+pub fn Bench.begin(mut bench: Bench, asked: SetAsked) fails { bfits_wasm.reply.Refused } {
+    if bench.is_busy() { fail refused("the calibration set before this one is not finished") }
+    if bench.masters.relief.is_some() { fail refused("the flats must be the last calibration set") }
+    let role = match asked.role {
+        "dark" => Role.Dark,
+        "offset" => Role.Offset,
+        "flat" => Role.Flat,
+        _ => fail refused("role must be dark, offset or flat"),
+    }
+    let under = Under.Nothing
+    if role == .Flat {
+        if bench.own.is_some() { under = .Own }
+        if asked.offset_dark is .Some(index) {
+            if bench.own.is_some() || index >= bench.masters.darks.len() { fail refused("offsetDark must be the number of a finished dark set, without an offset set") }
+            under = .Dark { index }
+        }
+    }
+    bench.open = .Some(FrameSet { role, under, headers: [], scales: [], parts: [] })
+}
+
+priv fn Bench.offset(bench: Bench, under: Under) -> Option<view bfits_core.plane.Plane> {
+    match under {
+        .Nothing => .None,
+        .Dark { index } => .Some(bench.masters.darks[index]),
+        .Own => if bench.own is .Some(plane) { .Some(plane) } else { .None },
+    }
+}
+
+priv fn rows_of(header: bfits_core.fits.Header, part: u64) -> bfits_core.cal.Rows { bfits_core.cal.Rows { width: header.width, first: part * bfits_core.plane.PART_ROWS, count: bfits_core.plane.part_rows(header.height, part) } }
+
+priv fn combined(headers: Vec<bfits_core.fits.Header>, rows: bfits_core.cal.Rows, offset: Option<view bfits_core.plane.Plane>, scales: Vec<[f32; 4]>, limits: bfits_core.winsor.Limits, bytes: [u8]) -> Vec<f32> {
+    let raw = Vec.filled<u16>(rows.width, 0)
+    let each = bytes.len() / headers.len()
+    bfits_core.cal.combine_rows(rows, offset, scales, limits) { i, y, mut line => bfits_core.cal.decode(bfits_core.cal.window_bytes(bytes[i * each..(i + 1) * each], rows.first, headers[i], 0, rows.width, y), headers[i], mut raw, mut line) }
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Place {
+    pub width: u64
+    pub height: u64
+    pub data_at: u64
+    pub row_bytes: u64
+    pub is_unpacked: bool
+    pub part_rows: u64
+}
+
+pub fn Place.of(shot: bfits_core.shot.Shot) -> Place { Place { width: shot.header.width, height: shot.header.height, data_at: shot.header.data_at, row_bytes: shot.header.width * shot.header.sample_bytes(), is_unpacked: shot.packing.is_some(), part_rows: bfits_core.plane.PART_ROWS } }
+
+pub fn Bench.add(mut bench: Bench, file: [u8]) -> Place needs { std.tasks.Tasks } fails { bfits_wasm.reply.Refused } {
+    let look = bfits_core.shot.look_as(.Calibration, "", file, bfits_core.source.Reading { ask: bench.ask.clone(), threads: 1 }, true)
+    let .Some(shot) = look.shot else { fail refused(look.problem) }
+    if !bench.is_busy() { fail refused("no calibration set was begun") }
+    let header = shot.header
+    let whole = if shot.packing.is_some() { look.unpacked.view_of() } else { file }
+    if whole.len() < header.data_at + header.data_len { fail refused("truncated") }
+    bench.fit(header)?
+    let scale: [f32; 4] = bfits_core.cal.unscaled(1)[0]
+    if bench.open is .Some(set) {
+        if !set.parts.is_empty() { fail refused("the rows of this calibration set have begun") }
+        if set.role == .Flat {
+            let row_bytes = header.width * header.sample_bytes()
+            let field = bfits_core.plane.Plane { width: header.width, height: header.height, parts: [] }
+            for part in 0..bfits_core.plane.part_count(header.height) {
+                let rows = rows_of(header, part)
+                let from = header.data_at + rows.first * row_bytes
+                field.parts.push(combined([header], rows, bench.offset(set.under), bfits_core.cal.unscaled(1), bench.rules.limits, whole[from..from + rows.count * row_bytes]))
+            }
+            let .Some(level) = bfits_core.cal.flat_scale(field, header.sensor, 1) else { fail refused("the flat is no brighter than its offset") }
+            scale = level
+        }
+    }
+    if std.mem.replace(mut bench.open, .None) is .Some(set) {
+        let held = set
+        held.headers.push(header)
+        held.scales.push(scale)
+        bench.open = .Some(held)
+    }
+    Place.of(shot)
+}
+
+pub fn Bench.take_rows(mut bench: Bench, bytes: [u8]) -> u64 needs { std.tasks.Tasks } fails { bfits_wasm.reply.Refused } {
+    let .Some(set) = bench.open else { fail refused("no calibration set was begun") }
+    if set.headers.is_empty() { fail refused("the calibration set is empty") }
+    let header = set.headers[0]
+    let part = set.parts.len()
+    let rows = rows_of(header, part)
+    let wanted: u64 = 0
+    for one in set.headers {
+        if one.sample_bytes() != header.sample_bytes() { fail refused("the frames of a calibration set must have one pixel format") }
+        wanted += rows.count * one.width * one.sample_bytes()
+    }
+    if bytes.len() != wanted { fail refused("rows ${rows.first} to ${rows.first + rows.count} of all ${set.headers.len()} frames are $wanted bytes, and ${bytes.len()} were given") }
+    let values = combined(set.headers, rows, bench.offset(set.under), set.scales, bench.rules.limits, bytes)
+    if std.mem.replace(mut bench.open, .None) is .Some(open) {
+        let held = open
+        held.parts.push(values)
+        bench.open = .Some(held)
+    }
+    let left = bfits_core.plane.part_count(header.height) - part - 1
+    if left == 0 { bench.finish() }
+    left
+}
+
+priv fn Bench.finish(mut bench: Bench) needs { std.tasks.Tasks } {
+    let .Some(set) = std.mem.replace(mut bench.open, .None) else { return }
+    let header = set.headers[0]
+    let role = set.role
+    let is_own = set.under == .Own
+    let plane = bfits_core.plane.Plane { width: header.width, height: header.height, parts: set.parts }
+    match role {
+        .Dark => {
+            bench.masters.flagged.push(bfits_core.cal.hot_pixels(plane, header.sensor, bench.rules))
+            bench.masters.darks.push(plane)
+        },
+        .Offset => { bench.own = .Some(plane) },
+        .Flat => {
+            let own = std.mem.replace(mut bench.own, .None)
+            if is_own && bench.masters.darks.is_empty() { bench.masters.offset = own }
+            bench.masters.take_flat(bfits_core.cal.flat_of(plane, header.sensor, 1))
+        },
+    }
+}
+
+pub fn Bench.dark_of(bench: Bench, asked: i32) -> Option<u64> fails { bfits_wasm.reply.Refused } {
+    if asked < 0 {
+        if !bench.masters.darks.is_empty() { fail refused("the calibration has darks, so every light needs the number of one") }
+        return .None
+    }
+    let index = asked.to_u64()
+    if index >= bench.masters.darks.len() { fail refused("there is no dark set $asked") }
+    .Some(index)
+}

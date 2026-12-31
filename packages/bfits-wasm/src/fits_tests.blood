@@ -1,0 +1,10 @@
+namespace bfits_wasm.fits_tests
+
+test "options left out keep their defaults and unknown ones are refused" {
+    let asked = bfits_wasm.reply.options<bfits_wasm.fits.Asked>(std.bytes.of_str("{\"snr\":5}"))?
+    assert asked.snr == 5.0
+    assert asked.saturation == 60000.0 && asked.max_shaped == 300 && asked.hdu.is_none()
+    assert bfits_wasm.reply.options<bfits_wasm.fits.Asked>([])?.snr == 20.0
+    let bad = try bfits_wasm.reply.options<bfits_wasm.fits.Asked>(std.bytes.of_str("{\"snrr\":5}"))
+    assert bad is .Err(_)
+}

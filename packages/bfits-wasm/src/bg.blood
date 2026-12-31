@@ -1,0 +1,88 @@
+namespace bfits_wasm.bg
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Asked {
+    pub mode: str = "gradient"
+    pub sky_level: str = "neutralize"
+    pub boxes: u64 = 24
+    pub box_size: Option<u64> = .None
+    pub smoothing: Option<f64> = .None
+    pub tolerance: f64 = 3.0
+    pub hdu: Option<str> = .None
+    pub no_trim: bool = false
+    pub exclude_header: Vec<str> = []
+}
+
+priv fn command(asked: Asked) -> bfits_bg.Background fails { bfits_bg.Refusal } {
+    bfits_bg.Background {
+        input: std.path.OsPath.from_str(""),
+        mode: match asked.mode {
+            "gradient" => bfits_bg.Mode.Gradient,
+            "uneven" => bfits_bg.Mode.Uneven,
+            _ => fail bfits_bg.Refusal { reason: "mode must be gradient or uneven" },
+        },
+        out: std.path.OsPath.from_str(""),
+        overwrite: false,
+        json: .None,
+        model: .None,
+        preview: .None,
+        threads: 1,
+        sky_level: match asked.sky_level {
+            "neutralize" => bfits_bg.SkyLevel.Neutralize,
+            "preserve" => bfits_bg.SkyLevel.Preserve,
+            _ => fail bfits_bg.Refusal { reason: "skyLevel must be neutralize or preserve" },
+        },
+        boxes: asked.boxes,
+        box_size: asked.box_size,
+        smoothing: asked.smoothing,
+        tolerance: asked.tolerance,
+        hdu: asked.hdu.clone(),
+        no_trim: asked.no_trim,
+        exclude_header: asked.exclude_header.clone(),
+    }
+}
+
+pub fn flatten(file: [u8], options: [u8], mut out: [u8], mut note: [u8]) -> u64 needs { std.tasks.Tasks, std.sys.Clock } fails { bfits_wasm.reply.Refused } {
+    try { flattened(file, bfits_wasm.reply.options<Asked>(options)?, mut out, mut note)? } catch {
+        bfits_bg.Refusal { reason } => fail bfits_wasm.reply.Refused { reason }
+        bfits_fits.Fault { reason } => fail bfits_wasm.reply.Refused { reason }
+        std.json.Bad { .. } => fail bfits_wasm.reply.Refused { reason: "the statistics can't be written as JSON" }
+        bfits_wasm.reply.Refused { reason } => fail bfits_wasm.reply.Refused { reason }
+    }
+}
+
+priv fn flattened(file: [u8], asked: Asked, mut out: [u8], mut note: [u8]) -> u64 needs { std.tasks.Tasks, std.sys.Clock } fails { bfits_wasm.reply.Refused, bfits_bg.Refusal, bfits_fits.Fault, std.json.Bad } {
+    let config = bfits_bg.config_from(command(asked)?)?
+    let excluded = bfits_fits.excluded_cards(asked.exclude_header)?
+    let picture = bfits_wasm.fits.opened(file, bfits_fits.Ask { hdu: asked.hdu.clone(), is_whole: asked.no_trim })?
+    let header = bfits_bg.Header { data_at: picture.pixels_at(), ..bfits_bg.read_header(picture.head)? }
+    let frame = bfits_bg.read_frame(header, picture.pixels_len(file))?
+    let grid = bfits_bg.box_grid(frame, config)?
+    let unpacked = bfits_wasm.fits.unpacked(file, picture)?
+    let pixels = if picture.is_in_place() { file } else { unpacked.view_of() }
+    let analysis = bfits_bg.analyse(pixels, frame, config, 1)?
+    let source = bfits_bg.Source { head: picture.head.clone(), cards: header.cards.clone(), metadata: bfits_bg.kept_metadata(header.cards, excluded), excluded }
+    let head = bfits_bg.result_header(source, frame, analysis, config)
+    let whole = head.len() + frame.data_bytes() + bfits_bg.padding_after(frame.data_bytes())
+    if out.len() < whole { return whole }
+    let correction = bfits_bg.Correction { frame, coverage: analysis.coverage.clone(), lattice: analysis.lattice.clone(), bases: analysis.levels.bases.clone(), config: config.clone(), wants_preview: false }
+    let renderer = bfits_bg.Renderer.new(correction, 1)
+    let at = std.slice.copy_bytes(mut out, head.view_of())
+    while renderer.advance(pixels, correction) {
+        for band in renderer.bands { at += std.slice.copy_bytes(mut out[at..], band.bytes) }
+    }
+    std.slice.fill(mut out[at..whole], 0)
+    bfits_wasm.reply.tell(bfits_bg.report_text(frame, config, bfits_bg.Workers { requested: 1, effective: 1 }, analysis, renderer.rendered, analysis.times, grid.side)?, mut note)
+    whole
+}
+
+@export("bfits_background")
+pub fn bfits_background(file: [u8], options: [u8], mut out: [u8], mut note: [u8]) -> i64 {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+        match try flatten(file, options, mut out, mut note) {
+            .Ok(bytes) => bytes.to_i64(),
+            .Err(fault) => bfits_wasm.reply.refuse(fault.reason, mut note),
+        }
+    }
+}

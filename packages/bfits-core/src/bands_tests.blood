@@ -1,0 +1,123 @@
+namespace bfits_core.bands_tests
+
+const WIDTH: u64 = 600
+const HEIGHT: u64 = 150
+const FRAMES: u64 = 9
+const MEBIBYTE: u64 = 1048576
+
+priv fn header(width: u64, height: u64, sensor: bfits_core.fits.Sensor) -> bfits_core.fits.Header {
+    bfits_core.fits.Header { width, height, data_at: 0, data_len: width * height * 2, samples: .Unsigned, stored: .Integers, sensor, bottom_up: false, light: true, arcsec_per_pixel: .None }
+}
+
+priv fn turned(width: u64, height: u64, degrees: f64, x: f64, y: f64) -> bfits_core.align.Homography {
+    let angle = degrees * std.f64.PI / 180.0
+    bfits_core.align.Homography.new(width, height, [angle.cos(), -angle.sin(), x, angle.sin(), angle.cos(), y, 0.0, 0.0])
+}
+
+priv fn exposure(seed: u64) -> Vec<u8> {
+    let dice = std.rand.seeded(seed)
+    let bytes: Vec<u8> = []
+    for i in 0..WIDTH * HEIGHT {
+        let level = 1000.0 + 20.0 * dice.normal() + (i % 7).to_f64()
+        if dice.normal() > 2.3 { level += 9000.0 }
+        let stored = level.round().to_u32() ^ 0x8000
+        bytes.push((stored >> 8).to_u8())
+        bytes.push((stored & 0xff).to_u8())
+    }
+    bytes
+}
+
+priv fn plan(sensor: bfits_core.fits.Sensor, tile_rows: u64) -> bfits_core.strips.Plan {
+    let shape = header(WIDTH, HEIGHT, sensor)
+    let frames: Vec<bfits_core.strips.Frame> = []
+    for i in 0..FRAMES {
+        let step = i.to_f64()
+        let blend = bfits_core.normal.Blend { gain: [1.0 + 0.02 * step, 1.0 - 0.01 * step, 1.0], add: [3.0 * step, -2.0 * step, 5.0], weight: [1.0 + 0.3 * step, 1.0, 2.0 - 0.1 * step] }
+        frames.push(bfits_core.strips.Frame { header: shape, dark: .Some(0), map: turned(WIDTH, HEIGHT, 4.0 * step, 0.03 * step, -0.02 * step), blend })
+    }
+    bfits_core.strips.Plan { frames, header: shape, limits: bfits_core.winsor.Limits { low: 2.0, high: 2.0 }, tile_rows, threads: 1 }
+}
+
+priv fn masters() -> bfits_core.cal.Masters {
+    let dark = bfits_core.plane.Plane { width: WIDTH, height: HEIGHT, parts: [Vec.filled<f32>(WIDTH * bfits_core.plane.part_rows(HEIGHT, part), 100.0) for part in 0..bfits_core.plane.part_count(HEIGHT)] }
+    let flagged = bfits_core.plane.Mask.new(WIDTH, HEIGHT)
+    for spot in [(0u64, 0u64), (255, 63), (256, 64), (599, 149), (300, 71)] { flagged.set(spot.0, spot.1) }
+    let made = bfits_core.cal.uncalibrated()
+    made.darks.push(dark)
+    made.flagged.push(flagged)
+    made
+}
+
+priv fn whole(plan: bfits_core.strips.Plan, files: Vec<Vec<u8>>, masters: bfits_core.cal.Masters) -> bfits_core.strips.Stack {
+    let stack = bfits_core.strips.Stack.new(plan)
+    let weights = plan.weights()
+    for index in 0..bfits_core.plane.part_count(HEIGHT) {
+        stack.take(move bfits_core.strips.Strip.of(plan, weights, index) { i, area, mut patch => patch.load(files[i], plan.frames[i].header, masters, plan.frames[i].dark, area) })
+    }
+    stack
+}
+
+priv fn banded(plan: bfits_core.strips.Plan, files: Vec<Vec<u8>>, masters: bfits_core.cal.Masters, grid: bfits_core.bands.Grid) -> bfits_core.strips.Stack fails { bfits_core.bands.Fault } {
+    let table = bfits_core.bands.Table.new(plan, grid)
+    while !table.is_done() {
+        for i in 0..plan.frames.len() {
+            if bfits_core.bands.source_rows(plan.frames[i], grid.band(table.next)) is .Some(rows) {
+                table.draw(plan, masters, i, files[i][rows.first * WIDTH * 2..rows.end * WIDTH * 2], rows.first)?
+            }
+        }
+        table.combine(plan)
+    }
+    table.stack
+}
+
+test "frames given a window at a time stack like whole files, whatever the bands" {
+    let files = [exposure(i) for i in 0..FRAMES]
+    let masters = masters()
+    for sensor in [bfits_core.fits.Sensor.Bayer([.Red, .Green, .Green, .Blue]), bfits_core.fits.Sensor.Mono] {
+        let plan = plan(sensor, 64)
+        let want = whole(plan, files, masters)
+        let rejected: u64 = 0
+        for tally in want.tallies { rejected += tally.low + tally.high }
+        assert rejected > 0
+        assert want.coverage[FRAMES] > 0
+        assert want.coverage[1] + want.coverage[2] + want.coverage[3] > 0
+        for size in [(WIDTH, 64u64), (512, 64), (256, 64), (256, 16), (256, 1)] {
+            let got = banded(plan, files, masters, bfits_core.bands.Grid { width: WIDTH, height: HEIGHT, across: size.0, rows: size.1 })?
+            for colour in 0..want.planes.len() {
+                assert got.planes[colour].parts == want.planes[colour].parts
+                assert got.tallies[colour].low == want.tallies[colour].low
+                assert got.tallies[colour].high == want.tallies[colour].high
+                assert got.tallies[colour].rejected == want.tallies[colour].rejected
+            }
+            assert got.uncovered.bits == want.uncovered.bits
+            assert got.coverage == want.coverage
+        }
+    }
+}
+
+test "a window that misses needed rows is refused" {
+    let plan = plan(.Mono, 64)
+    let table = bfits_core.bands.Table.new(plan, bfits_core.bands.Grid { width: WIDTH, height: HEIGHT, across: WIDTH, rows: 64 })
+    let file = exposure(1)
+    let masters = masters()
+    assert (try table.draw(plan, masters, 0, file[..WIDTH * 2 * 10], 0)) is .Err(_)
+    assert (try table.draw(plan, masters, 0, file[..WIDTH * 2 * 10 + 1], 0)) is .Err(_)
+}
+
+test "a long stack of turned frames gets narrower bands before it goes over its memory" {
+    let shape = header(6248, 4176, .Bayer([.Red, .Green, .Green, .Blue]))
+    let blend = bfits_core.normal.Blend { gain: [1.0; 3], add: [0.0; 3], weight: [1.0; 3] }
+    let frames = [bfits_core.strips.Frame { header: shape, dark: .Some(0), map: turned(6248, 4176, 15.0, 0.0, 0.0), blend: blend.clone() } for _ in 0..223]
+    let plan = bfits_core.strips.Plan { frames, header: shape, limits: bfits_core.winsor.Limits { low: 3.0, high: 3.0 }, tile_rows: 64, threads: 1 }
+    let held = bfits_core.bands.Held { planes: 2, masks: 1 }
+    let last = bfits_core.plane.PART_ROWS * 6248
+    for limit in [4096u64, 3072, 1536, 1024, 768] {
+        let choice = bfits_core.bands.choose(plan, held, limit * MEBIBYTE)?
+        assert choice.bytes <= limit * MEBIBYTE
+        let area = std.num.min(choice.grid.across, 6248) * choice.grid.rows
+        assert area <= last
+        last = area
+    }
+    assert last < bfits_core.plane.PART_ROWS * 6248
+    assert (try bfits_core.bands.choose(plan, held, 256 * MEBIBYTE)) is .Err(_)
+}

@@ -15,6 +15,8 @@ pub struct Ground {
     pub pedestal: f64
 }
 
+pub fn Ground.under(levels: bfits_core.normal.Levels, colours: u64) -> Ground { Ground { sky: levels.sky, pedestal: bfits_core.picture.room_below([levels.sky[i] for i in 0..colours], [levels.noise[i] for i in 0..colours]) } }
+
 pub fn Ground.lift(ground: Ground, colour: u64) -> f64 { ground.sky[colour] + ground.pedestal }
 
 struct Stretch {

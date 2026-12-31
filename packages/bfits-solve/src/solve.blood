@@ -1,6 +1,7 @@
 namespace bfits_solve
 
 const BAND_DEGREES: f64 = 180.0 / 35.0
+const CANDIDATE_REACHES: f64 = 2.0
 
 @derive(Copy)
 pub struct Heights {
@@ -169,9 +170,31 @@ priv fn scales_of(frame: Frame, heights: Heights, margin: f64) -> ScaleRange {
     ScaleRange { least: pixels_per_radian(frame, heights.most_degrees) / margin, most: pixels_per_radian(frame, heights.least_degrees) * margin }
 }
 
+priv fn half_size_of(frame: Frame, most_degrees: f64, config: Config) -> f64 {
+    let half_width = frame.width.to_f64() / 2.0
+    let half_height = frame.height.to_f64() / 2.0
+    let half_diagonal = (half_width * half_width + half_height * half_height).sqrt()
+    std.f64.atan(half_diagonal / pixels_per_radian(frame, most_degrees)) * config.cone_margin
+}
+
+pub fn files_needed(frame: Frame, limits: Limits, config: Config) -> Vec<u64> {
+    let all = [tile for tile in 0..CATALOGUE_TILES]
+    let .Some(centre) = limits.centre else { return all }
+    let .Some(heights) = limits.strict_heights else { return all }
+    if !limits.is_radius_strict || heights.most_degrees > config.fov_wide_degrees { return all }
+    let around = half_size_of(frame, heights.most_degrees * (1.0 + config.fov_search_margin), config)
+    let is_needed = Vec.filled<bool>(CATALOGUE_TILES, false)
+    for tile in tiles_near(centre, limits.radius + around) {
+        let cell = catalogue_cell(tile)
+        for near in tiles_near(cell.middle(), cell.farthest() + CANDIDATE_REACHES * around) { is_needed[near] = true }
+    }
+    all.retain { tile => is_needed[tile] }
+    all
+}
+
 priv fn region_of(heights: Heights, scene: Scene) -> Option<Cap> {
     let .Some(centre) = scene.limits.centre else { return .None }
-    let around = std.f64.atan(scene.picture.half_diagonal() / pixels_per_radian(scene.picture.frame, heights.most_degrees)) * scene.config.cone_margin
+    let around = half_size_of(scene.picture.frame, heights.most_degrees, scene.config)
     .Some(Cap { middle: centre, reach: scene.limits.radius + around })
 }
 

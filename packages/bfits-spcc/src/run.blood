@@ -65,13 +65,13 @@ priv fn print_names(options: Spcc, kind: ListKind) -> u8 needs { std.sys.Fs, std
 
 priv fn workers_for(options: Spcc) -> bfits_bg.Workers needs { std.tasks.Tasks } { bfits_bg.Workers { requested: options.threads, effective: std.num.min(options.threads, std.num.max(std.tasks.Tasks.width(), 1)) } }
 
-priv fn colour_frame(header: bfits_bg.Header, file_bytes: u64) -> bfits_bg.Frame fails { Refusal, bfits_bg.Refusal } {
+pub fn colour_frame(header: bfits_bg.Header, file_bytes: u64) -> bfits_bg.Frame fails { Refusal, bfits_bg.Refusal } {
     let frame = bfits_bg.read_frame(header, file_bytes)?
     if frame.planes != COLOURS { fail Refusal { reason: "the picture has ${frame.planes} plane, and colour calibration needs 3" } }
     frame
 }
 
-priv fn pedestal_level(cards: [bfits_bg.Card]) -> f64 {
+pub fn pedestal_level(cards: [bfits_bg.Card]) -> f64 {
     let .Some(pedestal) = bfits_bg.card_number(cards, "PEDESTAL") else { return 0.0 }
     let .Some(scale) = bfits_bg.card_number(cards, "ADUSCALE") else { return 0.0 }
     let level = pedestal / scale

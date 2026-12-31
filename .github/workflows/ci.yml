@@ -60,3 +60,12 @@ jobs:
         run: |
           blood build --release bfits.main -o bfits --lto thin
           ./bfits --version
+      - name: Core opens nothing
+        run: |
+          if grep -rnE 'std\.sys\.(Fs|Env|Net|Process)|http\.|tls\.|cli\.|extern service' packages/bfits-core/package.blood packages/bfits-core/src --exclude='*_tests.blood'; then exit 1; fi
+      - name: WebAssembly modules import nothing
+        run: |
+          for name in fits bg solve spcc stack live; do
+            blood build --release bfits_wasm.$name --target wasm32-unknown-unknown --emit cdylib -o "$RUNNER_TEMP/$name.wasm"
+            node -e 'const m = new WebAssembly.Module(require("fs").readFileSync(process.argv[1])); if (WebAssembly.Module.imports(m).length > 0) process.exit(1)' "$RUNNER_TEMP/$name.wasm"
+          done
