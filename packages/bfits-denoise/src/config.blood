@@ -18,17 +18,13 @@ pub fn Method.name(method: Method) -> str {
 @derive(Copy, Eq, cli.Value)
 pub enum StarCare {
     None
-    Disc
     Light
-    Refund
 }
 
 pub fn StarCare.name(care: StarCare) -> str {
     match care {
         .None => "none",
-        .Disc => "disc",
         .Light => "light",
-        .Refund => "refund",
     }
 }
 
@@ -80,10 +76,6 @@ pub struct Config {
     shape_stars_most: u64 = 400
     default_width_pixels: f64 = 3.0
     light_even_noise: f64 = 0.7
-    disc_core_widths: f64 = 0.75
-    disc_edge_widths: f64 = 2.0
-    refund_sweeps: u64 = 8
-    refund_damping: f64 = 0.5
 
     tile_pixels: u64 = 512
     band_rows: u64 = 64

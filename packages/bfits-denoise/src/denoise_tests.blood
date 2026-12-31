@@ -59,7 +59,6 @@ priv fn clean(file: [u8], amount: f64, config: Config, workers: u64) -> Cleaned 
     let noise = measure_noise(file, frame, config, workers)?
     let stars = find_stars(file, frame, noise, config, workers)
     let change = find_change(file, frame, noise, stars, config, workers)
-    if config.star_care is .Refund && stars is .Some(map) { refund_stars(mut change, frame, map, config, workers) }
     let renderer = Renderer.new(frame, config, workers)
     let data: Vec<u8> = []
     while renderer.advance(file, frame, change, amount, config) {
@@ -83,7 +82,7 @@ priv fn frame_of(file: [u8]) -> bfits_bg.Frame fails { bfits_bg.Refusal } { bfit
 
 priv fn every_method() -> [Method; 3] { [Method.Starlet, Method.RawNlm, Method.StarletNlm] }
 
-priv fn every_care() -> [StarCare; 4] { [StarCare.None, StarCare.Disc, StarCare.Light, StarCare.Refund] }
+priv fn every_care() -> [StarCare; 2] { [StarCare.None, StarCare.Light] }
 
 priv fn spread_of(done: Cleaned, plane: u64, margin: u64) -> f64 {
     let sum: f64 = 0.0
@@ -161,7 +160,7 @@ test "tiles of any size and any number of workers give the same bits" {
 test "stars across the edge of a tile are cared for the same" {
     provide { std.tasks.PoolTasks } {
         let file = broken_starry_stack()?
-        for care in [StarCare.Disc, StarCare.Light, StarCare.Refund] { assert_same_however_cut(file, .Starlet, care)? }
+        assert_same_however_cut(file, .Starlet, .Light)?
     }
 }
 

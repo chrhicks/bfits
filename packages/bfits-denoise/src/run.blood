@@ -57,7 +57,6 @@ priv fn denoise(options: Denoise) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     let stars = find_stars(pixels, frame, noise, config, workers)
     let mapped = std.sys.Clock.now()
     let change = find_change(pixels, frame, noise, stars, config, workers)
-    if config.star_care is .Refund && stars is .Some(map) { refund_stars(mut change, frame, map, config, workers) }
     let changed = std.sys.Clock.now()
     let result = create_result(places, config)?
     let written = try { stream_changed(result, head.view_of(), pixels, frame, change, options.amount, config, workers)? } catch {
