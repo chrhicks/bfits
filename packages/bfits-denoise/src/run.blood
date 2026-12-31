@@ -5,8 +5,6 @@ const EXIT_FAILED: u8 = 1
 const EXIT_REFUSED: u8 = 2
 const EXIT_NO_ANSWER: u8 = 3
 
-struct ReportFault { reason: str }
-
 pub fn run_denoise(options: Denoise) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
     try { denoise(options)? } catch {
         bfits_bg.Refusal { reason } => {
@@ -31,8 +29,6 @@ pub fn run_denoise(options: Denoise) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
         },
     }
 }
-
-priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("${bfits_bg.PROGRAM_NAME}: $text") }
 
 priv fn denoise(options: Denoise) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { bfits_bg.Refusal, TooLittleSky, ReportFault, std.sys.IoError, std.os.Errno } {
     let started = std.sys.Clock.now()
@@ -147,32 +143,24 @@ priv fn stream_changed(out: std.sys.AtomicFile, head: [u8], pixels: [u8], frame:
 }
 
 priv fn deliver(move result: std.sys.AtomicFile, options: Denoise, places: OutputPlaces, frame: bfits_bg.Frame, config: Config, workers: u64, found: Findings, times: StageTimes) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { ReportFault, std.sys.IoError } {
-    try { if options.json.is_some() { write_report(places.report, options, frame, config, workers, found, times)? } } catch {
-        e => {
+    if options.json.is_none() {
+        std.sys.AtomicFile.commit(move result)?
+        return EXIT_DONE
+    }
+    let text = try { report_text(frame, options, config, workers, found, times)? } catch {
+        std.json.Bad { .. } => {
             std.sys.AtomicFile.abort(move result)
-            fail e
+            fail ReportFault { reason: "the measurements could not be written as JSON" }
         },
     }
-    try { std.sys.AtomicFile.commit(move result)? } catch {
-        e => {
-            if places.report is .Some(place) {
-                try { std.sys.Fs.remove(place.path)? } catch { std.sys.IoError { kind, .. } => say("the --json file could not be removed: ${bfits_bg.io_reason(kind)}") }
-            }
-            fail e
-        },
+    if places.report is .Some(place) { commit_with_report(move result, place, text, config)? } else {
+        try { std.sys.Stdio.write_out(text)? } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.AtomicFile.abort(move result)
+                fail ReportFault { reason: bfits_bg.io_reason(kind) }
+            },
+        }
+        std.sys.AtomicFile.commit(move result)?
     }
     EXIT_DONE
-}
-
-priv fn write_report(place: Option<OutputPlace>, options: Denoise, frame: bfits_bg.Frame, config: Config, workers: u64, found: Findings, times: StageTimes) needs { std.sys.Fs, std.sys.Stdio } fails { ReportFault } {
-    try {
-        let text = report_text(frame, options, config, workers, found, times)?
-        match place {
-            .Some(file) => std.sys.Fs.write_atomic(file.path, text)?,
-            .None => std.sys.Stdio.write_out(text)?,
-        }
-    } catch {
-        std.json.Bad { .. } => fail ReportFault { reason: "the measurements could not be written as JSON" },
-        std.sys.IoError { kind, .. } => fail ReportFault { reason: bfits_bg.io_reason(kind) },
-    }
 }

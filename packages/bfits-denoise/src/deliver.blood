@@ -1,0 +1,76 @@
+namespace bfits_denoise
+
+pub struct ReportFault { reason: str }
+
+const BACKUP_ENDING: str = ".bfits-backup"
+
+pub fn commit_with_report(move picture: std.sys.AtomicFile, place: OutputPlace, text: str, config: Config) needs { std.sys.Fs, std.sys.Stdio } fails { ReportFault, std.sys.IoError } {
+    let report = try { staged(place.path, std.bytes.of_str(text), config.output_file_mode)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.AtomicFile.abort(move picture)
+            fail ReportFault { reason: bfits_bg.io_reason(kind) }
+        },
+    }
+    let backup = "${place.path}$BACKUP_ENDING"
+    try { if place.exists { keep_aside(place.path, backup)? } } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.AtomicFile.abort(move report)
+            std.sys.AtomicFile.abort(move picture)
+            fail ReportFault { reason: "the old file could not be kept as $backup, ${bfits_bg.io_reason(kind)}" }
+        },
+    }
+    try { std.sys.AtomicFile.commit(move report)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.AtomicFile.abort(move picture)
+            if place.exists { drop_backup(backup) }
+            fail ReportFault { reason: bfits_bg.io_reason(kind) }
+        },
+    }
+    try { std.sys.AtomicFile.commit(move picture)? } catch {
+        e => {
+            put_back(place, backup)
+            fail e
+        },
+    }
+    if place.exists { drop_backup(backup) }
+}
+
+pub fn staged(path: str, bytes: [u8], mode: u32) -> std.sys.AtomicFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create_os(std.path.OsPath.from_str(path), mode)?
+    try { std.sys.AtomicFile.write_all(file, bytes)? } catch {
+        e => {
+            std.sys.AtomicFile.abort(move file)
+            fail e
+        },
+    }
+    file
+}
+
+priv fn keep_aside(path: str, backup: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let backup_at = std.path.OsPath.from_str(backup)
+    if std.sys.Fs.exists_os(backup_at)? { fail std.sys.io(.Exists, backup) }
+    try { std.sys.Fs.link_os(std.path.OsPath.from_str(path), backup_at)? } catch {
+        _ => {
+            let bytes = std.sys.Fs.read(path)?
+            let copy = staged(backup, bytes, std.sys.Fs.stat(path)?.mode.to_u32() & PERMISSION_BITS)?
+            std.sys.AtomicFile.commit(move copy)?
+        },
+    }
+}
+
+const PERMISSION_BITS: u32 = 0o7777
+
+priv fn put_back(place: OutputPlace, backup: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let report_at = std.path.OsPath.from_str(place.path)
+    try { if place.exists { std.sys.Fs.rename_os(std.path.OsPath.from_str(backup), report_at)? } else { std.sys.Fs.remove_os(report_at)? } } catch {
+        std.sys.IoError { kind, .. } => {
+            if place.exists { say("the old --json file could not be put back: ${bfits_bg.io_reason(kind)}. It is kept as $backup") } else { say("the --json file could not be removed: ${bfits_bg.io_reason(kind)}") }
+        },
+    }
+}
+
+priv fn drop_backup(backup: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.remove_os(std.path.OsPath.from_str(backup))? } catch { std.sys.IoError { kind, .. } => say("$backup, the old --json file, could not be removed: ${bfits_bg.io_reason(kind)}") }
+}
+
+pub fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("${bfits_bg.PROGRAM_NAME}: $text") }

@@ -195,3 +195,19 @@ test "only the exposed part of an untrimmed frame is denoised and its position f
         assert bfits_bg.card_number(moved_cards, "CRPIX1") == Option.Some(50.0)
     }
 }
+
+test "a picture that cannot be replaced leaves the old report as it was" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for amount in ["0", "0.38"] {
+            let folder = std.test.TempDir.with_prefix("bfits-denoise")?
+            defer std.test.TempDir.close_quiet(move folder)
+            let base = std.test.TempDir.path(folder).clone()
+            for named in [("in.fits", stack_with_cards(1)), ("out.fits", std.bytes.of_str("old")), ("r.json", std.bytes.of_str("old report"))] { std.sys.Fs.write_atomic(at(base, named.0), named.1)? }
+            let asked = parsed([at(base, "in.fits"), "-o", at(base, "out.fits"), "--json", at(base, "r.json"), "--overwrite", "--amount", amount.clone()])?
+            let targets: Vec<str> = ["/out.fits"]
+            assert provide { BrokenRenames(targets, false) } { run_denoise(asked) } == 1
+            assert std.sys.Fs.read(at(base, "out.fits"))? == std.bytes.of_str("old") && std.sys.Fs.read(at(base, "r.json"))? == std.bytes.of_str("old report")
+            assert std.sys.Fs.list(base)?.len() == 3
+        }
+    }
+}
