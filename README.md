@@ -277,7 +277,7 @@ bfits denoise stack.fit --amount 0.4 --out quiet.fit --overwrite --json report.j
 
 - `--amount` is the share of the found noise to take away, from 0 to 1. Every change grows in step with it. At `0` the pixels stay bit for bit as they were.
 - `--method starlet-nlm` (default) shrinks starlet details that are no stronger than noise, then averages patches that look alike. `starlet` leaves out the averaging and is faster; `raw-nlm` only averages.
-- `--method starlet-nlm-dct` also finds narrow stars, takes their light out while it cleans the rest, and smooths noise 8 to 32 px wide. It leaves less blotchy colour and keeps more light in narrow stars, and it leaves more small specks in empty sky. It is slower and is not the default.
+- `--method starlet-nlm-dct` also finds narrow stars, takes their light out while it cleans the rest, and smooths noise 8 to 32 px wide. It leaves less blotchy colour and keeps more light in narrow stars, and it leaves more small specks in empty sky and more grain in a galaxy full of stars. It is slower and is not the default.
 - `--stars light` (default) takes the correction back where a found star is brighter than the noise. `none` does nothing for stars.
 - The noise is measured in the picture itself, in dark sky away from stars, and followed across the frame, so bright nebulae and unevenly covered edges get their own level. With too little empty sky the run ends with exit code `3` and writes no file.
 - `--json` also counts the negative samples in the result and the `NaN` and infinite samples in the input, at `--amount 0` too. If the report can't be written, the run ends with exit code `1` and leaves no result file.
@@ -379,7 +379,7 @@ float RGB stacks:
 | `livestack serve` (1 incoming frame, full `6248 × 4176`) | 217 ms | 547 MiB | 0 | Add + overview + crop; 2.4 ms 512² 1:1 crop |
 | `livestack serve` (1 incoming frame, `--accumulate-bin 4`) | 109 ms | 133 MiB | 0 | — |
 | `background` (`gradient` / `uneven`, 313 MB float32 RGB) | 0.77–0.92 s | 328 MiB | 0 | Streaming atomic output |
-| `denoise` (313 MB float32 RGB) | 5.4 s | 984 MiB | 0 | `--method starlet`: 4.7 s, 925 MiB. More than 8 threads is slower |
+| `denoise` (313 MB float32 RGB) | 5.4 s | 984 MiB | 0 | `--method starlet`: 4.7 s, 925 MiB. `--method starlet-nlm-dct`: about 1.5 times as long, 1.1 GiB. More than 8 threads is slower |
 | `solve` (1 raw frame, hinted TAN-SIP / TAN) | 39 / 34 ms | 94 MiB | 0 | 51/51 solved; 0.25 px corner error |
 | `solve` (313 MB float32 RGB stack, blind) | 107 ms | 350 MiB | 0 | 0.25–0.35″ RMS; 204 ms with `--out` |
 | `spcc` (313 MB float32 RGB stack, spectra in the cache) | 0.8 s | 326 MiB | 0 | 1,219 stars on M 33; 4.7 s with one thread. The first run of a field also downloads 2–3 MB |
