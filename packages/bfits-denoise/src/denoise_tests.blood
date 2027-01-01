@@ -81,7 +81,7 @@ priv fn put_sample(mut file: Vec<u8>, frame: bfits_bg.Frame, plane: u64, x: u64,
 
 priv fn frame_of(file: [u8]) -> bfits_bg.Frame fails { bfits_bg.Refusal } { bfits_bg.read_frame(bfits_bg.read_header(file)?, file.len())? }
 
-priv fn every_method() -> [Method; 3] { [Method.Starlet, Method.RawNlm, Method.StarletNlm] }
+priv fn every_method() -> [Method; 4] { [Method.Starlet, Method.RawNlm, Method.StarletNlm, Method.StarletNlmDct] }
 
 priv fn every_care() -> [StarCare; 2] { [StarCare.None, StarCare.Light] }
 
@@ -163,20 +163,21 @@ test "stars across the edge of a tile are cared for the same" {
         let file = broken_starry_stack()?
         assert_same_however_cut(file, Config { method: .Starlet })?
         assert_same_however_cut(file, Config {})?
+        assert_same_however_cut(file, Config { method: .StarletNlmDct })?
     }
 }
 
 test "pictures of odd sizes, in one colour or three, are cut the same" {
     provide { std.tasks.PoolTasks } {
         for size in [(67u64, 66u64), (131, 70), (70, 133)] {
-            for planes in [1u64, 3] { assert_same_however_cut(starry_stack(size.0, size.1, planes, bright_field(size.0, size.1)), Config { survey_tile_pixels: 16, sky_samples_least: 256 })? }
+            for planes in [1u64, 3] { assert_same_however_cut(starry_stack(size.0, size.1, planes, bright_field(size.0, size.1)), Config { method: .StarletNlmDct, survey_tile_pixels: 16, sky_samples_least: 256 })? }
         }
     }
 }
 
 test "a picture smaller than one coarse block is still cleaned" {
     provide { std.tasks.PoolTasks } {
-        let done = clean(flat_stack(200, 48, 3), 1.0, Config { star_care: .None, survey_tile_pixels: 16, sky_samples_least: 256 }, 2)?
+        let done = clean(flat_stack(200, 48, 3), 1.0, Config { method: .StarletNlmDct, star_care: .None, survey_tile_pixels: 16, sky_samples_least: 256 }, 2)?
         for plane in 0..3 { assert spread_of(done, plane, 4) < 0.5 * NOISE }
     }
 }
@@ -189,8 +190,9 @@ priv fn masked_stack() -> Vec<u8> {
 test "a wide region with nothing in it stays empty and does not reach its neighbours" {
     provide { std.tasks.PoolTasks } {
         let file = masked_stack()
-        assert_same_however_cut(file, Config {})?
-        let done = clean(file, 1.0, Config {}, 4)?
+        let config = Config { method: .StarletNlmDct }
+        assert_same_however_cut(file, config)?
+        let done = clean(file, 1.0, config, 4)?
         for plane in 0..3 {
             for y in 0..300 {
                 for x in 0..420 {
@@ -207,8 +209,8 @@ priv fn wide_light(x: u64, y: u64) -> f64 { 6.0 * NOISE * std.f64.sin(x.to_f64()
 test "the coarse pass takes wide noise away and leaves wide light" {
     provide { std.tasks.PoolTasks } {
         let file = bfits_bg.synthetic_fits(bfits_bg.Synthetic { width: 512, height: 384, planes: 3 }) { p, x, y => SKY + wide_light(x, y) + NOISE * draw(p, x, y) }
-        let off = Config { star_care: .None, has_coarse_pass: false }
-        let on = Config { star_care: .None }
+        let off = Config { star_care: .None }
+        let on = Config { method: .StarletNlmDct, star_care: .None }
         let without = clean(file, 1.0, off, 4)?
         let done = clean(file, 1.0, on, 4)?
         let plain: f64 = 0.0
@@ -265,12 +267,14 @@ test "added stars keep their light, alone and in pairs" {
                 }
             }
         }
-        let bare = clean(flat_stack(550, 550, 3), 0.5, Config {}, 4)?
-        let done = clean(starry_stack(550, 550, 3, every), 0.5, Config {}, 4)?
-        let single = kept_share(done, bare, every, alone)
-        let paired = kept_share(done, bare, every, middles)
-        assert single > 0.95 && single < 1.05
-        assert paired > 0.95 && paired < 1.05
+        for method in [Method.StarletNlm, Method.StarletNlmDct] {
+            let bare = clean(flat_stack(550, 550, 3), 0.5, Config { method }, 4)?
+            let done = clean(starry_stack(550, 550, 3, every), 0.5, Config { method }, 4)?
+            let single = kept_share(done, bare, every, alone)
+            let paired = kept_share(done, bare, every, middles)
+            assert single > 0.95 && single < 1.05
+            assert paired > 0.95 && paired < 1.05
+        }
     }
 }
 
@@ -284,8 +288,9 @@ test "narrow stars keep their light wherever they fall between the pixels" {
                 every.push(AddedStar { x: (16 + column * 24).to_f64() + shift_x.to_f64() / 8.0 - 4.0, y: (16 + row * 24).to_f64() + shift_y.to_f64() / 8.0 - 4.0, height: 14.0 * NOISE, width: 0.65 })
             }
         }
-        let bare = clean(flat_stack(540, 540, 3), 0.5, Config {}, 4)?
-        let done = clean(starry_stack(540, 540, 3, every), 0.5, Config {}, 4)?
+        let config = Config { method: .StarletNlmDct }
+        let bare = clean(flat_stack(540, 540, 3), 0.5, config, 4)?
+        let done = clean(starry_stack(540, 540, 3, every), 0.5, config, 4)?
         let share = kept_share(done, bare, every, every)
         assert share > 0.95 && share < 1.05
     }

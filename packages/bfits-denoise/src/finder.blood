@@ -179,7 +179,7 @@ pub fn bank_for(file: [u8], frame: bfits_bg.Frame, noise: NoiseModel, stars: Sta
         responses.push(answer.own)
     }
     let sky = std.tasks.for_n_bounded(noise.sky.len(), workers) { i => sky_pieces(file, frame, noise.sky[i], noise.local, config) }
-    let mix = if config.is_finder_tinted { star_tint(sky, frame.planes, tones, config, workers) } else { LIGHT_ALONE }
+    let mix = star_tint(sky, frame.planes, tones, config, workers)
     let first = spread_about_zero(mixed_piece(sky, frame.planes, mix, VIEWS.len()))
     let second = spread_about_zero(mixed_piece(sky, frame.planes, mix, VIEWS.len() + 1))
     let blur = fitted_blur(first, second, config)
@@ -201,7 +201,7 @@ pub fn fainter_stars(file: [u8], frame: bfits_bg.Frame, core: Area, noise: Noise
     let calm = noise.local.calm_over(patch.area)
     let trust: Vec<f32> = []
     if is_second_look {
-        let light = light_over(patch.area, known, frame.planes, config)
+        let light = light_over(patch.area, known, frame.planes, 1.0, config)
         for plane in 0..frame.planes { take_light(light[plane], patch.valid, mut patch.planes[plane]) }
         trust = trust_beside(light[0], calm, noise.planes[0].pixel, config)
     }
@@ -228,7 +228,7 @@ pub fn fainter_stars(file: [u8], frame: bfits_bg.Frame, core: Area, noise: Noise
             let lens = bank.lenses[winner[at].to_u64()]
             let light = view_at(levels[0], lens.view, shape.width, at)
             if light <= 0.0 { continue }
-            let spot = if config.is_place_refined { refined(levels[0], lens.view, shape.width, at, light) } else { Spot { right: 0.0, down: 0.0, light } }
+            let spot = refined(levels[0], lens.view, shape.width, at, light)
             let height = spot.light / lens.response
             let colours: [f64; 2] = [0.0, 0.0]
             for plane in 1..levels.len() { colours[plane - 1] = height * bounded_ratio(view_at(levels[plane], lens.view, shape.width, at), light, config) }

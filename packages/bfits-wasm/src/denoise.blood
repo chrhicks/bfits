@@ -18,6 +18,7 @@ priv fn command(asked: Asked) -> bfits_denoise.Denoise fails { bfits_bg.Refusal 
         amount: asked.amount,
         method: match asked.method {
             "starlet-nlm" => bfits_denoise.Method.StarletNlm,
+            "starlet-nlm-dct" => bfits_denoise.Method.StarletNlmDct,
             "starlet" => bfits_denoise.Method.Starlet,
             "raw-nlm" => bfits_denoise.Method.RawNlm,
             _ => fail bfits_bg.Refusal { reason: "method must be starlet-nlm, starlet or raw-nlm" },
@@ -36,7 +37,7 @@ priv fn command(asked: Asked) -> bfits_denoise.Denoise fails { bfits_bg.Refusal 
     }
 }
 
-pub fn quieten(file: [u8], options: [u8], mut out: [u8], mut note: [u8]) -> u64 needs { std.tasks.Tasks, std.sys.Clock } fails { bfits_wasm.reply.Refused } {
+pub fn quieten(file: [u8], options: [u8], mut out: [u8], mut note: [u8]) -> u64 needs { std.tasks.Tasks } fails { bfits_wasm.reply.Refused } {
     try { quietened(file, bfits_wasm.reply.options<Asked>(options)?, mut out, mut note)? } catch {
         bfits_bg.Refusal { reason } => fail bfits_wasm.reply.Refused { reason }
         bfits_fits.Fault { reason } => fail bfits_wasm.reply.Refused { reason }
@@ -46,7 +47,7 @@ pub fn quieten(file: [u8], options: [u8], mut out: [u8], mut note: [u8]) -> u64 
     }
 }
 
-priv fn quietened(file: [u8], asked: Asked, mut out: [u8], mut note: [u8]) -> u64 needs { std.tasks.Tasks, std.sys.Clock } fails { bfits_wasm.reply.Refused, bfits_bg.Refusal, bfits_fits.Fault, bfits_denoise.TooLittleSky, std.json.Bad } {
+priv fn quietened(file: [u8], asked: Asked, mut out: [u8], mut note: [u8]) -> u64 needs { std.tasks.Tasks } fails { bfits_wasm.reply.Refused, bfits_bg.Refusal, bfits_fits.Fault, bfits_denoise.TooLittleSky, std.json.Bad } {
     let wanted = command(asked)?
     let config = bfits_denoise.config_from(wanted)?
     let excluded = bfits_fits.excluded_cards(asked.exclude_header)?

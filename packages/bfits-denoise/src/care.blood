@@ -20,15 +20,10 @@ pub fn find_stars(file: [u8], frame: bfits_bg.Frame, noise: NoiseModel, config: 
     let places = places_of(peaks, frame, config)
     let profile = measure_profile(file, frame, peaks, places, noise.peak_band, config, workers)
     let stars = StarMap { peaks, places, profile }
-    let looks: u64 = match config.finder {
-        .OneSize => 0,
-        .Bank => 1,
-        .BankTwice => 2,
-    }
-    if looks > 0 {
+    if config.has_coarse_pass() {
         let bank = bank_for(file, frame, noise, stars, tones, config, workers)
-        for look in 0..looks {
-            let more = std.tasks.for_n_bounded(grid.count(), workers) { index => fainter_stars(file, frame, grid.area(index), noise, bank, stars, look > 0, config) }
+        for is_second_look in [false, true] {
+            let more = std.tasks.for_n_bounded(grid.count(), workers) { index => fainter_stars(file, frame, grid.area(index), noise, bank, stars, is_second_look, config) }
             for one in more { stars.peaks.append_copy(one) }
             sort_peaks(mut stars.peaks)
             stars.places = places_of(stars.peaks, frame, config)
@@ -47,7 +42,7 @@ priv fn stars_in(file: [u8], frame: bfits_bg.Frame, core: Area, noise: NoiseMode
     find_peaks(patch, balance_of(patch.valid, patch.is_whole, shape, Config { scales: PEAK_COARSE, ..config.clone() }), core, noise.peak_band, noise.local, config)
 }
 
-pub fn light_over(area: Area, stars: StarMap, planes: u64, config: Config) -> Vec<Vec<f32>> {
+pub fn light_over(area: Area, stars: StarMap, planes: u64, scale: f64, config: Config) -> Vec<Vec<f32>> {
     let reach = config.star_reach_pixels.to_f64()
     let light: Vec<Vec<f32>> = Vec.from_fn(planes) { _ => Vec.filled(area.pixels(), 0.0) }
     for i in stars_over(area, stars.peaks, stars.places, reach) {
@@ -58,15 +53,14 @@ pub fn light_over(area: Area, stars: StarMap, planes: u64, config: Config) -> Ve
             for x in columns.from..columns.to {
                 let share = stars.profile.at(std.f64.hypot((area.x + x.to_i64()).to_f64() - peak.x, (area.y + y.to_i64()).to_f64() - peak.y))
                 let at = y * area.width + x
-                for plane in 0..planes { light[plane][at] = light[plane][at] + (peak.height_in(plane) * share).to_f32() }
+                for plane in 0..planes { light[plane][at] = light[plane][at] + (peak.height_in(plane) * share * scale).to_f32() }
             }
         }
     }
     light
 }
 
-pub fn keep_shares(light: [f32], calm: [f32], sigma: f64, config: Config) -> Vec<f32> {
-    let per_noise = (1.0 / (sigma * config.light_even_noise)).to_f32()
+pub fn keep_shares(light: [f32], calm: [f32], per_noise: f32) -> Vec<f32> {
     let shares = light.to_vec()
     for i in 0..shares.len() {
         let seen = shares[i] * calm[i] * per_noise

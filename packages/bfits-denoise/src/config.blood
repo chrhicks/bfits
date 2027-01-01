@@ -5,6 +5,7 @@ pub enum Method {
     Starlet
     RawNlm
     StarletNlm
+    StarletNlmDct
 }
 
 pub fn Method.name(method: Method) -> str {
@@ -12,6 +13,7 @@ pub fn Method.name(method: Method) -> str {
         .Starlet => "starlet",
         .RawNlm => "raw-nlm",
         .StarletNlm => "starlet-nlm",
+        .StarletNlmDct => "starlet-nlm-dct",
     }
 }
 
@@ -26,13 +28,6 @@ pub fn StarCare.name(care: StarCare) -> str {
         .None => "none",
         .Light => "light",
     }
-}
-
-@derive(Copy, Eq)
-pub enum Finder {
-    OneSize
-    Bank
-    BankTwice
 }
 
 pub struct Config {
@@ -86,10 +81,7 @@ pub struct Config {
     star_colour_most: f64 = 2.0
     star_doubt: f64 = 0.1
 
-    finder: Finder = Finder.BankTwice
     finder_gain_least: f64 = 1.1
-    is_place_refined: bool = true
-    is_finder_tinted: bool = true
     tint_steps: u64 = 20
     tint_stars_least: u64 = 100
     tint_stars_most: u64 = 4096
@@ -98,9 +90,6 @@ pub struct Config {
     tint_star_share: f64 = 0.1
     tint_gain_least: f64 = 1.02
 
-    is_star_light_taken_out: bool = true
-    has_coarse_pass: bool = true
-    is_colour_turned: bool = true
     coarse_bin_pixels: u64 = 4
     coarse_step_bins: u64 = 4
     coarse_cut_noise: f64 = 3.3
@@ -133,12 +122,14 @@ pub fn Config.halo(config: Config) -> u64 {
     config.bin_overhang() + match config.method {
         .Starlet => config.starlet_reach(),
         .RawNlm => config.average_reach(),
-        .StarletNlm => config.starlet_reach() + config.average_reach(),
+        .StarletNlm | .StarletNlmDct => config.starlet_reach() + config.average_reach(),
     }
 }
 
-pub fn Config.bin_overhang(config: Config) -> u64 { if config.has_coarse_pass && config.tile_pixels % config.coarse_bin_pixels > 0 { config.coarse_bin_pixels - 1 } else { 0 } }
+pub fn Config.bin_overhang(config: Config) -> u64 { if config.has_coarse_pass() && config.tile_pixels % config.coarse_bin_pixels > 0 { config.coarse_bin_pixels - 1 } else { 0 } }
 
 const ENERGY_REACH_TAPS: u64 = 2
 
 pub fn scale_step(scale: u64) -> u64 { 1u64 << scale }
+
+pub fn Config.has_coarse_pass(config: Config) -> bool { config.method is .StarletNlmDct }

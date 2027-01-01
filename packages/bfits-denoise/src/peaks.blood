@@ -44,7 +44,7 @@ pub fn find_peaks(patch: Patch, balance: Balance, core: Area, sigma: f64, local:
     if !(sigma > 0.0) { return Sighting { peaks, tones } }
     let shape = Shape { width: patch.area.width, height: patch.area.height }
     let levels: Vec<Vec<Vec<f32>>> = []
-    for plane in patch.planes { levels.push(levels_of(plane, shape, balance)) }
+    for plane in 0..if config.has_coarse_pass() { patch.planes.len() } else { 1 } { levels.push(levels_of(patch.planes[plane], shape, balance)) }
     let band = peak_band(levels[0])
     let cut = (sigma * config.star_cut_noise * local.lowest()).to_f32()
     let inset_x = (core.x - patch.area.x).to_u64()

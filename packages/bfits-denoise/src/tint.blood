@@ -1,6 +1,6 @@
 namespace bfits_denoise
 
-pub const LIGHT_ALONE: [f64; 3] = [1.0, 0.0, 0.0]
+const LIGHT_ALONE: [f64; 3] = [1.0, 0.0, 0.0]
 
 pub fn star_tint(sky: [Vec<Vec<f32>>], planes: u64, tones: [[f64; 3]], config: Config, workers: u64) -> [f64; 3] needs { std.tasks.Tasks } {
     if planes < 3 { return LIGHT_ALONE }

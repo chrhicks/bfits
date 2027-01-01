@@ -169,7 +169,7 @@ priv fn has_seen(sheet: Sheet, corner: u64) -> bool {
 pub fn shrink_waves(spreads: [Vec<f32>], calm: f64, is_guided: bool, hints: [Vec<f32>], config: Config, mut waves: Vec<Vec<f32>>) -> f32 {
     let planes = waves.len()
     let axes: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
-    if config.is_colour_turned && planes > 1 {
+    if planes > 1 {
         let energy: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         for a in 0..planes {
             for b in a..planes {

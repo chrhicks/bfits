@@ -34,7 +34,7 @@ pub fn find_change(file: [u8], frame: bfits_bg.Frame, noise: NoiseModel, stars: 
     let grid = grid_of(frame, config.tile_pixels)
     let tiles = std.tasks.for_n_bounded(grid.count(), workers) { index => work_tile(file, frame, grid.area(index), noise, stars, config) }
     let change = Change { grid, tiles }
-    if config.has_coarse_pass { join_coarse(mut change, file, frame, noise, config, workers) }
+    if config.has_coarse_pass() { join_coarse(mut change, file, frame, noise, config, workers) }
     change
 }
 
@@ -43,16 +43,18 @@ priv fn work_tile(file: [u8], frame: bfits_bg.Frame, core: Area, noise: NoiseMod
     let shape = Shape { width: patch.area.width, height: patch.area.height }
     let balance = balance_of(patch.valid, patch.is_whole, shape, config)
     let calm = noise.local.calm_over(patch.area)
-    let light: Vec<Vec<f32>> = if stars is .Some(map) { light_over(patch.area, map, frame.planes, config) } else { [] }
-    let shares: Vec<f32> = if light.is_empty() { [] } else { keep_shares(light[0], calm, noise.planes[0].pixel, config) }
-    if config.is_star_light_taken_out && !light.is_empty() { for plane in 0..frame.planes { take_light(light[plane], patch.valid, mut patch.planes[plane]) } }
+    let is_taken_out = config.has_coarse_pass()
+    let per_noise = 1.0 / (noise.planes[0].pixel * config.light_even_noise)
+    let light: Vec<Vec<f32>> = if stars is .Some(map) { light_over(patch.area, map, if is_taken_out { frame.planes } else { 1 }, if is_taken_out { 1.0 } else { per_noise }, config) } else { [] }
+    let shares: Vec<f32> = if light.is_empty() { [] } else { keep_shares(light[0], calm, if is_taken_out { per_noise.to_f32() } else { 1.0 }) }
+    if is_taken_out && !light.is_empty() { for plane in 0..frame.planes { take_light(light[plane], patch.valid, mut patch.planes[plane]) } }
     let change: Vec<Vec<f32>> = []
     for plane in 0..frame.planes {
         change.push(if config.method is .RawNlm { Vec.filled(shape.pixels(), 0.0) } else { shrink_plane(patch.planes[plane], shape, balance, noise.planes[plane], calm, if plane == 0 { config.shrink_threshold } else { config.colour_shrink_threshold }, config) })
     }
     if !(config.method is .Starlet) { average_change(patch, shape, shares, calm, noise, config, mut change) }
     if !shares.is_empty() { for plane in 0..frame.planes { scale_change(shares, mut change[plane]) } }
-    let bins = if config.has_coarse_pass { binned(patch, change, light, core, frame, noise.planes[0].pixel, config) } else { Bins.none() }
+    let bins = if is_taken_out { binned(patch, change, light, core, frame, noise.planes[0].pixel, config) } else { Bins.none() }
     let kept: Vec<Vec<f32>> = []
     for plane in 0..frame.planes { kept.push(inside_of(change[plane], shape, config.halo(), Shape { width: core.width, height: core.height })) }
     Tile { area: core, change: kept, bins }

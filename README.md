@@ -277,6 +277,7 @@ bfits denoise stack.fit --amount 0.4 --out quiet.fit --overwrite --json report.j
 
 - `--amount` is the share of the found noise to take away, from 0 to 1. Every change grows in step with it. At `0` the pixels stay bit for bit as they were.
 - `--method starlet-nlm` (default) shrinks starlet details that are no stronger than noise, then averages patches that look alike. `starlet` leaves out the averaging and is faster; `raw-nlm` only averages.
+- `--method starlet-nlm-dct` also finds narrow stars, takes their light out while it cleans the rest, and smooths noise 8 to 32 px wide. It leaves less blotchy colour and keeps more light in narrow stars, and it leaves more small specks in empty sky. It is slower and is not the default.
 - `--stars light` (default) takes the correction back where a found star is brighter than the noise. `none` does nothing for stars.
 - The noise is measured in the picture itself, in dark sky away from stars, and followed across the frame, so bright nebulae and unevenly covered edges get their own level. With too little empty sky the run ends with exit code `3` and writes no file.
 - `--json` also counts the negative samples in the result and the `NaN` and infinite samples in the input, at `--amount 0` too. If the report can't be written, the run ends with exit code `1` and leaves no result file.
