@@ -442,10 +442,10 @@ packages (the last one links AWS-LC) and on Linux `mallopt` from glibc, which ke
 
 ### WebAssembly
 
-`packages/bfits-wasm/` holds six modules that need nothing from their host: no imports, no files, no network.
+`packages/bfits-wasm/` holds seven modules that need nothing from their host: no imports, no files, no network.
 
 ```sh
-for name in fits bg solve spcc stack live; do
+for name in fits bg denoise solve spcc stack live; do
   blood build --release bfits_wasm.$name --target wasm32-unknown-unknown --emit cdylib -o bfits-$name.wasm
 done
 ```
@@ -454,6 +454,7 @@ done
 | --- | --- |
 | `fits` | `bfits_look`, `bfits_unpack`, `bfits_stars`, `bfits_align`, `bfits_png16`, `bfits_jpeg` |
 | `bg` | `bfits_background` |
+| `denoise` | `bfits_denoise`. `amount` must be given |
 | `solve` | `bfits_solve_tiles` names the catalogue files a picture may need, `bfits_solve` takes them. Without `ra`, `dec`, `radius` and `fov` (or `fovMax` up to 15) that is all 1476, 1.3 GB for D80 |
 | `spcc` | `bfits_spcc_wanted` names the pieces of the Gaia catalogue, `bfits_spcc` takes them |
 | `stack` | `bfits_stack_open`, `_begin`, `_calibration`, `_calibration_rows`, `_light`, `_align`, `_window`, `_draw`, `_combine`, `_finish`, `_pixels`, `_reply`, `_close` |
