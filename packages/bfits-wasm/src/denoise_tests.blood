@@ -1,0 +1,44 @@
+namespace bfits_wasm.denoise_tests
+
+const NOTE_BYTES: u64 = 65536
+
+priv fn flat_picture() -> Vec<u8> {
+    let shape = bfits_bg.Synthetic { width: 67, height: 66, planes: 1, texts: [("OBJECT", "M 42")], numbers: [("EXPTIME", "300.0")] }
+    bfits_bg.synthetic_fits(shape) { _, _, _ => 0.25 }
+}
+
+priv fn quieted(file: [u8], options: str) -> Vec<u8> needs { std.tasks.Tasks } fails { bfits_wasm.reply.Refused } {
+    let note: Vec<u8> = Vec.filled(NOTE_BYTES, 0)
+    let asked = std.bytes.of_str(options)
+    let nothing: Vec<u8> = []
+    let out: Vec<u8> = Vec.filled(bfits_wasm.denoise.quieten(file, asked, mut nothing, mut note)?, 0xaa)
+    assert note[0] == 0
+    assert bfits_wasm.denoise.quieten(file, asked, mut out, mut note)? == out.len()
+    assert note[0] == '{'
+    out
+}
+
+test "no amount at all gives back the same file" {
+    provide { std.tasks.PoolTasks } {
+        let file = flat_picture()
+        for method in ["starlet-nlm", "starlet-nlm-dct", "starlet", "raw-nlm"] { assert quieted(file, "{\"amount\":0,\"method\":\"$method\"}")? == file }
+    }
+}
+
+test "no amount at all still leaves out an excluded card and keeps the pixels" {
+    provide { std.tasks.PoolTasks } {
+        let file = flat_picture()
+        let cut = quieted(file, "{\"amount\":0,\"excludeHeader\":[\"OBJECT\"]}")?
+        assert cut != file
+        let from = bfits_bg.read_header(file)?.data_at
+        let to = bfits_bg.read_header(cut)?.data_at
+        assert cut[to..] == file[from..]
+    }
+}
+
+test "an unknown method is refused with every method that can be asked for" {
+    provide { std.tasks.PoolTasks } {
+        let answer = try quieted(flat_picture(), "{\"amount\":0,\"method\":\"median\"}")
+        assert answer is .Err(fault) && fault.reason == "method must be starlet-nlm, starlet-nlm-dct, starlet or raw-nlm"
+    }
+}

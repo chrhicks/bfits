@@ -44,9 +44,7 @@ priv fn denoise(options: Denoise) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
     for note in picture.notes { say(note) }
     let workers = std.num.min(options.threads, std.num.max(std.tasks.Tasks.width(), 1))
     let is_untouched = options.amount == 0.0
-    let picture_end = frame.data_at + frame.data_bytes()
-    let is_only_picture = picture.is_in_place() && picture.index == 0 && !picture.has_others && file.len() - picture_end < bfits_bg.BLOCK_BYTES
-    if is_untouched && is_only_picture && excluded.is_empty() { return keep_pixels(file, [], file, options, places, frame, config, workers, started)? }
+    if is_untouched && is_result_already(file, picture, frame, excluded) { return keep_pixels(file, [], file, options, places, frame, config, workers, started)? }
     let unpacked: Vec<u8> = if picture.is_in_place() { [] } else { picture.unpacked(file, workers) catch { bfits_fits.Fault { reason } => fail bfits_bg.Refusal { reason } } }
     let pixels = if picture.is_in_place() { file } else { unpacked.view_of() }
     let head = result_header(picture.head, excluded, frame, options.amount, config)
@@ -76,6 +74,12 @@ priv fn denoise(options: Denoise) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
         total_ns: ended - started,
     }
     deliver(move result, options, places, frame, config, workers, Findings { noise: .Some(noise), stars, tally: written.tally }, times)?
+}
+
+pub fn is_result_already(file: [u8], picture: bfits_fits.Picture, frame: bfits_bg.Frame, excluded: [str]) -> bool {
+    let picture_end = frame.data_at + frame.data_bytes()
+    let is_only_picture = picture.is_in_place() && picture.index == 0 && !picture.has_others && file.len() - picture_end < bfits_bg.BLOCK_BYTES
+    is_only_picture && excluded.is_empty()
 }
 
 priv fn keep_pixels(head: [u8], body: [u8], pixels: [u8], options: Denoise, places: OutputPlaces, frame: bfits_bg.Frame, config: Config, workers: u64, started: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ReportFault, std.sys.IoError } {

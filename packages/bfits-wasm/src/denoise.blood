@@ -21,7 +21,7 @@ priv fn command(asked: Asked) -> bfits_denoise.Denoise fails { bfits_bg.Refusal 
             "starlet-nlm-dct" => bfits_denoise.Method.StarletNlmDct,
             "starlet" => bfits_denoise.Method.Starlet,
             "raw-nlm" => bfits_denoise.Method.RawNlm,
-            _ => fail bfits_bg.Refusal { reason: "method must be starlet-nlm, starlet or raw-nlm" },
+            _ => fail bfits_bg.Refusal { reason: "method must be starlet-nlm, starlet-nlm-dct, starlet or raw-nlm" },
         },
         stars: match asked.stars {
             "light" => bfits_denoise.StarCare.Light,
@@ -54,6 +54,12 @@ priv fn quietened(file: [u8], asked: Asked, mut out: [u8], mut note: [u8]) -> u6
     let picture = bfits_wasm.fits.opened(file, bfits_fits.Ask { hdu: asked.hdu.clone(), is_whole: asked.no_trim })?
     let header = bfits_bg.Header { data_at: picture.pixels_at(), ..bfits_bg.read_header(picture.head)? }
     let frame = bfits_bg.read_frame(header, picture.pixels_len(file))?
+    if asked.amount == 0.0 && bfits_denoise.is_result_already(file, picture, frame, excluded) {
+        if out.len() < file.len() { return file.len() }
+        std.slice.copy_bytes(mut out, file)
+        tell_kept(file, frame, wanted, config, mut note)?
+        return file.len()
+    }
     let head = bfits_denoise.result_header(picture.head, excluded, frame, asked.amount, config)
     let end = head.len() + frame.data_bytes()
     let whole = end + bfits_bg.padding_after(frame.data_bytes())
@@ -64,8 +70,7 @@ priv fn quietened(file: [u8], asked: Asked, mut out: [u8], mut note: [u8]) -> u6
     std.slice.fill(mut out[end..whole], 0)
     if asked.amount == 0.0 {
         std.slice.copy_bytes(mut out[at..end], pixels[frame.data_at..frame.data_at + frame.data_bytes()])
-        let kept = bfits_denoise.Findings { noise: .None, tally: bfits_denoise.kept_tally(pixels, frame, config, 1) }
-        bfits_wasm.reply.tell(bfits_denoise.report_text(frame, wanted, config, 1, kept, bfits_denoise.StageTimes {})?, mut note)
+        tell_kept(pixels, frame, wanted, config, mut note)?
         return whole
     }
     let noise = bfits_denoise.measure_noise(pixels, frame, config, 1)?
@@ -78,6 +83,11 @@ priv fn quietened(file: [u8], asked: Asked, mut out: [u8], mut note: [u8]) -> u6
     let found = bfits_denoise.Findings { noise: .Some(noise), stars, tally: renderer.tally }
     bfits_wasm.reply.tell(bfits_denoise.report_text(frame, wanted, config, 1, found, bfits_denoise.StageTimes {})?, mut note)
     whole
+}
+
+priv fn tell_kept(pixels: [u8], frame: bfits_bg.Frame, wanted: bfits_denoise.Denoise, config: bfits_denoise.Config, mut note: [u8]) needs { std.tasks.Tasks } fails { std.json.Bad } {
+    let kept = bfits_denoise.Findings { noise: .None, tally: bfits_denoise.kept_tally(pixels, frame, config, 1) }
+    bfits_wasm.reply.tell(bfits_denoise.report_text(frame, wanted, config, 1, kept, bfits_denoise.StageTimes {})?, mut note)
 }
 
 @export("bfits_denoise")
