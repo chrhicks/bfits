@@ -1,0 +1,208 @@
+namespace bfits_denoise
+
+pub const BLOCK_SIDE: u64 = 16
+pub const BLOCK_BINS: u64 = 256
+const TURNS: u64 = 6
+const SMALLEST_SHARE: f64 = 1.0e-7
+
+pub struct Cosines {
+    forward: Vec<f32>
+    back: Vec<f32>
+}
+
+pub fn cosine(wave: u64, at: u64) -> f64 {
+    let side = BLOCK_SIDE.to_f64()
+    let size = if wave == 0 { (1.0 / side).sqrt() } else { (2.0 / side).sqrt() }
+    size * std.f64.cos(std.f64.PI * (2 * at + 1).to_f64() * wave.to_f64() / (2.0 * side))
+}
+
+pub fn Cosines.new() -> Cosines {
+    let forward: Vec<f32> = Vec.from_fn(BLOCK_BINS) { i => cosine(i / BLOCK_SIDE, i % BLOCK_SIDE).to_f32() }
+    let back: Vec<f32> = Vec.from_fn(BLOCK_BINS) { i => cosine(i % BLOCK_SIDE, i / BLOCK_SIDE).to_f32() }
+    Cosines { forward, back }
+}
+
+priv fn add_line(line: [f32], share: f32, mut out: [f32]) {
+    for i in 0..out.len() { out[i] = out[i] + line[i] * share }
+}
+
+priv fn turned_product(matrix: [f32], block: [f32], mut sums: [f32], mut out: [f32]) {
+    std.slice.fill(mut sums, 0.0)
+    for row in 0..BLOCK_SIDE {
+        for i in 0..BLOCK_SIDE { add_line(block[i * BLOCK_SIDE..(i + 1) * BLOCK_SIDE], matrix[row * BLOCK_SIDE + i], mut sums[row * BLOCK_SIDE..(row + 1) * BLOCK_SIDE]) }
+    }
+    for y in 0..BLOCK_SIDE { for x in 0..BLOCK_SIDE { out[x * BLOCK_SIDE + y] = sums[y * BLOCK_SIDE + x] } }
+}
+
+pub struct Desk {
+    block: Vec<f32>
+    sums: Vec<f32>
+    half: Vec<f32>
+}
+
+pub fn Desk.new() -> Desk { Desk { block: Vec.filled(BLOCK_BINS, 0.0), sums: Vec.filled(BLOCK_BINS, 0.0), half: Vec.filled(BLOCK_BINS, 0.0) } }
+
+pub fn to_waves(plane: [f32], width: u64, corner: u64, cosines: Cosines, mut desk: Desk, mut out: [f32]) {
+    for y in 0..BLOCK_SIDE { let _ = std.slice.copy_from(mut desk.block[y * BLOCK_SIDE..(y + 1) * BLOCK_SIDE], plane[corner + y * width..corner + y * width + BLOCK_SIDE]) }
+    turned_product(cosines.forward, desk.block, mut desk.sums, mut desk.half)
+    turned_product(cosines.forward, desk.half, mut desk.sums, mut out)
+}
+
+pub fn from_waves(waves: [f32], cosines: Cosines, mut desk: Desk) {
+    turned_product(cosines.back, waves, mut desk.sums, mut desk.half)
+    turned_product(cosines.back, desk.half, mut desk.sums, mut desk.block)
+}
+
+pub fn own_axes(move energy: [f64; 9], planes: u64) -> [f64; 9] {
+    let axes: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    for _ in 0..TURNS {
+        for a in 0..planes - 1 {
+            for b in a + 1..planes {
+                let shared = energy[a * 3 + b]
+                if !(shared.abs() > SMALLEST_SHARE * (energy[a * 4] + energy[b * 4])) { continue }
+                let slope = (energy[b * 4] - energy[a * 4]) / (2.0 * shared)
+                let tangent = (if slope >= 0.0 { 1.0 } else { -1.0 }) / (slope.abs() + (slope * slope + 1.0).sqrt())
+                let across = 1.0 / (tangent * tangent + 1.0).sqrt()
+                let up = tangent * across
+                for i in 0..planes {
+                    let first = energy[i * 3 + a]
+                    let second = energy[i * 3 + b]
+                    energy[i * 3 + a] = across * first - up * second
+                    energy[i * 3 + b] = up * first + across * second
+                }
+                for i in 0..planes {
+                    let first = energy[a * 3 + i]
+                    let second = energy[b * 3 + i]
+                    energy[a * 3 + i] = across * first - up * second
+                    energy[b * 3 + i] = up * first + across * second
+                    let axis = axes[i * 3 + a]
+                    let other = axes[i * 3 + b]
+                    axes[i * 3 + a] = across * axis - up * other
+                    axes[i * 3 + b] = up * axis + across * other
+                }
+            }
+        }
+    }
+    axes
+}
+
+pub struct Sheet {
+    width: u64
+    height: u64
+    planes: Vec<Vec<f32>>
+    spreads: Vec<Vec<f32>>
+    calm: Vec<f32>
+    is_seen: Vec<bool>
+}
+
+pub struct Finished {
+    planes: Vec<Vec<f32>>
+    weights: Vec<f32>
+}
+
+struct Strip {
+    first_row: u64
+    sums: Vec<Vec<f32>>
+    weights: Vec<f32>
+}
+
+priv fn block_places(length: u64, step: u64) -> u64 { (length - BLOCK_SIDE + step - 1) / step + 1 }
+
+priv fn block_start(index: u64, length: u64, step: u64) -> u64 { std.num.min(index * step, length - BLOCK_SIDE) }
+
+pub fn cleaned_sheet(sheet: Sheet, guide: Option<[Vec<f32>]>, cosines: Cosines, config: Config, workers: u64) -> Finished needs { std.tasks.Tasks } {
+    let rows = block_places(sheet.height, config.coarse_step_bins)
+    let per_strip = std.num.max(BLOCK_SIDE / config.coarse_step_bins, 1)
+    let strips = std.tasks.for_n_bounded((rows + per_strip - 1) / per_strip, workers) { index => cleaned_strip(sheet, guide, cosines, index * per_strip, std.num.min((index + 1) * per_strip, rows), config) }
+    let out: Vec<Vec<f32>> = Vec.from_fn(sheet.planes.len()) { _ => Vec.filled(sheet.width * sheet.height, 0.0) }
+    let weights: Vec<f32> = Vec.filled(sheet.width * sheet.height, 0.0)
+    for strip in strips {
+        let start = strip.first_row * sheet.width
+        add_line(strip.weights, 1.0, mut weights[start..start + strip.weights.len()])
+        for plane in 0..out.len() { add_line(strip.sums[plane], 1.0, mut out[plane][start..start + strip.weights.len()]) }
+    }
+    for plane in 0..out.len() {
+        for i in 0..weights.len() { out[plane][i] = if weights[i] > 0.0 { out[plane][i] / weights[i] } else { sheet.planes[plane][i] } }
+    }
+    Finished { planes: out, weights }
+}
+
+priv fn cleaned_strip(sheet: Sheet, guide: Option<[Vec<f32>]>, cosines: Cosines, from: u64, to: u64, config: Config) -> Strip {
+    let planes = sheet.planes.len()
+    let first_row = block_start(from, sheet.height, config.coarse_step_bins)
+    let bins = (block_start(to - 1, sheet.height, config.coarse_step_bins) + BLOCK_SIDE - first_row) * sheet.width
+    let sums: Vec<Vec<f32>> = Vec.from_fn(planes) { _ => Vec.filled(bins, 0.0) }
+    let weights: Vec<f32> = Vec.filled(bins, 0.0)
+    let desk = Desk.new()
+    let waves: Vec<Vec<f32>> = Vec.from_fn(planes) { _ => Vec.filled(BLOCK_BINS, 0.0) }
+    let hints: Vec<Vec<f32>> = Vec.from_fn(planes) { _ => Vec.filled(BLOCK_BINS, 0.0) }
+    for row in from..to {
+        let top = block_start(row, sheet.height, config.coarse_step_bins)
+        for column in 0..block_places(sheet.width, config.coarse_step_bins) {
+            let left = block_start(column, sheet.width, config.coarse_step_bins)
+            let corner = top * sheet.width + left
+            if !has_seen(sheet, corner) { continue }
+            for plane in 0..planes {
+                to_waves(sheet.planes[plane], sheet.width, corner, cosines, mut desk, mut waves[plane])
+                if guide is .Some(first) { to_waves(first[plane], sheet.width, corner, cosines, mut desk, mut hints[plane]) }
+            }
+            let calm = sheet.calm[corner + BLOCK_SIDE / 2 * sheet.width + BLOCK_SIDE / 2].to_f64()
+            let weight = shrink_waves(sheet.spreads, calm, guide.is_some(), hints, config, mut waves)
+            for plane in 0..planes {
+                from_waves(waves[plane], cosines, mut desk)
+                for y in 0..BLOCK_SIDE {
+                    let start = (top - first_row + y) * sheet.width + left
+                    add_line(desk.block[y * BLOCK_SIDE..(y + 1) * BLOCK_SIDE], weight, mut sums[plane][start..start + BLOCK_SIDE])
+                }
+            }
+            for y in 0..BLOCK_SIDE { for x in 0..BLOCK_SIDE { weights[(top - first_row + y) * sheet.width + left + x] += weight } }
+        }
+    }
+    Strip { first_row, sums, weights }
+}
+
+priv fn has_seen(sheet: Sheet, corner: u64) -> bool {
+    for y in 0..BLOCK_SIDE { for x in 0..BLOCK_SIDE { if sheet.is_seen[corner + y * sheet.width + x] { return true } } }
+    false
+}
+
+pub fn shrink_waves(spreads: [Vec<f32>], calm: f64, is_guided: bool, hints: [Vec<f32>], config: Config, mut waves: Vec<Vec<f32>>) -> f32 {
+    let planes = waves.len()
+    let axes: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    if config.is_colour_turned && planes > 1 {
+        let energy: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        for a in 0..planes {
+            for b in a..planes {
+                let sum: f64 = 0.0
+                for i in 1..BLOCK_BINS {
+                    let first = if is_guided { hints[a][i] } else { waves[a][i] }
+                    let second = if is_guided { hints[b][i] } else { waves[b][i] }
+                    sum += first.to_f64() * calm / spreads[a][i].to_f64() * (second.to_f64() * calm / spreads[b][i].to_f64())
+                }
+                energy[a * 3 + b] = sum
+                energy[b * 3 + a] = sum
+            }
+        }
+        axes = own_axes(energy, planes)
+    }
+    let cut = config.coarse_cut_noise * config.coarse_cut_noise
+    let kept: f64 = 0.0
+    for i in 1..BLOCK_BINS {
+        let result: [f64; 3] = [0.0, 0.0, 0.0]
+        for axis in 0..planes {
+            let own: f64 = 0.0
+            let hint: f64 = 0.0
+            for plane in 0..planes {
+                let share = axes[plane * 3 + axis] * calm / spreads[plane][i].to_f64()
+                own += share * waves[plane][i].to_f64()
+                hint += share * (if is_guided { hints[plane][i] } else { waves[plane][i] }).to_f64()
+            }
+            let power = hint * hint
+            let gain = if is_guided { 1.0 - 1.0 / (1.0 + power) } else if power > cut { 1.0 } else { 0.0 }
+            kept += gain * gain
+            for plane in 0..planes { result[plane] += axes[plane * 3 + axis] * own * gain }
+        }
+        for plane in 0..planes { waves[plane][i] = (result[plane] * spreads[plane][i].to_f64() / calm).to_f32() }
+    }
+    (1.0 / (1.0 + kept / planes.to_f64())).to_f32()
+}

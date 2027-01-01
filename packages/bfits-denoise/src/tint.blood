@@ -1,0 +1,96 @@
+namespace bfits_denoise
+
+pub const LIGHT_ALONE: [f64; 3] = [1.0, 0.0, 0.0]
+
+pub fn star_tint(sky: [Vec<Vec<f32>>], planes: u64, tones: [[f64; 3]], config: Config, workers: u64) -> [f64; 3] needs { std.tasks.Tasks } {
+    if planes < 3 { return LIGHT_ALONE }
+    let samples: Vec<Vec<f32>> = []
+    let sizes: [f64; 3] = [0.0, 0.0, 0.0]
+    for plane in 0..3 {
+        let mix: [f64; 3] = [0.0, 0.0, 0.0]
+        mix[plane] = 1.0
+        samples.push(mixed_piece(sky, planes, mix, TINT_PIECE))
+        sizes[plane] = spread_about_zero(samples[plane])
+        if !(sizes[plane] > 0.0) { return LIGHT_ALONE }
+    }
+    let chosen = clear_stars(tones, sizes[0], config)
+    if chosen.len() < config.tint_stars_least { return LIGHT_ALONE }
+    let spread = colour_spread(samples, sizes, config)
+    let base = gains(chosen, spread, LIGHT_ALONE)
+    let steps = config.tint_steps
+    let mixes: Vec<[f64; 3]> = []
+    for red in 0..=steps {
+        for green in 0..=steps - red { mixes.push(mix_of_colours(red.to_f64() / steps.to_f64(), green.to_f64() / steps.to_f64(), (steps - red - green).to_f64() / steps.to_f64())) }
+    }
+    let worths = std.tasks.for_n_bounded(mixes.len(), workers) { i =>
+        let ratios: Vec<f32> = []
+        let own = gains(chosen, spread, mixes[i])
+        for at in 0..own.len() { ratios.push((own[at] / base[at]).to_f32()) }
+        quantile_f32(ratios, config.tint_star_share)
+    }
+    let best = LIGHT_ALONE
+    let most = config.tint_gain_least
+    for i in 0..mixes.len() {
+        if worths[i] <= most { continue }
+        most = worths[i]
+        best = mixes[i]
+    }
+    best
+}
+
+priv fn mix_of_colours(red: f64, green: f64, blue: f64) -> [f64; 3] {
+    let from_red = channel_shares(3, 0)
+    let from_green = channel_shares(3, 1)
+    let from_blue = channel_shares(3, 2)
+    let mix: [f64; 3] = [0.0, 0.0, 0.0]
+    for plane in 0..3 { mix[plane] = red * from_red[plane] + green * from_green[plane] + blue * from_blue[plane] }
+    mix
+}
+
+priv fn clear_stars(tones: [[f64; 3]], sigma: f64, config: Config) -> Vec<[f64; 3]> {
+    let good: Vec<[f64; 3]> = []
+    for tone in tones {
+        if tone[0] <= config.tint_cut_noise * sigma || tone[0] >= config.tint_most_noise * sigma { continue }
+        let is_lit = true
+        for channel in 0..3 {
+            let shares = channel_shares(3, channel)
+            if tone[0] * shares[0] + tone[1] * shares[1] + tone[2] * shares[2] <= 0.0 { is_lit = false }
+        }
+        if is_lit { good.push(tone) }
+    }
+    let count = std.num.min(good.len(), config.tint_stars_most)
+    Vec.from_fn(count) { i => good[i * good.len() / count] }
+}
+
+priv fn colour_spread(samples: [Vec<f32>], sizes: [f64; 3], config: Config) -> [f64; 9] {
+    let count: f64 = 0.0
+    let sums: [f64; 3] = [0.0, 0.0, 0.0]
+    let products: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..samples[0].len() {
+        let is_sky = true
+        for plane in 0..3 { if samples[plane][i].to_f64().abs() >= config.sky_star_cut_noise * sizes[plane] { is_sky = false } }
+        if !is_sky { continue }
+        count += 1.0
+        for a in 0..3 {
+            sums[a] += samples[a][i].to_f64()
+            for b in 0..3 { products[a * 3 + b] += samples[a][i].to_f64() * samples[b][i].to_f64() }
+        }
+    }
+    let spread: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for a in 0..3 {
+        for b in 0..3 {
+            let own = products[a * 4] - sums[a] * sums[a] / count
+            let other = products[b * 4] - sums[b] * sums[b] / count
+            let both = products[a * 3 + b] - sums[a] * sums[b] / count
+            spread[a * 3 + b] = both / (own * other).sqrt() * sizes[a] * sizes[b]
+        }
+    }
+    spread
+}
+
+priv fn gains(tones: [[f64; 3]], spread: [f64; 9], mix: [f64; 3]) -> Vec<f64> {
+    let noise: f64 = 0.0
+    for a in 0..3 { for b in 0..3 { noise += mix[a] * mix[b] * spread[a * 3 + b] } }
+    let share = 1.0 / noise.sqrt()
+    Vec.from_fn(tones.len()) { i => (tones[i][0] * mix[0] + tones[i][1] * mix[1] + tones[i][2] * mix[2]) * share }
+}

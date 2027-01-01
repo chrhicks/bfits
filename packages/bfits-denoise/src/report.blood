@@ -38,7 +38,7 @@ pub fn report_text(frame: bfits_bg.Frame, options: Denoise, config: Config, work
     w.field_str("method", config.method.name())
     w.field_str("starCare", config.star_care.name())
     if found.noise is .Some(noise) {
-        w.field_u64("skyTiles", noise.sky_tiles)
+        w.field_u64("skyTiles", noise.sky.len())
         w.field_u64("skySamples", noise.sky_samples)
         number_field(mut w, "lowestLocalNoise", noise.local.lowest())?
         number_field(mut w, "highestLocalNoise", noise.local.highest())?

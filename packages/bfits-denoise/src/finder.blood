@@ -1,0 +1,280 @@
+namespace bfits_denoise
+
+@derive(Copy)
+struct View {
+    right: u64
+    down: u64
+    fine: u64
+    coarse: u64
+}
+
+const VIEWS: [View; 5] = [
+    View { right: 0, down: 0, fine: PEAK_FINE, coarse: PEAK_COARSE },
+    View { right: 0, down: 0, fine: 0, coarse: 2 },
+    View { right: 1, down: 0, fine: 0, coarse: 3 },
+    View { right: 0, down: 1, fine: 0, coarse: 3 },
+    View { right: 1, down: 1, fine: 0, coarse: 3 },
+]
+const FIRST_DETAIL: View = View { right: 0, down: 0, fine: 0, coarse: 1 }
+const SECOND_DETAIL: View = View { right: 0, down: 0, fine: 1, coarse: 2 }
+const TINT: View = View { right: 0, down: 0, fine: 0, coarse: TINT_COARSE }
+const NEIGHBOUR_REACH: u64 = 2
+const BANK_REACH: u64 = 18
+const STAMP_SIDE: u64 = 65
+
+@derive(Copy)
+struct Lens {
+    view: View
+    response: f64
+    sigma: f64
+}
+
+pub struct Bank {
+    lenses: Vec<Lens>
+    mix: [f64; 3]
+}
+
+priv fn pooled_kernel(kernel: [f64], steps: u64) -> Vec<f64> {
+    if steps == 0 { return kernel.to_vec() }
+    let out: Vec<f64> = Vec.filled(kernel.len() + 1, 0.0)
+    for i in 0..kernel.len() {
+        out[i] += kernel[i] / 2.0
+        out[i + 1] += kernel[i] / 2.0
+    }
+    out
+}
+
+priv fn view_spread(blur: f64, view: View) -> f64 {
+    let level = blur_kernel(blur)
+    let fine: Vec<f64> = []
+    for scale in 0..=view.coarse {
+        if scale == view.fine { fine = level.clone() }
+        if scale < view.coarse { level = spread_kernel(level, scale_step(scale)) }
+    }
+    let own: f64 = 1.0
+    let both: f64 = 1.0
+    let wide: f64 = 1.0
+    for steps in [view.right, view.down] {
+        let near = pooled_kernel(fine, steps)
+        let far = pooled_kernel(level, steps)
+        own *= shared_power(near, near)
+        both *= shared_power(near, far)
+        wide *= shared_power(far, far)
+    }
+    std.f64.max(own - 2.0 * both + wide, 0.0).sqrt()
+}
+
+@derive(Copy)
+struct Answer {
+    own: f64
+    plain: f64
+}
+
+priv fn answer_to_star(profile: Profile, view: View) -> Answer {
+    let shape = Shape { width: STAMP_SIDE, height: STAMP_SIDE }
+    let middle = STAMP_SIDE / 2
+    let centre_x = middle.to_f64() + view.right.to_f64() / 2.0
+    let centre_y = middle.to_f64() + view.down.to_f64() / 2.0
+    let stamp: Vec<f32> = Vec.from_fn(shape.pixels()) { i => profile.at(std.f64.hypot((i % STAMP_SIDE).to_f64() - centre_x, (i / STAMP_SIDE).to_f64() - centre_y)).to_f32() }
+    let levels = levels_of(stamp, shape, Balance { is_whole: true, smooth: [], energy: [] })
+    let plain: f32 = 0.0
+    for at in 0..shape.pixels() { plain = std.f32.max(plain, levels[PEAK_FINE][at] - levels[PEAK_COARSE][at]) }
+    Answer { own: view_at(levels, view, shape.width, middle * shape.width + middle), plain: plain.to_f64() }
+}
+
+priv fn view_at(levels: [Vec<f32>], view: View, width: u64, at: u64) -> f64 {
+    let sum: f64 = 0.0
+    for down in 0..=view.down {
+        for across in 0..=view.right {
+            let place = at + down * width + across
+            sum += (levels[view.fine][place] - levels[view.coarse][place]).to_f64()
+        }
+    }
+    sum / ((view.down + 1) * (view.right + 1)).to_f64()
+}
+
+priv fn mixed_difference(levels: [Vec<Vec<f32>>], mix: [f64; 3], view: View, mut out: [f32]) {
+    std.slice.fill(mut out, 0.0)
+    for plane in 0..levels.len() {
+        if mix[plane] != 0.0 { add_difference(levels[plane][view.fine], levels[plane][view.coarse], mix[plane].to_f32(), mut out) }
+    }
+}
+
+priv fn add_difference(fine: [f32], coarse: [f32], share: f32, mut out: [f32]) {
+    for i in 0..out.len() { out[i] = out[i] + (fine[i] - coarse[i]) * share }
+}
+
+priv fn pool(mut values: Vec<f32>, shape: Shape, view: View) {
+    if view.right > 0 {
+        for y in 0..shape.height {
+            let line = values.slice_mut(y * shape.width, (y + 1) * shape.width)
+            for x in 0..line.len() - 1 { line[x] = (line[x] + line[x + 1]) * 0.5 }
+        }
+    }
+    if view.down > 0 {
+        for i in 0..values.len() - shape.width { values[i] = (values[i] + values[i + shape.width]) * 0.5 }
+    }
+}
+
+const SKY_PIECES: u64 = 8
+pub const TINT_PIECE: u64 = 7
+
+priv fn piece_view(piece: u64) -> View {
+    if piece < VIEWS.len() { return VIEWS[piece] }
+    if piece == VIEWS.len() { return FIRST_DETAIL }
+    if piece == VIEWS.len() + 1 { SECOND_DETAIL } else { TINT }
+}
+
+priv fn sky_pieces(file: [u8], frame: bfits_bg.Frame, tile: Area, local: LocalNoise, config: Config) -> Vec<Vec<f32>> {
+    let patch = load_patch(file, frame, tile.grown(PEAK_REACH))
+    let shape = Shape { width: patch.area.width, height: patch.area.height }
+    let inner = Shape { width: tile.width, height: tile.height }
+    let balance = balance_of(patch.valid, patch.is_whole, shape, Config { scales: PEAK_COARSE, ..config.clone() })
+    let calm = local.calm_over(tile)
+    let is_star: Vec<bool> = []
+    let pieces: Vec<Vec<f32>> = []
+    for plane in 0..frame.planes {
+        let levels = [levels_of(patch.planes[plane], shape, balance)]
+        for piece in 0..SKY_PIECES {
+            let values: Vec<f32> = Vec.filled(shape.pixels(), 0.0)
+            mixed_difference(levels, [1.0, 0.0, 0.0], piece_view(piece), mut values)
+            if is_star.is_empty() { is_star = star_places(second_detail(levels[0], shape, inner), tile.width, config) }
+            pool(mut values, shape, piece_view(piece))
+            let kept = inside_of(values, shape, PEAK_REACH, inner)
+            scale_change(calm, mut kept)
+            pieces.push(kept_samples(kept, is_star))
+        }
+    }
+    pieces
+}
+
+priv fn second_detail(levels: [Vec<f32>], shape: Shape, inner: Shape) -> Vec<f32> {
+    let detail: Vec<f32> = Vec.filled(shape.pixels(), 0.0)
+    difference_into(levels[SECOND_DETAIL.fine], levels[SECOND_DETAIL.coarse], mut detail)
+    inside_of(detail, shape, PEAK_REACH, inner)
+}
+
+pub fn mixed_piece(sky: [Vec<Vec<f32>>], planes: u64, mix: [f64; 3], piece: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for tile in sky {
+        let sum: Vec<f32> = Vec.filled(tile[piece].len(), 0.0)
+        for plane in 0..planes {
+            let share = mix[plane].to_f32()
+            for i in 0..sum.len() { sum[i] = sum[i] + tile[plane * SKY_PIECES + piece][i] * share }
+        }
+        out.append_copy(sum)
+    }
+    out
+}
+
+pub fn bank_for(file: [u8], frame: bfits_bg.Frame, noise: NoiseModel, stars: StarMap, tones: [[f64; 3]], config: Config, workers: u64) -> Bank needs { std.tasks.Tasks } {
+    let light = noise.planes[0]
+    let plain = view_spread(light.blur, VIEWS[0])
+    let chosen: Vec<u64> = [0]
+    let responses: Vec<f64> = [answer_to_star(stars.profile, VIEWS[0]).own]
+    for i in 1..VIEWS.len() {
+        let answer = answer_to_star(stars.profile, VIEWS[i])
+        if answer.own / view_spread(light.blur, VIEWS[i]) <= config.finder_gain_least * answer.plain / plain { continue }
+        chosen.push(i)
+        responses.push(answer.own)
+    }
+    let sky = std.tasks.for_n_bounded(noise.sky.len(), workers) { i => sky_pieces(file, frame, noise.sky[i], noise.local, config) }
+    let mix = if config.is_finder_tinted { star_tint(sky, frame.planes, tones, config, workers) } else { LIGHT_ALONE }
+    let first = spread_about_zero(mixed_piece(sky, frame.planes, mix, VIEWS.len()))
+    let second = spread_about_zero(mixed_piece(sky, frame.planes, mix, VIEWS.len() + 1))
+    let blur = fitted_blur(first, second, config)
+    let origin = first / response_of(blur, 1).scales[0]
+    let lenses: Vec<Lens> = []
+    for i in 0..chosen.len() {
+        let view = VIEWS[chosen[i]]
+        let sigma = std.f64.min(spread_about_zero(mixed_piece(sky, frame.planes, mix, chosen[i])), origin * view_spread(blur, view))
+        if sigma > 0.0 && responses[i] > 0.0 { lenses.push(Lens { view, response: responses[i], sigma }) }
+    }
+    Bank { lenses, mix }
+}
+
+pub fn fainter_stars(file: [u8], frame: bfits_bg.Frame, core: Area, noise: NoiseModel, bank: Bank, known: StarMap, is_second_look: bool, config: Config) -> Vec<Peak> {
+    let found: Vec<Peak> = []
+    if bank.lenses.is_empty() { return found }
+    let patch = load_patch(file, frame, core.grown(BANK_REACH))
+    let shape = Shape { width: patch.area.width, height: patch.area.height }
+    let calm = noise.local.calm_over(patch.area)
+    let trust: Vec<f32> = []
+    if is_second_look {
+        let light = light_over(patch.area, known, frame.planes, config)
+        for plane in 0..frame.planes { take_light(light[plane], patch.valid, mut patch.planes[plane]) }
+        trust = trust_beside(light[0], calm, noise.planes[0].pixel, config)
+    }
+    let balance = balance_of(patch.valid, patch.is_whole, shape, Config { scales: PEAK_COARSE, ..config.clone() })
+    let levels: Vec<Vec<Vec<f32>>> = []
+    for plane in patch.planes { levels.push(levels_of(plane, shape, balance)) }
+    let best: Vec<f32> = Vec.filled(shape.pixels(), std.f32.NEG_INFINITY)
+    let winner: Vec<f32> = Vec.filled(shape.pixels(), 0.0)
+    let seen: Vec<f32> = Vec.filled(shape.pixels(), 0.0)
+    for i in 0..bank.lenses.len() {
+        mixed_difference(levels, bank.mix, bank.lenses[i].view, mut seen)
+        pool(mut seen, shape, bank.lenses[i].view)
+        raise_best(seen, calm, (1.0 / bank.lenses[i].sigma).to_f32(), i.to_f32(), mut best, mut winner)
+    }
+    if is_second_look { scale_change(trust, mut best) }
+    let cut = config.star_cut_noise.to_f32()
+    for y in BANK_REACH..BANK_REACH + core.height {
+        for x in BANK_REACH..BANK_REACH + core.width {
+            let at = y * shape.width + x
+            if best[at] <= cut || !is_highest(best, shape.width, at) { continue }
+            let place_x = (patch.area.x + x.to_i64()).to_f64()
+            let place_y = (patch.area.y + y.to_i64()).to_f64()
+            if is_beside_known(known, place_x, place_y) { continue }
+            let lens = bank.lenses[winner[at].to_u64()]
+            let light = view_at(levels[0], lens.view, shape.width, at)
+            if light <= 0.0 { continue }
+            let spot = if config.is_place_refined { refined(levels[0], lens.view, shape.width, at, light) } else { Spot { right: 0.0, down: 0.0, light } }
+            let height = spot.light / lens.response
+            let colours: [f64; 2] = [0.0, 0.0]
+            for plane in 1..levels.len() { colours[plane - 1] = height * bounded_ratio(view_at(levels[plane], lens.view, shape.width, at), light, config) }
+            found.push(Peak { x: place_x + lens.view.right.to_f64() / 2.0 + spot.right, y: place_y + lens.view.down.to_f64() / 2.0 + spot.down, height, colours })
+        }
+    }
+    found
+}
+
+@derive(Copy)
+struct Spot {
+    right: f64
+    down: f64
+    light: f64
+}
+
+priv fn refined(levels: [Vec<f32>], view: View, width: u64, at: u64, light: f64) -> Spot {
+    let left = view_at(levels, view, width, at - 1)
+    let right = view_at(levels, view, width, at + 1)
+    let above = view_at(levels, view, width, at - width)
+    let below = view_at(levels, view, width, at + width)
+    let across = vertex(left, light, right)
+    let down = vertex(above, light, below)
+    Spot { right: across, down, light: light - ((left - right) * across + (above - below) * down) / 4.0 }
+}
+
+priv fn is_beside_known(known: StarMap, x: f64, y: f64) -> bool {
+    let reach = NEIGHBOUR_REACH.to_f64()
+    known.places.near(x, y, reach + 1.0).any { i => (known.peaks[i].x.round() - x).abs() <= reach && (known.peaks[i].y.round() - y).abs() <= reach }
+}
+
+priv fn raise_best(seen: [f32], calm: [f32], share: f32, index: f32, mut best: [f32], mut winner: [f32]) {
+    for i in 0..best.len() {
+        let height = seen[i] * calm[i] * share
+        let is_higher = height > best[i]
+        best[i] = if is_higher { height } else { best[i] }
+        winner[i] = if is_higher { index } else { winner[i] }
+    }
+}
+
+priv fn trust_beside(light: [f32], calm: [f32], sigma: f64, config: Config) -> Vec<f32> {
+    let share = (config.star_doubt / sigma).to_f32()
+    let trust = light.to_vec()
+    for i in 0..trust.len() {
+        let doubt = trust[i] * calm[i] * share
+        trust[i] = 1.0 / std.f32.sqrt(1.0 + doubt * doubt)
+    }
+    trust
+}

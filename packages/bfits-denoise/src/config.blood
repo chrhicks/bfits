@@ -28,6 +28,13 @@ pub fn StarCare.name(care: StarCare) -> str {
     }
 }
 
+@derive(Copy, Eq)
+pub enum Finder {
+    OneSize
+    Bank
+    BankTwice
+}
+
 pub struct Config {
     method: Method = Method.StarletNlm
     star_care: StarCare = StarCare.Light
@@ -76,6 +83,34 @@ pub struct Config {
     shape_stars_most: u64 = 400
     default_width_pixels: f64 = 3.0
     light_even_noise: f64 = 0.7
+    star_colour_most: f64 = 2.0
+    star_doubt: f64 = 0.1
+
+    finder: Finder = Finder.BankTwice
+    finder_gain_least: f64 = 1.1
+    is_place_refined: bool = true
+    is_finder_tinted: bool = true
+    tint_steps: u64 = 20
+    tint_stars_least: u64 = 100
+    tint_stars_most: u64 = 4096
+    tint_cut_noise: f64 = 12.0
+    tint_most_noise: f64 = 300.0
+    tint_star_share: f64 = 0.1
+    tint_gain_least: f64 = 1.02
+
+    is_star_light_taken_out: bool = true
+    has_coarse_pass: bool = true
+    is_colour_turned: bool = true
+    coarse_bin_pixels: u64 = 4
+    coarse_step_bins: u64 = 4
+    coarse_cut_noise: f64 = 3.3
+    coarse_star_light_noise: f64 = 0.1
+    coarse_samples_least: f64 = 8.0
+    coarse_fill_scales: u64 = 6
+    coarse_fill_share: f64 = 0.05
+    coarse_rings: u64 = 8
+    coarse_sky_blocks_least: u64 = 16
+    coarse_covered_share: f64 = 0.5
 
     tile_pixels: u64 = 512
     band_rows: u64 = 64
@@ -95,12 +130,14 @@ pub fn Config.starlet_reach(config: Config) -> u64 {
 pub fn Config.average_reach(config: Config) -> u64 { config.search_reach_pixels + PATCH_REACH }
 
 pub fn Config.halo(config: Config) -> u64 {
-    match config.method {
+    config.bin_overhang() + match config.method {
         .Starlet => config.starlet_reach(),
         .RawNlm => config.average_reach(),
         .StarletNlm => config.starlet_reach() + config.average_reach(),
     }
 }
+
+pub fn Config.bin_overhang(config: Config) -> u64 { if config.has_coarse_pass && config.tile_pixels % config.coarse_bin_pixels > 0 { config.coarse_bin_pixels - 1 } else { 0 } }
 
 const ENERGY_REACH_TAPS: u64 = 2
 

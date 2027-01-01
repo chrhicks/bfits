@@ -1,0 +1,235 @@
+namespace bfits_denoise
+
+pub struct Bins {
+    left: u64
+    top: u64
+    across: u64
+    down: u64
+    picture: Vec<Vec<f32>>
+    change: Vec<Vec<f32>>
+    counts: Vec<f32>
+    covered: Vec<f32>
+}
+
+pub fn Bins.none() -> Bins { Bins { left: 0, top: 0, across: 0, down: 0, picture: [], change: [], counts: [], covered: [] } }
+
+priv fn bins_across(pixels: u64, side: u64) -> u64 { (pixels + side - 1) / side }
+
+pub fn binned(patch: Patch, change: [Vec<f32>], light: [Vec<f32>], core: Area, frame: bfits_bg.Frame, sigma: f64, config: Config) -> Bins {
+    let side = config.coarse_bin_pixels
+    let left = bins_across(core.x.to_u64(), side)
+    let top = bins_across(core.y.to_u64(), side)
+    let across = bins_across(core.x.to_u64() + core.width, side) - left
+    let down = bins_across(core.y.to_u64() + core.height, side) - top
+    let is_counted = patch.valid.clone()
+    let most = (config.coarse_star_light_noise * sigma).to_f32()
+    if !light.is_empty() { for i in 0..is_counted.len() { if light[0][i] > most { is_counted[i] = 0.0 } } }
+    let start_x = ((left * side).to_i64() - patch.area.x).to_u64()
+    let start_y = ((top * side).to_i64() - patch.area.y).to_u64()
+    let picture: Vec<Vec<f32>> = []
+    let changes: Vec<Vec<f32>> = []
+    for plane in 0..frame.planes {
+        picture.push(bin_sums(patch.planes[plane], is_counted, patch.area.width, start_x, start_y, Shape { width: across, height: down }, side))
+        changes.push(bin_sums(change[plane], patch.valid, patch.area.width, start_x, start_y, Shape { width: across, height: down }, side))
+    }
+    let counts = bin_sums(is_counted, is_counted, patch.area.width, start_x, start_y, Shape { width: across, height: down }, side)
+    let covered = bin_sums(patch.valid, patch.valid, patch.area.width, start_x, start_y, Shape { width: across, height: down }, side)
+    Bins { left, top, across, down, picture, change: changes, counts, covered }
+}
+
+priv fn bin_sums(values: [f32], is_counted: [f32], width: u64, start_x: u64, start_y: u64, bins: Shape, side: u64) -> Vec<f32> {
+    let sums: Vec<f32> = Vec.filled(bins.pixels(), 0.0)
+    for y in 0..bins.height * side {
+        let row = (start_y + y) * width + start_x
+        for x in 0..bins.width { for i in row + x * side..row + (x + 1) * side { sums[y / side * bins.width + x] += values[i] * is_counted[i] } }
+    }
+    sums
+}
+
+struct Gathered {
+    shape: Shape
+    picture: Vec<Vec<f32>>
+    change: Vec<Vec<f32>>
+    counts: Vec<f32>
+    covered: Vec<f32>
+}
+
+priv fn gathered(change: Change, frame: bfits_bg.Frame, active: [u64], config: Config) -> Gathered {
+    let shape = Shape { width: bins_across(frame.width, config.coarse_bin_pixels), height: bins_across(frame.height, config.coarse_bin_pixels) }
+    let picture: Vec<Vec<f32>> = Vec.from_fn(active.len()) { _ => Vec.filled(shape.pixels(), 0.0) }
+    let changes: Vec<Vec<f32>> = Vec.from_fn(active.len()) { _ => Vec.filled(shape.pixels(), 0.0) }
+    let counts: Vec<f32> = Vec.filled(shape.pixels(), 0.0)
+    let covered: Vec<f32> = Vec.filled(shape.pixels(), 0.0)
+    for tile in change.tiles {
+        let bins = tile.bins
+        for y in 0..bins.down {
+            let from = y * bins.across
+            let to = from + bins.across
+            let start = (bins.top + y) * shape.width + bins.left
+            let _ = std.slice.copy_from(mut counts[start..start + bins.across], bins.counts[from..to])
+            let _ = std.slice.copy_from(mut covered[start..start + bins.across], bins.covered[from..to])
+            for i in 0..active.len() {
+                let _ = std.slice.copy_from(mut picture[i][start..start + bins.across], bins.picture[active[i]][from..to])
+                let _ = std.slice.copy_from(mut changes[i][start..start + bins.across], bins.change[active[i]][from..to])
+            }
+        }
+    }
+    Gathered { shape, picture, change: changes, counts, covered }
+}
+
+priv fn filled_means(sums: [f32], counts: [f32], shape: Shape, config: Config) -> Vec<f32> {
+    let least = config.coarse_samples_least.to_f32()
+    let out: Vec<f32> = Vec.filled(sums.len(), 0.0)
+    let known: Vec<f32> = Vec.filled(sums.len(), 0.0)
+    let seen: Vec<f32> = []
+    for i in 0..sums.len() {
+        if counts[i] < least { continue }
+        out[i] = sums[i] / counts[i]
+        known[i] = 1.0
+        seen.push(out[i])
+    }
+    let is_filled: Vec<bool> = Vec.from_fn(known.len()) { i => known[i] > 0.0 }
+    let left = sums.len() - seen.len()
+    let spread = out.clone()
+    let rows: Vec<f32> = Vec.filled(sums.len(), 0.0)
+    let whole = Balance { is_whole: true, smooth: [], energy: [] }
+    for scale in 0..config.coarse_fill_scales {
+        if left == 0 { return out }
+        let next: Vec<f32> = Vec.filled(sums.len(), 0.0)
+        smooth_into(spread, shape, scale, whole, mut rows, mut next)
+        spread = next
+        let next_known: Vec<f32> = Vec.filled(sums.len(), 0.0)
+        smooth_into(known, shape, scale, whole, mut rows, mut next_known)
+        known = next_known
+        for i in 0..out.len() {
+            if is_filled[i] || known[i] <= config.coarse_fill_share.to_f32() { continue }
+            out[i] = spread[i] / known[i]
+            is_filled[i] = true
+            left -= 1
+        }
+    }
+    let middle = quantile_f32(seen, 0.5).to_f32()
+    for i in 0..out.len() { if !is_filled[i] { out[i] = middle } }
+    out
+}
+
+priv fn wave_spreads(blur: f64, origin: f64, config: Config) -> Vec<f64> {
+    let kernel = blur_kernel(blur)
+    let side = config.coarse_bin_pixels
+    let summed: Vec<f64> = Vec.filled(kernel.len() + side - 1, 0.0)
+    for i in 0..kernel.len() { for step in 0..side { summed[i + step] += kernel[i] / side.to_f64() } }
+    let alike: Vec<f64> = Vec.from_fn(BLOCK_SIDE) { apart =>
+        let sum: f64 = 0.0
+        let shift = apart * side
+        for i in shift..summed.len() { sum += summed[i] * summed[i - shift] }
+        sum
+    }
+    let line: Vec<f64> = Vec.from_fn(BLOCK_SIDE) { wave =>
+        let sum: f64 = 0.0
+        for a in 0..BLOCK_SIDE { for b in 0..BLOCK_SIDE { sum += cosine(wave, a) * cosine(wave, b) * alike[if a > b { a - b } else { b - a }] } }
+        std.f64.max(sum, 0.0).sqrt()
+    }
+    Vec.from_fn(BLOCK_SIDE * BLOCK_SIDE) { i => origin * line[i / BLOCK_SIDE] * line[i % BLOCK_SIDE] }
+}
+
+priv fn ring_place(wave: u64, config: Config) -> f64 { std.f64.hypot((wave / BLOCK_SIDE).to_f64(), (wave % BLOCK_SIDE).to_f64()) * config.coarse_rings.to_f64() / BLOCK_SIDE.to_f64() }
+
+priv fn sky_corners(sky: [Area], shape: Shape, is_seen: [bool], config: Config) -> Vec<u64> {
+    let corners: Vec<u64> = []
+    let half = BLOCK_SIDE / 2
+    for tile in sky {
+        for down in 0..2u64 {
+            for across in 0..2u64 {
+                let middle_x = (tile.x.to_u64() + across * tile.width / 2 + tile.width / 4) / config.coarse_bin_pixels
+                let middle_y = (tile.y.to_u64() + down * tile.height / 2 + tile.height / 4) / config.coarse_bin_pixels
+                if middle_x < half || middle_y < half || middle_x + half > shape.width || middle_y + half > shape.height { continue }
+                let corner = (middle_y - half) * shape.width + middle_x - half
+                let seen: u64 = 0
+                for y in 0..BLOCK_SIDE { for x in 0..BLOCK_SIDE { if is_seen[corner + y * shape.width + x] { seen += 1 } } }
+                if seen.to_f64() >= config.coarse_covered_share * (BLOCK_SIDE * BLOCK_SIDE).to_f64() { corners.push(corner) }
+            }
+        }
+    }
+    corners
+}
+
+priv fn measured_spreads(plane: [f32], width: u64, corners: [u64], expected: [f64], is_light: bool, cosines: Cosines, config: Config) -> Vec<f32> {
+    let ratios: Vec<f64> = Vec.filled(config.coarse_rings, 1.0)
+    if corners.len() >= config.coarse_sky_blocks_least {
+        let rings: Vec<Vec<f32>> = Vec.from_fn(config.coarse_rings) { _ => [] }
+        let desk = Desk.new()
+        let waves: Vec<f32> = Vec.filled(BLOCK_SIDE * BLOCK_SIDE, 0.0)
+        for corner in corners {
+            to_waves(plane, width, corner, cosines, mut desk, mut waves)
+            for i in 1..waves.len() { rings[std.num.min(ring_place(i, config).floor().to_u64(), config.coarse_rings - 1)].push((waves[i].to_f64() / expected[i]).to_f32()) }
+        }
+        for ring in 0..rings.len() {
+            let ratio = spread_about_zero(rings[ring])
+            if ratio > 0.0 { ratios[ring] = if is_light { std.f64.min(ratio, 1.0) } else { ratio } }
+        }
+    }
+    Vec.from_fn(expected.len()) { i =>
+        let place = std.f64.max(std.f64.min(ring_place(i, config) - 0.5, (config.coarse_rings - 1).to_f64()), 0.0)
+        let below = place.floor().to_u64()
+        let above = std.num.min(below + 1, config.coarse_rings - 1)
+        let share = place - below.to_f64()
+        (expected[i] * (ratios[below] * (1.0 - share) + ratios[above] * share)).to_f32()
+    }
+}
+
+pub fn join_coarse(mut change: Change, file: [u8], frame: bfits_bg.Frame, noise: NoiseModel, config: Config, workers: u64) needs { std.tasks.Tasks } {
+    let active: Vec<u64> = []
+    for plane in 0..frame.planes { if noise.planes[plane].origin > 0.0 { active.push(plane) } }
+    let all = gathered(change, frame, active, config)
+    for i in 0..change.tiles.len() { change.tiles[i].bins = Bins.none() }
+    let shape = all.shape
+    let is_seen: Vec<bool> = Vec.from_fn(all.counts.len()) { i => all.counts[i].to_f64() >= config.coarse_samples_least }
+    if active.is_empty() || shape.width < BLOCK_SIDE || shape.height < BLOCK_SIDE || !is_seen.any({ seen => seen }) { return }
+    let means = std.tasks.for_n_bounded(2 * active.len(), workers) { i => if i < active.len() { filled_means(all.picture[i], all.counts, shape, config) } else { filled_means(all.change[i - active.len()], all.covered, shape, config) } }
+    let cosines = Cosines.new()
+    let corners = sky_corners(noise.sky, shape, is_seen, config)
+    let spreads = std.tasks.for_n_bounded(active.len(), workers) { i =>
+        let plane = noise.planes[active[i]]
+        measured_spreads(means[i], shape.width, corners, wave_spreads(plane.blur, plane.origin, config), active[i] == 0, cosines, config)
+    }
+    let middle = (config.coarse_bin_pixels - 1).to_f64() / 2.0
+    let calm: Vec<f32> = Vec.from_fn(shape.pixels()) { i => (1.0 / noise.local.at((i % shape.width * config.coarse_bin_pixels).to_f64() + middle, (i / shape.width * config.coarse_bin_pixels).to_f64() + middle)).to_f32() }
+    let planes: Vec<Vec<f32>> = Vec.from_fn(active.len()) { i => means[i].clone() }
+    let sheet = Sheet { width: shape.width, height: shape.height, planes, spreads, calm, is_seen }
+    let first = cleaned_sheet(sheet, .None, cosines, config, workers)
+    let last = cleaned_sheet(sheet, .Some(first.planes), cosines, config, workers)
+    let correction: Vec<Vec<f32>> = Vec.from_fn(active.len()) { i => Vec.from_fn(shape.pixels()) { at => if last.weights[at] > 0.0 { last.planes[i][at] - means[i][at] - means[active.len() + i][at] } else { 0.0 } } }
+    std.tasks.par_for_chunks_mut(mut change.tiles, 1) { _, mut group => for tile in mut group { add_coarse(mut tile, load_patch(file, frame, tile.area).valid, correction, active, shape, config) } }
+}
+
+@derive(Copy)
+struct Between {
+    first: u64
+    second: u64
+    share: f32
+}
+
+priv fn between(pixel: u64, side: u64, count: u64) -> Between {
+    let place = std.f64.min(std.f64.max((pixel.to_f64() + 0.5) / side.to_f64() - 0.5, 0.0), (count - 1).to_f64())
+    let first = place.floor().to_u64()
+    Between { first, second: std.num.min(first + 1, count - 1), share: (place - first.to_f64()).to_f32() }
+}
+
+priv fn add_coarse(mut tile: Tile, valid: [f32], correction: [Vec<f32>], active: [u64], shape: Shape, config: Config) {
+    let area = tile.area
+    let columns: Vec<Between> = Vec.from_fn(area.width) { x => between(area.x.to_u64() + x, config.coarse_bin_pixels, shape.width) }
+    for y in 0..area.height {
+        let down = between(area.y.to_u64() + y, config.coarse_bin_pixels, shape.height)
+        for i in 0..active.len() {
+            let above = correction[i].view_of()[down.first * shape.width..(down.first + 1) * shape.width]
+            let below = correction[i].view_of()[down.second * shape.width..(down.second + 1) * shape.width]
+            for x in 0..area.width {
+                let across = columns[x]
+                let top = above[across.first] * (1.0 - across.share) + above[across.second] * across.share
+                let bottom = below[across.first] * (1.0 - across.share) + below[across.second] * across.share
+                let at = y * area.width + x
+                tile.change[active[i]][at] = tile.change[active[i]][at] + (top * (1.0 - down.share) + bottom * down.share) * valid[at]
+            }
+        }
+    }
+}

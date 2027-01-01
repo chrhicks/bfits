@@ -16,7 +16,7 @@ pub struct Response {
 pub struct NoiseModel {
     planes: Vec<PlaneNoise>
     peak_band: f64
-    sky_tiles: u64
+    sky: Vec<Area>
     sky_samples: u64
     alike: Vec<f64>
     local: LocalNoise
@@ -36,7 +36,7 @@ pub fn blur_kernel(blur: f64) -> Vec<f64> {
     weights
 }
 
-priv fn spread_kernel(kernel: [f64], step: u64) -> Vec<f64> {
+pub fn spread_kernel(kernel: [f64], step: u64) -> Vec<f64> {
     let out: Vec<f64> = Vec.filled(kernel.len() + 4 * step, 0.0)
     for i in 0..kernel.len() {
         for tap in 0..SPLINE.len() { out[i + tap * step] += kernel[i] * SPLINE[tap] }
@@ -44,7 +44,7 @@ priv fn spread_kernel(kernel: [f64], step: u64) -> Vec<f64> {
     out
 }
 
-priv fn shared_power(narrow: [f64], wide: [f64]) -> f64 {
+pub fn shared_power(narrow: [f64], wide: [f64]) -> f64 {
     let offset = (wide.len() - narrow.len()) / 2
     let sum: f64 = 0.0
     for i in 0..narrow.len() { sum += narrow[i] * wide[i + offset] }
@@ -195,7 +195,7 @@ pub fn star_places(detail: [f32], side: u64, config: Config) -> Vec<bool> {
     is_star
 }
 
-priv fn kept_samples(values: [f32], is_star: [bool]) -> Vec<f32> {
+pub fn kept_samples(values: [f32], is_star: [bool]) -> Vec<f32> {
     let kept: Vec<f32> = []
     for i in 0..values.len() {
         if !is_star[i] { kept.push(values[i]) }
@@ -220,7 +220,8 @@ pub fn measure_noise(file: [u8], frame: bfits_bg.Frame, config: Config, workers:
     let expected = if response.scales[0] > 0.0 { planes[0].used[0] / response.scales[0] * response.peak_band } else { 0.0 }
     let alike: Vec<f64> = if config.method is .Starlet { [] } else { alike_limits(planes, config, workers) }
     let local = if planes.any({ plane => plane.pixel > 0.0 }) { measure_local_noise(file, frame, planes, config, workers) } else { even_noise(config) }
-    NoiseModel { local, planes, peak_band: std.f64.min(spreads[bands], expected), sky_tiles: tiles.len(), sky_samples: count, alike }
+    let sky: Vec<Area> = Vec.from_fn(tiles.len()) { i => Area { x: tiles[i].x.to_i64(), y: tiles[i].y.to_i64(), width: config.survey_tile_pixels, height: config.survey_tile_pixels } }
+    NoiseModel { local, planes, peak_band: std.f64.min(spreads[bands], expected), sky, sky_samples: count, alike }
 }
 
 priv fn plane_noise(measured: [f64], plane: u64, config: Config) -> PlaneNoise {
@@ -235,7 +236,7 @@ priv fn plane_noise(measured: [f64], plane: u64, config: Config) -> PlaneNoise {
         used.push(if scale < trusted { measured[scale] } else { std.f64.min(measured[scale], predicted[scale]) })
     }
     let lucky: Vec<f64> = if config.method is .RawNlm || !(origin > 0.0) { Vec.filled(config.scales, 0.0) } else { lucky_energy(blur, response, plane, config) }
-    PlaneNoise { pixel: origin * response.pixel, blur, measured: measured.to_vec(), predicted, used, lucky }
+    PlaneNoise { pixel: origin * response.pixel, origin, blur, measured: measured.to_vec(), predicted, used, lucky }
 }
 
 pub fn practice_noise(shape: Shape, blur: f64, seed: u64) -> Vec<f32> {

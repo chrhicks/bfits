@@ -1,0 +1,42 @@
+namespace bfits_denoise
+
+test "a block and its waves are the same picture" {
+    let cosines = Cosines.new()
+    let desk = Desk.new()
+    let plane = practice_noise(Shape { width: BLOCK_SIDE, height: BLOCK_SIDE }, 0.0, 5)
+    let waves: Vec<f32> = Vec.filled(BLOCK_BINS, 0.0)
+    to_waves(plane, BLOCK_SIDE, 0, cosines, mut desk, mut waves)
+    from_waves(waves, cosines, mut desk)
+    for i in 0..BLOCK_BINS { assert (desk.block[i] - plane[i]).abs() < 1.0e-5 }
+}
+
+test "the colour axes stay square to each other, with light in every colour, one or none" {
+    let none: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let one: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 9.0, 0.0, 0.0, 0.0, 0.0]
+    let every: [f64; 9] = [4.0, 1.0, -2.0, 1.0, 3.0, 0.5, -2.0, 0.5, 5.0]
+    for energy in [none, one, every] {
+        let axes = own_axes(energy, 3)
+        for a in 0..3 {
+            for b in 0..3 {
+                let product: f64 = 0.0
+                let shared: f64 = 0.0
+                for i in 0..3 {
+                    product += axes[i * 3 + a] * axes[i * 3 + b]
+                    for j in 0..3 { shared += axes[i * 3 + a] * energy[i * 3 + j] * axes[j * 3 + b] }
+                }
+                assert (product - if a == b { 1.0 } else { 0.0 }).abs() < 1.0e-12
+                if a != b { assert shared.abs() < 1.0e-6 }
+            }
+        }
+    }
+}
+
+test "waves with no light in them come back as zeros" {
+    let spreads: Vec<Vec<f32>> = Vec.from_fn(3) { _ => Vec.filled(BLOCK_BINS, 1.0) }
+    let nothing: Vec<Vec<f32>> = Vec.from_fn(3) { _ => Vec.filled(BLOCK_BINS, 0.0) }
+    for is_guided in [false, true] {
+        let waves: Vec<Vec<f32>> = Vec.from_fn(3) { _ => Vec.filled(BLOCK_BINS, 0.0) }
+        assert shrink_waves(spreads, 1.0, is_guided, nothing, Config {}, mut waves) == 1.0
+        for plane in waves { for value in plane { assert value == 0.0 } }
+    }
+}

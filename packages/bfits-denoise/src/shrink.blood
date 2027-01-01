@@ -2,6 +2,7 @@ namespace bfits_denoise
 
 pub struct PlaneNoise {
     pixel: f64
+    origin: f64
     blur: f64
     measured: Vec<f64>
     predicted: Vec<f64>
